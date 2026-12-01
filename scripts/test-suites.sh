@@ -34,8 +34,10 @@ DOCKER=(
   AnalyticsProjectionsSuite AnalyticsQueriesSuite McpAuditSealsSuite
 )
 
+# the suites live in the suites/ directories, the base classes they extend (utils.scala) have no test of their own
 all_suites() {
-  grep -rhoE '^(class|object) [A-Za-z0-9_]+Suite extends' src/test/scala | awk '{print $2}' | sort -u
+  find src/test/scala -path '*/suites/*' -name '*.scala' -exec grep -hoE '^(class|object) [A-Za-z0-9_]+Suite extends' {} + |
+    awk '{print $2}' | sort -u
 }
 
 in_list() {
