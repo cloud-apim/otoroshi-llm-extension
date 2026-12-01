@@ -117,6 +117,8 @@ export const ops = defineOps({
   'audit.seals': { access: 'activity:read', method: 'GET', path: '/audit/_seals' },
   'audit.verify': { access: 'activity:read', method: 'POST', path: '/audit/_verify' },
   'audit.keys': { access: 'activity:read', method: 'GET', path: '/audit/_seal-keys' },
+  // the seals and anchors of a period, for an auditor to check them away from the gateway (scripts/mcp-audit-verify.mjs)
+  'audit.proof': { access: 'activity:read', method: 'GET', path: '/audit/_proof' },
 
   // alerts, the channels they are posted to, and the probes of the sources
   'alerts.list': { access: 'activity:read', method: 'GET', path: '/alerts' },

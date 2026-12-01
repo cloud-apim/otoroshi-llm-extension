@@ -176,14 +176,87 @@ function boundsOf(period) {
   return { from: Date.now() - Number(m[1]) * UNITS[m[2]], to: Date.now() };
 }
 
+const TRAILS = { calls: { one: 'call', many: 'calls', label: 'Calls' }, payloads: { one: 'payload', many: 'payloads', label: 'Payloads' } };
+const plural = (n, one, many) => `${fmtInt(n)} ${n === 1 ? one : many}`;
+const hostOf = (url) => {
+  try {
+    return new URL(url).host;
+  } catch (e) {
+    return url;
+  }
+};
+
+// a trail: sealed up to when, and what waits for its seal
+function TrailLine({ trail }) {
+  const t = TRAILS[trail.trail] || { one: 'row', many: 'rows', label: trail.trail };
+  if (!trail.last) {
+    return (
+      <span className="small">
+        <strong>{t.label}</strong>: {trail.enabled === false ? 'not sealed (danger zone: « Seal the payloads too »)' : 'the first seal comes with the next ones'}
+      </span>
+    );
+  }
+  return (
+    <span className="small">
+      <strong>{t.label}</strong> sealed up to <strong title={fmtDate(trail.sealed_until)}>{fmtRelative(trail.sealed_until)}</strong> · {plural(trail.last.seq, 'seal', 'seals')}
+      {trail.unsealed > 0 ? ` · ${plural(trail.unsealed, `newer ${t.one}`, `newer ${t.many}`)} waiting for their seal` : ''}
+    </span>
+  );
+}
+
+// the anchors: up to when the seals are out of reach of the gateway, by whom, and what waits
+function AnchorsLine({ anchoring }) {
+  if (!anchoring || !anchoring.enabled) return null;
+  const until = anchoring.anchored_until && anchoring.anchored_until.calls;
+  const by = [anchoring.authority && `stamped by ${hostOf(anchoring.authority)}`, anchoring.copies && `copied to ${anchoring.copies}${anchoring.object_lock ? ` (${anchoring.object_lock.toLowerCase()} lock)` : ''}`].filter(Boolean);
+  const last = anchoring.last;
+  return (
+    <div className="stack tight">
+      <span className="small">
+        {until ? (
+          <>
+            Anchored up to <strong title={fmtDate(until)}>{fmtRelative(until)}</strong>
+          </>
+        ) : (
+          'Anchoring on: the first anchor comes with the next seals'
+        )}
+        {by.length > 0 ? ` · ${by.join(', ')}` : ' · signed and chained only: no timestamp authority, no bucket'}
+        {` · every ${anchoring.every_minutes} min`}
+      </span>
+      {anchoring.waiting_stamp > 0 && (
+        <span className="small warning-text">
+          {plural(anchoring.waiting_stamp, 'anchor waits', 'anchors wait')} for a timestamp{last && last.tsa_error ? `: ${last.tsa_error}` : ''}
+        </span>
+      )}
+      {anchoring.waiting_copy > 0 && (
+        <span className="small warning-text">
+          {plural(anchoring.waiting_copy, 'anchor waits', 'anchors wait')} for a copy{last && last.copy_error ? `: ${last.copy_error}` : ''}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function download(json, name) {
+  const blob = new Blob([JSON.stringify(json, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 /**
- * Whether the audit trail is sealed, and the seals of the period checked again on demand: their signature, their
- * chain, and their calls read again (a call changed, removed or added after its seal shows).
+ * Whether the audit trail is sealed (the calls, the payloads) and anchored, and the period checked again on demand:
+ * the signature and the chain of the seals, their rows read again, and the anchors that hold them (their timestamp,
+ * their copy in the bucket).
  */
 function IntegrityStrip({ workspace, period }) {
   const status = useAsync(() => backend.run('audit.seals', workspace.id).catch((e) => ({ error: e })), [workspace.id]);
   const [report, setReport] = useState(null);
   const [checking, setChecking] = useState(false);
+  const [exporting, setExporting] = useState(false);
   useEffect(() => setReport(null), [period]);
   const s = status.data;
   if (!s || s.error) return null;
@@ -195,6 +268,7 @@ function IntegrityStrip({ workspace, period }) {
       </div>
     );
   }
+  const trails = (s.trails || []).filter((t) => t.trail === 'calls' || t.last || t.enabled || t.unsealed > 0);
   const verify = () => {
     setChecking(true);
     backend
@@ -203,38 +277,78 @@ function IntegrityStrip({ workspace, period }) {
       .catch((e) => setReport({ error: e.message }))
       .finally(() => setChecking(false));
   };
-  const altered = report && !report.error ? report.seals.filter((x) => !x.ok) : [];
+  const proof = () => {
+    const { from, to } = boundsOf(period);
+    setExporting(true);
+    backend
+      .run('audit.proof', workspace.id, { query: { from, to, rows: 'true' } })
+      .then((json) => download(json, `audit-proof-${workspace.id}-${new Date(from).toISOString().slice(0, 10)}.json`))
+      .catch((e) => setReport({ error: e.message }))
+      .finally(() => setExporting(false));
+  };
+  const ok = report && !report.error;
+  const brokenSeals = ok ? report.trails.flatMap((t) => t.seals.filter((x) => !x.ok).map((x) => ({ ...x, trail: t.trail }))) : [];
+  const brokenAnchors = ok && report.anchors ? report.anchors.anchors.filter((x) => !x.ok) : [];
+  const warnings = ok && report.anchors ? [...new Set(report.anchors.anchors.flatMap((x) => x.warnings))] : [];
+  const broken = brokenSeals.length + brokenAnchors.length + (ok && report.anchors ? report.anchors.issues.length : 0);
+  const anchored = ok && report.anchors ? report.anchors : null;
   return (
-    <div className={`integrity stack tight ${report && !report.error ? (report.intact ? 'ok' : 'ko') : ''}`}>
-      <div className="row between">
-        <div className="row" style={{ gap: 8 }}>
+    <div className={`integrity stack tight ${ok ? (report.intact ? 'ok' : 'ko') : ''}`}>
+      <div className="row between" style={{ alignItems: 'flex-start' }}>
+        <div className="row" style={{ gap: 8, alignItems: 'flex-start' }}>
           <Icon name="lock" />
-          {s.last ? (
-            <span className="small">
-              Sealed up to <strong title={fmtDate(s.sealed_until)}>{fmtRelative(s.sealed_until)}</strong> · {fmtInt(s.last.seq)} seal{s.last.seq === 1 ? '' : 's'}
-              {s.unsealed > 0 ? ` · ${fmtInt(s.unsealed)} newer calls waiting for their seal` : ''}
-            </span>
-          ) : (
-            <span className="small">Sealing on: the first seal comes with the next calls.</span>
-          )}
-          {report && !report.error && (report.intact ? <Badge kind="positive">Intact</Badge> : <Badge kind="negative">{`${report.altered} seal${report.altered === 1 ? '' : 's'} broken`}</Badge>)}
+          <div className="stack tight">
+            {trails.map((t) => (
+              <TrailLine key={t.trail} trail={t} />
+            ))}
+            <AnchorsLine anchoring={s.anchoring} />
+          </div>
+          {ok && (report.intact ? <Badge kind="positive">Intact</Badge> : <Badge kind="negative">{`${broken} broken`}</Badge>)}
         </div>
-        <button className="btn sm" disabled={checking || !s.last} onClick={verify} title="Check the signatures and the chain of the seals of the period, and read their calls again">
-          <Icon name="check" />
-          {checking ? 'Checking…' : 'Verify the period'}
-        </button>
+        <div className="row" style={{ gap: 6 }}>
+          <button className="btn sm" disabled={exporting || !s.last} onClick={proof} title="The seals, their rows and the anchors of the period, with the public keys: what an auditor checks away from the gateway">
+            <Icon name="download" />
+            {exporting ? 'Exporting…' : 'Proof'}
+          </button>
+          <button className="btn sm" disabled={checking || !s.last} onClick={verify} title="Check the signatures and the chains of the seals of the period, read their rows again, and check the anchors that hold them">
+            <Icon name="check" />
+            {checking ? 'Checking…' : 'Verify the period'}
+          </button>
+        </div>
       </div>
       {report && report.error && <div className="alert error small">{report.error}</div>}
-      {report && !report.error && (
+      {ok && (
         <span className="faint small">
-          {report.checked === 0
-            ? 'No seal in this period.'
-            : `${fmtInt(report.checked)} seal${report.checked === 1 ? '' : 's'}, ${fmtInt(report.calls)} call${report.calls === 1 ? '' : 's'} checked: signatures, chain, and the calls read again.`}
+          {report.trails
+            .map((t) => {
+              const n = TRAILS[t.trail] || { one: 'row', many: 'rows', label: t.trail };
+              return t.checked === 0 ? `${n.label}: no seal in this period` : `${n.label}: ${plural(t.checked, 'seal', 'seals')}, ${plural(t.rows, n.one, n.many)} read again`;
+            })
+            .join(' · ')}
+          {anchored && anchored.checked > 0
+            ? ` · Anchors: ${fmtInt(anchored.checked)} checked${anchored.stamped ? ', with their timestamps' : ''}${anchored.copies ? `, against their copies in ${anchored.copies}` : ''}`
+            : ''}
         </span>
       )}
-      {altered.map((x) => (
-        <div key={x.seq} className="small negative-text">
-          Seal #{x.seq} ({fmtDate(x.from)} – {fmtDate(x.to)}): {x.issues.join('; ')}
+      {brokenSeals.map((x) => (
+        <div key={`${x.trail}-${x.seq}`} className="small negative-text">
+          {(TRAILS[x.trail] || { label: x.trail }).label} seal #{x.seq} ({fmtDate(x.from)} – {fmtDate(x.to)}): {x.issues.join('; ')}
+        </div>
+      ))}
+      {brokenAnchors.map((x) => (
+        <div key={`anchor-${x.seq}`} className="small negative-text">
+          Anchor #{x.seq} ({fmtDate(x.anchored_at)}): {x.issues.join('; ')}
+        </div>
+      ))}
+      {anchored &&
+        anchored.issues.map((x) => (
+          <div key={x} className="small negative-text">
+            {x}
+          </div>
+        ))}
+      {warnings.map((w) => (
+        <div key={w} className="small warning-text">
+          {w}
         </div>
       ))}
     </div>

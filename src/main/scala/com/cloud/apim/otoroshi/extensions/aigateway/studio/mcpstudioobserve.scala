@@ -87,24 +87,101 @@ trait McpStudioObserve extends McpStudioIdentity {
     route("POST", "/workspaces/:id/analytics/_query", wantsBody = true) {
       withWorkspace(ws => runAnalytics(ws, call.form))
     },
-    // the seals of the audit trail of the organization of the workspace: the last one, the calls not sealed yet
+    // the seals of the audit trail of the organization of the workspace: the last seal of each trail, the rows not
+    // sealed yet, and the anchors
     route("GET", "/workspaces/:id/audit/_seals") {
       withWorkspace { ws =>
         val config = McpStudioConfig.current(environment)
-        withAnalyticsDb((s, pool) => McpAuditSeals.status(s, pool, ws.tenant).map(_ ++ Json.obj("enabled" -> config.sealsEnabled, "kid" -> McpAuditSealKeys.certIdOf(environment))))
+        withAnalyticsDb { (s, pool) =>
+          for {
+            calls    <- McpAuditSeals.status(s, pool, ws.tenant, McpAuditSeals.Calls)
+            payloads <- McpAuditSeals.status(s, pool, ws.tenant, McpAuditSeals.Payloads)
+            anchors  <- McpAuditAnchors.status(s, pool, ws.tenant, config.timestamps.isDefined, config.copies.isDefined)
+          } yield calls ++ Json.obj(
+            "enabled" -> config.sealsEnabled,
+            "kid" -> McpAuditSealKeys.certIdOf(environment),
+            "trails" -> Json.arr(calls, payloads ++ Json.obj("enabled" -> config.sealsPayloads)),
+            "anchoring" -> (anchors ++ Json.obj(
+              "enabled" -> config.anchoringEnabled,
+              "every_minutes" -> config.anchorEvery.toMinutes,
+              "authority" -> config.timestamps.map(t => JsString(t.url)).getOrElse(JsNull).as[JsValue],
+              "copies" -> config.copies.map(c => JsString(c.describe)).getOrElse(JsNull).as[JsValue],
+              "object_lock" -> config.copies.flatMap(_.lockMode).map(JsString.apply).getOrElse(JsNull).as[JsValue],
+            )),
+          )
+        }
       }
     },
-    // the seals of a period checked again: signatures, hashes, chain, and their calls read again
+    // the seals of a period checked again (signatures, hashes, chain, and their rows read again), for each trail, and
+    // the anchors that hold them (timestamps, copies)
     route("POST", "/workspaces/:id/audit/_verify", wantsBody = true) {
       withWorkspace { ws =>
         val to = call.form.select("to").asOpt[Long].map(java.time.Instant.ofEpochMilli).getOrElse(java.time.Instant.now())
         val from = call.form.select("from").asOpt[Long].map(java.time.Instant.ofEpochMilli).getOrElse(to.minusSeconds(24 * 3600))
-        withAnalyticsDb((s, pool) => McpAuditSeals.verify(s, pool, kid => McpAuditSealKeys.algorithmOf(kid)(using environment), ws.tenant, from, to))
+        val config = McpStudioConfig.current(environment)
+        val algorithmOf = (kid: String) => McpAuditSealKeys.algorithmOf(kid)(using environment)
+        withAnalyticsDb { (s, pool) =>
+          for {
+            calls    <- McpAuditSeals.verify(s, pool, algorithmOf, ws.tenant, from, to, McpAuditSeals.Calls)
+            payloads <- McpAuditSeals.verify(s, pool, algorithmOf, ws.tenant, from, to, McpAuditSeals.Payloads)
+            copier   <- McpAuditAnchoring.copier(environment, config)
+            // the anchors made during the period, and the day after it: the ones that hold its seals
+            anchors  <- McpAuditAnchors.verify(s, pool, algorithmOf, ws.tenant, from, to.plusSeconds(24 * 3600), config.timestamps.map(_.trusted).getOrElse(Seq.empty), config.timestamps.isDefined, copier)
+          } yield {
+            val trails = Seq(calls) ++ (if (config.sealsPayloads || payloads.select("last_seq").asOpt[Long].exists(_ > 0)) Seq(payloads) else Seq.empty)
+            Json.obj(
+              "tenant" -> ws.tenant,
+              "intact" -> (trails.forall(_.select("intact").asOpt[Boolean].contains(true)) && anchors.select("intact").asOpt[Boolean].contains(true)),
+              "trails" -> trails,
+              "anchors" -> anchors,
+            )
+          }
+        }
       }
     },
-    // the public keys of the seals, to check them anywhere
+    // the public keys of the seals and of the anchors, to check them anywhere
     route("GET", "/workspaces/:id/audit/_seal-keys") {
-      withWorkspace(ws => withAnalyticsDb((s, pool) => McpAuditSeals.kids(s, pool, ws.tenant).map(kids => McpAuditSealKeys.jwks(kids :+ McpAuditSealKeys.certIdOf(environment)))))
+      withWorkspace { ws =>
+        withAnalyticsDb { (s, pool) =>
+          for {
+            seals   <- McpAuditSeals.kids(s, pool, ws.tenant)
+            anchors <- McpAuditAnchors.kids(s, pool, ws.tenant)
+          } yield McpAuditSealKeys.jwks(seals ++ anchors :+ McpAuditSealKeys.certIdOf(environment))
+        }
+      }
+    },
+    // what an auditor checks away from the gateway (scripts/mcp-audit-verify.mjs): the seals of a period, up to the
+    // ones the anchors hold, their rows when asked (`rows=true`), the anchors, the public keys
+    route("GET", "/workspaces/:id/audit/_proof") {
+      withWorkspace { ws =>
+        val to = call.request.getQueryString("to").flatMap(_.toLongOption).map(java.time.Instant.ofEpochMilli).getOrElse(java.time.Instant.now())
+        val from = call.request.getQueryString("from").flatMap(_.toLongOption).map(java.time.Instant.ofEpochMilli).getOrElse(to.minusSeconds(24 * 3600))
+        val withRows = call.flag("rows")
+        val config = McpStudioConfig.current(environment)
+        withAnalyticsDb { (s, pool) =>
+          for {
+            anchors <- McpAuditAnchors.exportAnchors(s, pool, ws.tenant, from, to.plusSeconds(24 * 3600))
+            upTo     = (trail: String) => anchors.flatMap(_.select("heads").asOpt[Seq[JsObject]].getOrElse(Seq.empty)).filter(_.select("trail").asOpt[String].contains(trail)).flatMap(_.select("seq").asOpt[Long]).maxOption.getOrElse(0L)
+            plain   <- Future.sequence(McpAuditSeals.Trails.map(t => McpAuditSeals.exportSeals(s, pool, ws.tenant, t, from, to, upTo(t.name), withRows = false).map(t -> _)))
+            count    = plain.flatMap(_._2).map(_.select("count").asOpt[Int].getOrElse(0)).sum
+            _        = if (withRows && count > McpAuditProof.MaxRows) throw badRequest(s"$count rows are sealed in this period, ${McpAuditProof.MaxRows} at most go with their seals: narrow the period")
+            trails  <- if (withRows) Future.sequence(McpAuditSeals.Trails.map(t => McpAuditSeals.exportSeals(s, pool, ws.tenant, t, from, to, upTo(t.name), withRows = true).map(t -> _))) else Future.successful(plain)
+            kids     = (trails.flatMap(_._2) ++ anchors).flatMap(_.select("kid").asOpt[String]).distinct
+          } yield Json.obj(
+            "type" -> "mcp-audit-proof",
+            "v" -> 1,
+            "tenant" -> ws.tenant,
+            "generated_at" -> java.time.Instant.now().toString,
+            "from" -> from.toString,
+            "to" -> to.toString,
+            "keys" -> McpAuditSealKeys.jwks(kids),
+            "trails" -> JsArray(trails.filter(_._2.nonEmpty).map { case (t, seals) => Json.obj("trail" -> t.name, "columns" -> t.columns, "with_rows" -> withRows, "seals" -> seals) }),
+            "anchors" -> anchors,
+            "timestamp_authority" -> config.timestamps.map(t => Json.obj("url" -> t.url, "trusted_certs" -> t.trusted.map(McpAuditProof.pemOf))).getOrElse(JsNull).as[JsValue],
+            "copies" -> config.copies.map(c => JsString(c.describe)).getOrElse(JsNull).as[JsValue],
+          )
+        }
+      }
     },
   )
 }

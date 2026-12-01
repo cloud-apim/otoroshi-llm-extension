@@ -278,13 +278,59 @@ Turn on **Seal the audit trail** in the danger zone (MCP Studio) and the audit t
 untouched. Every minute or so, the gateway seals the calls of the trail that are a little older than
 now: each seal holds the Merkle root of its calls, their count, and the hash of the seal before it, so
 the seals form a chain, and it is signed with a key pair of Otoroshi (created for the seals, or the one
-you name), whose public key is published as a JWKS.
+you name), whose public key is published as a JWKS. With **Seal the payloads too**, the arguments and
+results kept for the calls are sealed the same way, in a chain of their own.
 
 The audit trail says up to when it is sealed. **Verify the period** checks the seals of the period
-again — their signatures, their chain — and reads their calls again: a call changed (even one column,
-the tool or the status), removed, or added afterwards in a sealed period shows, with the seal it breaks.
+again — their signatures, their chain — and reads their calls and payloads again: a call changed (even
+one column, the tool or the status), an answer of a tool rewritten, a row removed, or added afterwards
+in a sealed period shows, with the seal it breaks.
 
-![The audit trail: every call one by one, sealed up to two minutes ago, and the period verified intact](/img/mcp-studio-audit.png)
+![The audit trail: calls and payloads sealed, anchored with a timestamp authority and a locked bucket, and the period verified intact](/img/mcp-studio-audit.png)
+
+#### Anchored with third parties
+
+Seals prove the trail was not changed by someone without the key. To prove it to anyone — an auditor,
+a court, a customer — even against someone holding the key and the database, turn on **Anchor the
+seals**. Every hour (or what you set), the gateway writes, for each organization, an anchor holding
+the last seal of each chain — whose hash holds every seal before it — chained and signed like the
+seals, then:
+
+- has it **stamped by a timestamp authority** (RFC 3161): a third party signs that this hash existed
+  at that time. Any public or qualified authority works (FreeTSA, DigiCert, Sectigo, a qualified eIDAS
+  provider…), with the headers it wants (an API key) and the certificates you trust it for;
+- **copies it to a bucket** (S3, or any server speaking its API) under
+  `<prefix>/<organization>/anchors/<number>.json`, with the public keys (`keys.json`). With object lock
+  in compliance mode, no one — the gateway included — can remove or rewrite a copy before its
+  retention ends, and a copy is never written twice.
+
+Each step is optional, and an anchor waits for its timestamp while the authority can not be reached.
+The audit trail then says up to when it is anchored, and **Verify the period** also checks the anchors
+that hold the period: their timestamps (over the right hash, signed by a trusted authority) and their
+copies, read back from the bucket.
+
+| Someone… | Found by |
+| --- | --- |
+| changes, removes or adds a call or a payload | its seal: Merkle root, count |
+| changes or removes a seal | its hash, its signature, the chain |
+| holds the key, and seals the trail again from scratch | the anchors: they hold the seals of before |
+| holds the key, and anchors again | the timestamps (over other hashes) and the copies of the bucket |
+| removes the last anchors | the bucket holds anchors the database does not |
+
+#### Proof for an auditor
+
+**Proof** downloads the seals of the period, their rows, the anchors that hold them, the public keys
+and the certificates of the timestamp authority. An auditor checks it away from the gateway, with node
+and openssl only, against the copies of the bucket and the root certificate of the authority they
+trust:
+
+```bash
+aws s3 sync s3://<bucket>/<prefix> ./copies
+node scripts/mcp-audit-verify.mjs audit-proof.json --keys ./copies/keys.json --copies ./copies --tsa-ca tsa-root.pem
+```
+
+The script recomputes every Merkle root from the rows, every hash, checks every signature and chain,
+has openssl verify every timestamp (`openssl ts -verify`), and compares every anchor to its copy.
 
 ## Publish in ChatGPT
 
@@ -361,4 +407,11 @@ MCP Studio is configured in the danger zone of Otoroshi, under the **MCP Studio*
 - **Servers domain** and **Servers exposure**: a subdomain per server (`<server>.<domain>/mcp`, needed
   to publish in ChatGPT) or a path (`<domain>/<server>/mcp`);
 - **Public scheme** and **Public port**: how the URLs of the servers are written;
-- **Default quotas** of the API keys it creates.
+- **Default quotas** of the API keys it creates;
+- **Seal the audit trail**, **Key pair of the seals**, **Seal every** and **Seal the payloads too**:
+  the seals of the audit trail (a user analytics exporter must be running);
+- **Anchor the seals** and **Anchor every**: the anchors of the seals;
+- **Timestamp authority**, its **trusted certificates** (ids of certificates of Otoroshi, or PEM) and
+  its **headers**: where the anchors are stamped;
+- **Copies bucket**, **endpoint**, **region**, **access** and **secret keys** (vault references work),
+  **prefix**, **path style access**, **object lock** and **retention**: where the anchors are copied.

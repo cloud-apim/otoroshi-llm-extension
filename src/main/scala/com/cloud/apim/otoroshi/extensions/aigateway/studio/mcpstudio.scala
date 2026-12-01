@@ -38,6 +38,16 @@ case class McpStudioConfig(raw: JsObject) {
   def sealsInterval: Long = seals.select("interval_seconds").asOpt[Long].filter(_ >= 10).getOrElse(60L)
   def sealsLag: Long = seals.select("lag_seconds").asOpt[Long].filter(_ >= 0).getOrElse(120L)
   def sealsKeypair: Option[String] = seals.select("keypair_ref").asOptString.map(_.trim).filter(_.nonEmpty)
+  // the arguments and results captured for the calls, sealed in a chain of their own, off by default
+  def sealsPayloads: Boolean = seals.select("payloads").asOptBoolean.getOrElse(false)
+  def sealedTrails: Seq[McpAuditSeals.Trail] = if (sealsPayloads) McpAuditSeals.Trails else Seq(McpAuditSeals.Calls)
+  // the anchors of the seals (see McpAuditAnchors): stamped by a timestamp authority, copied to a bucket, off by default
+  private def anchoring: JsObject = seals.select("anchoring").asOpt[JsObject].getOrElse(Json.obj())
+  def anchoringEnabled: Boolean = anchoring.select("enabled").asOptBoolean.getOrElse(false)
+  def anchorEvery: scala.concurrent.duration.FiniteDuration =
+    scala.concurrent.duration.FiniteDuration(anchoring.select("interval_minutes").asOpt[Long].filter(_ >= 1).getOrElse(60L), java.util.concurrent.TimeUnit.MINUTES)
+  def timestamps: Option[McpAuditTsaConfig] = if (anchoringEnabled) anchoring.select("tsa").asOpt[JsObject].flatMap(McpAuditTsaConfig.from) else None
+  def copies: Option[McpAuditCopiesConfig] = if (anchoringEnabled) anchoring.select("s3").asOpt[JsObject].flatMap(McpAuditCopiesConfig.from) else None
 
   def frontendJson(env: Env): JsObject = Json.obj(
     "enabled" -> enabled,
@@ -85,6 +95,22 @@ object McpStudioBackofficeJs {
       |    KEY.audit_seals.enabled`,
       |    KEY.audit_seals.keypair_ref`,
       |    KEY.audit_seals.interval_seconds`,
+      |    KEY.audit_seals.payloads`,
+      |    KEY.audit_seals.anchoring.enabled`,
+      |    KEY.audit_seals.anchoring.interval_minutes`,
+      |    KEY.audit_seals.anchoring.tsa.url`,
+      |    KEY.audit_seals.anchoring.tsa.trusted_cert_refs`,
+      |    KEY.audit_seals.anchoring.tsa.trusted_certs`,
+      |    KEY.audit_seals.anchoring.tsa.headers`,
+      |    KEY.audit_seals.anchoring.s3.bucket`,
+      |    KEY.audit_seals.anchoring.s3.endpoint`,
+      |    KEY.audit_seals.anchoring.s3.region`,
+      |    KEY.audit_seals.anchoring.s3.access`,
+      |    KEY.audit_seals.anchoring.s3.secret`,
+      |    KEY.audit_seals.anchoring.s3.prefix`,
+      |    KEY.audit_seals.anchoring.s3.path_style`,
+      |    KEY.audit_seals.anchoring.s3.object_lock_mode`,
+      |    KEY.audit_seals.anchoring.s3.retention_days`,
       |  ],
       |  schema: {
       |    [KEY.enabled`]: {
@@ -140,6 +166,77 @@ object McpStudioBackofficeJs {
       |    [KEY.audit_seals.interval_seconds`]: {
       |      type: 'number',
       |      props: { label: 'Seal every (seconds)', placeholder: '60' },
+      |    },
+      |    [KEY.audit_seals.payloads`]: {
+      |      type: 'bool',
+      |      props: { label: 'Seal the payloads too', help: 'The arguments and results captured for the calls, sealed in a chain of their own' },
+      |    },
+      |    [KEY.audit_seals.anchoring.enabled`]: {
+      |      type: 'bool',
+      |      props: { label: 'Anchor the seals', help: 'Every so often, the last seals of each organization go in a signed anchor, stamped by a timestamp authority and copied to a bucket, out of reach of the gateway' },
+      |    },
+      |    [KEY.audit_seals.anchoring.interval_minutes`]: {
+      |      type: 'number',
+      |      props: { label: 'Anchor every (minutes)', placeholder: '60' },
+      |    },
+      |    [KEY.audit_seals.anchoring.tsa.url`]: {
+      |      type: 'string',
+      |      props: { label: 'Timestamp authority', placeholder: 'https://freetsa.org/tsr', help: 'The url of an RFC 3161 timestamp authority. Empty: the anchors are not stamped' },
+      |    },
+      |    [KEY.audit_seals.anchoring.tsa.trusted_cert_refs`]: {
+      |      type: 'array',
+      |      props: { label: 'Trusted authority certificates', placeholder: 'certificate id', help: 'Ids of the certificates of Otoroshi the timestamps must chain to (the root of the authority)' },
+      |    },
+      |    [KEY.audit_seals.anchoring.tsa.trusted_certs`]: {
+      |      type: 'text',
+      |      props: { label: 'Trusted authority certificates (PEM)', placeholder: '-----BEGIN CERTIFICATE-----' },
+      |    },
+      |    [KEY.audit_seals.anchoring.tsa.headers`]: {
+      |      type: 'object',
+      |      props: { label: 'Timestamp authority headers', help: 'Sent with each request, an api key for instance. Vault references work' },
+      |    },
+      |    [KEY.audit_seals.anchoring.s3.bucket`]: {
+      |      type: 'string',
+      |      props: { label: 'Copies bucket', help: 'An S3 bucket the anchors are copied to, with object lock on to keep them out of reach. Empty: no copies' },
+      |    },
+      |    [KEY.audit_seals.anchoring.s3.endpoint`]: {
+      |      type: 'string',
+      |      props: { label: 'Copies endpoint', placeholder: 'https://s3.eu-west-3.amazonaws.com', help: 'Empty for AWS' },
+      |    },
+      |    [KEY.audit_seals.anchoring.s3.region`]: {
+      |      type: 'string',
+      |      props: { label: 'Copies region', placeholder: 'us-east-1' },
+      |    },
+      |    [KEY.audit_seals.anchoring.s3.access`]: {
+      |      type: 'string',
+      |      props: { label: 'Copies access key', help: 'Vault references work' },
+      |    },
+      |    [KEY.audit_seals.anchoring.s3.secret`]: {
+      |      type: 'password',
+      |      props: { label: 'Copies secret key', help: 'Vault references work' },
+      |    },
+      |    [KEY.audit_seals.anchoring.s3.prefix`]: {
+      |      type: 'string',
+      |      props: { label: 'Copies prefix', placeholder: 'mcp-audit' },
+      |    },
+      |    [KEY.audit_seals.anchoring.s3.path_style`]: {
+      |      type: 'bool',
+      |      props: { label: 'Copies path style access', help: 'Mostly on for the servers other than AWS' },
+      |    },
+      |    [KEY.audit_seals.anchoring.s3.object_lock_mode`]: {
+      |      type: 'select',
+      |      props: {
+      |        label: 'Copies object lock',
+      |        possibleValues: [
+      |          { label: 'The default retention of the bucket', value: '' },
+      |          { label: 'Compliance (no one can remove them)', value: 'COMPLIANCE' },
+      |          { label: 'Governance (special rights can)', value: 'GOVERNANCE' },
+      |        ],
+      |      },
+      |    },
+      |    [KEY.audit_seals.anchoring.s3.retention_days`]: {
+      |      type: 'number',
+      |      props: { label: 'Copies retention (days)', placeholder: '365' },
       |    },
       |  }
       |},""".stripMargin.replace("KEY", key).replace("DOMAIN", domain.replace("'", ""))
