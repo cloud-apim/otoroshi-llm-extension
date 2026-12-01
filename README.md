@@ -28,7 +28,7 @@ Otoroshi LLM Extension is set of [Otoroshi](https://github.com/MAIF/otoroshi) pl
 
 ## Supported LLM providers
 
-All supported providers are available [here](https://cloud-apim.github.io/otoroshi-llm-extension/docs/providers/providers-list)
+All supported providers are available [here](https://cloud-apim.github.io/otoroshi-llm-extension/docs/llm-gateway/providers)
 
 * Anthropic
 * Azure OpenAI
