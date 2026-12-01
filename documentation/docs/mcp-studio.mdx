@@ -23,6 +23,8 @@ workspace, you:
 - **publish it in ChatGPT**, with every check of the app directory done on the server as it is, its
   submission sheet ready to import, and new versions reviewed while the published one keeps serving.
 
+![The overview of an MCP Studio workspace: its servers and sources, the calls, the tools, the clients](/img/mcp-studio-overview.png)
+
 Like AI Studio, MCP Studio stores nothing of its own: a workspace is made of **regular Otoroshi
 entities** (a team, MCP virtual servers and connectors, tool functions, routes, API keys, auth modules,
 alerts) that the studio creates and updates through the admin API. Whatever you do in the studio is
@@ -90,18 +92,25 @@ Describe the parameters as rows, write what the model should read to pick the to
 requires them. Declare an **output schema** for a tool answering structured content, and pick the
 **app** its result shows in. **Try it** calls the function for real, saved or not.
 
+![A JavaScript function: its parameters, its code, and a call made from the page](/img/mcp-studio-function.png)
+
 ## Servers
 
 A server is the endpoint your assistants connect to: an MCP virtual server and its own route, at
 `https://<server>.<domain>/mcp` (or `https://<domain>/<server>/mcp`, see [setup](#setup)).
+
+![The servers of a workspace: the published one, its next version in review, and a server assembled into it](/img/mcp-studio-servers.png)
 
 ### Tools
 
 Pick the sources and the functions the server serves. For each source: a **prefix** so two sources
 never serve the same name, the tools it keeps, and names of their own. Sources fold, and the tools of
 a large one can be searched and selected at once. A tool that shows its result in an app is marked
-**App**, whether it comes from a source or from a function. The **instructions** of the server are what clients
-give their model about using it.
+**App**, whether it comes from a source or from a function, and the copies of a function made for a new
+version of the server are marked with that version (**v2**). The **instructions** of the server are what
+clients give their model about using it.
+
+![The tools of a server: a source unfolded with its prefix, and the functions it serves](/img/mcp-studio-server-tools.png)
 
 ### Authentication
 
@@ -121,6 +130,20 @@ give their model about using it.
 Scopes per tool, rate limits per tool and per client, IP allow and block lists, the zero-trust controls
 of the virtual server (pinning of tool definitions, scanning of descriptions, redaction), and the
 coverage by the Threat Studio.
+
+**Quotas** cap the calls the server takes before anything else runs, per second, per day and per month:
+
+- **all callers together**, a ceiling the server never goes past, whoever calls it;
+- **each caller**, so one never takes everything: a caller is its IP address, or whatever an Otoroshi
+  expression reads of the request. Assistants call from a few shared addresses, so count their users by
+  what they send, as ChatGPT names its user in `x-openai-subject`;
+- **HTTPS only**: a call in plain http is redirected to https.
+
+Bans, attacks, bots and IP reputation are the job of the Threat Studio: cover the workspace once, and
+open its own workspace in the Threat Studio from the security tab of a server or from the Security page,
+for the incidents, the bans and the rules.
+
+![The quotas of a server, and its coverage by the Threat Studio](/img/mcp-studio-quotas.png)
 
 ### Addresses
 
@@ -151,6 +174,8 @@ An **MCP App** is the interface a tool shows its result in, inside the conversat
 support MCP Apps (Claude, ChatGPT, VS Code, Goose…). In the studio, an app is a few files — an html
 entry, its scripts and its styles — edited file by file in a full code editor (highlighting,
 completion, html, css, JavaScript and json) and previewed live, the way a host shows it:
+
+![The editor of an app: its files, and the app previewed with its sample call](/img/mcp-studio-app.png)
 
 - **start from a template**: blank, card, table, chart, or actions calling other tools;
 - **preview** with the sample call of the app, or with a **real call** of a tool showing it; the
@@ -184,6 +209,8 @@ studio, or as one of the API keys of the workspace with its scopes, rules and ra
 shows its content, its structured content, whether the tool failed, the raw JSON-RPC answer, and the
 app of the tool when it has one. The last arguments of each tool are kept for the next call.
 
+![The playground: a tool of the server called for real, its result and its app](/img/mcp-studio-playground.png)
+
 ### Chat
 
 A conversation with a model of the extension that uses the tools of a server, the studio being its MCP
@@ -207,6 +234,8 @@ host:
 The completions go through the provider with its whole chain: guardrails, budgets, costs, audit, for
 you as the user.
 
+![The test chat: the model calls a tool of the server, its app shows in the conversation](/img/mcp-studio-chat.png)
+
 ## Observe
 
 - **Overview**: the servers and the sources at a glance, the alerts of the last hour, requests, tool
@@ -224,6 +253,20 @@ you as the user.
   Slack, Microsoft Teams, Discord or any webhook, checked every minute.
 - **Report**: a printable summary of the period.
 
+### A sealed audit trail
+
+Turn on **Seal the audit trail** in the danger zone (MCP Studio) and the audit trail can be proven
+untouched. Every minute or so, the gateway seals the calls of the trail that are a little older than
+now: each seal holds the Merkle root of its calls, their count, and the hash of the seal before it, so
+the seals form a chain, and it is signed with a key pair of Otoroshi (created for the seals, or the one
+you name), whose public key is published as a JWKS.
+
+The audit trail says up to when it is sealed. **Verify the period** checks the seals of the period
+again — their signatures, their chain — and reads their calls again: a call changed (even one column,
+the tool or the status), removed, or added afterwards in a sealed period shows, with the seal it breaks.
+
+![The audit trail: every call one by one, sealed up to two minutes ago, and the period verified intact](/img/mcp-studio-audit.png)
+
 ## Publish in ChatGPT
 
 The **Publish** tab of a server checks what OpenAI checks when the server is submitted to the ChatGPT
@@ -231,6 +274,8 @@ app directory, on the server as it is: a public HTTPS endpoint, its authenticati
 and client registration, or public, or mixed), the audience of its tokens, the verification of its
 domain, one tool per operation, the effects, descriptions, names and output schemas of the tools, the
 domains and policies of its apps. Each check says what to change.
+
+![The checks of the ChatGPT app directory, run on the server as it is](/img/mcp-studio-publish-checks.png)
 
 From the same tab:
 
@@ -262,6 +307,8 @@ limits of OpenAI as you type:
 `chatgpt-app-submission.v1.json` format, the listing, the tools with their effects and
 justifications, and the test cases.
 
+![The submission sheet: the listing, its links, checked against the limits of OpenAI](/img/mcp-studio-submission-sheet.png)
+
 ### Versions and switch
 
 OpenAI keeps a published app on its URL, and keeps serving the published version while it reviews the
@@ -279,8 +326,10 @@ next one. MCP Studio gives each version a server of its own, and moves the addre
 - then the old version is **retired**: its server, its route, and the copies made for it that nothing
   uses any more. A switch that would not pass the checks of the app directory waits for you.
 
-Every step is kept in the history of the publication, and the list of servers shows which one is live,
-next or previous.
+Every step is kept in the history of the publication, and the list of servers shows which one is in the
+store, in review or previous.
+
+![The versions of a published server: the live one, the next one in review, what changes, and the switch](/img/mcp-studio-versions.png)
 
 Test the prompts of your submission in the chat first: it calls the tools the way ChatGPT does.
 

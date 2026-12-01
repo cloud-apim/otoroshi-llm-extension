@@ -36,8 +36,15 @@ trait McpStudioServers extends McpStudioApiCore {
   protected val ConsumerPresetPlugin = "cp:otoroshi.next.plugins.MandatoryConsumerPreset"
   protected val IpAllowPlugin = "cp:otoroshi.next.plugins.IpAddressAllowedList"
   protected val IpBlockPlugin = "cp:otoroshi.next.plugins.IpAddressBlockList"
-  // the plugins the studio puts on a route: anything else on it was added from the console and is kept
-  private val studioPlugins = Set(McpEndpointPlugin, McpPrmPlugin, StaticResponsePlugin, ConsumerPresetPlugin, IpAllowPlugin, IpBlockPlugin)
+  // the quotas of a server (all its callers together), the ones of each caller, and https only
+  protected val ServiceQuotasPlugin = "cp:otoroshi.next.plugins.NgServiceQuotas"
+  protected val CallerQuotasPlugin = "cp:otoroshi.next.plugins.NgCustomQuotas"
+  protected val CallerThrottlingPlugin = "cp:otoroshi.next.plugins.NgCustomThrottling"
+  protected val ForceHttpsPlugin = "cp:otoroshi.next.plugins.ForceHttpsTraffic"
+  private val protectionPlugins = Seq(ForceHttpsPlugin, ServiceQuotasPlugin, CallerThrottlingPlugin, CallerQuotasPlugin)
+  // the plugins the studio puts on a route: anything else on it was added from the console and is kept (a second
+  // instance of a protection plugin too: the studio manages the first one)
+  private val studioPlugins = Set(McpEndpointPlugin, McpPrmPlugin, StaticResponsePlugin, ConsumerPresetPlugin, IpAllowPlugin, IpBlockPlugin) ++ protectionPlugins
 
   protected val MetaSlug = "mcp_studio_slug"
   protected val MetaRoute = "mcp_studio_route"
@@ -99,6 +106,113 @@ trait McpStudioServers extends McpStudioApiCore {
 
   private def ipAddressesOf(route: Option[JsObject], plugin: String): Seq[String] =
     route.flatMap(r => findPlugin(r, plugin)).map(p => stringsOf(p.select("config").select("addresses"))).getOrElse(Seq.empty)
+
+  /////////////////////////////////////////////////////////////////////////////////////////////////
+  // quotas: the core plugins on the route of a server, read back from it (a plugin added from the console shows)
+  /////////////////////////////////////////////////////////////////////////////////////////////////
+
+  // what the studio writes for no limit, and the default of the core plugins (no limit either)
+  private val Unlimited = Long.MaxValue / 2
+  private val CoreUnlimited = 10000000L
+  private val CallerIp = "${req.ip}"
+
+  private def firstPlugin(route: Option[JsObject], plugin: String): Option[JsObject] =
+    route.flatMap(r => pluginsOf(r).find(_.select("plugin").asOptString.contains(plugin)))
+
+  private def limitOf(config: JsValue, key: String): JsValue =
+    config.select(key).asOpt[Long].filter(v => v > 0 && v < Unlimited && v != CoreUnlimited).map(JsNumber(_)).getOrElse(JsNull)
+
+  // the core plugins count their throttling over the throttling window of the gateway (10 seconds by default): the
+  // studio speaks in calls per second
+  private def window: Long = math.max(1, environment.throttlingWindow).toLong
+  private def perSecondOf(config: JsValue, key: String): JsValue = limitOf(config, key) match {
+    case JsNumber(n) => JsNumber(math.max(1L, math.ceil(n.toDouble / window).toLong))
+    case other => other
+  }
+
+  /** the quotas of a server as its route has them */
+  protected def protectionOf(route: Option[JsObject]): JsObject = {
+    val service = firstPlugin(route, ServiceQuotasPlugin)
+    val callerQuotas = firstPlugin(route, CallerQuotasPlugin)
+    val callerThrottling = firstPlugin(route, CallerThrottlingPlugin)
+    val serviceConfig = service.map(p => objOf(p.select("config"))).getOrElse(Json.obj())
+    val quotasConfig = callerQuotas.map(p => objOf(p.select("config"))).getOrElse(Json.obj())
+    val throttlingConfig = callerThrottling.map(p => objOf(p.select("config"))).getOrElse(Json.obj())
+    val expression = quotasConfig.select("expression").asOptString.orElse(throttlingConfig.select("expression").asOptString).getOrElse(CallerIp)
+    def on(p: Option[JsObject]) = p.exists(_.select("enabled").asOptBoolean.getOrElse(true))
+    Json.obj(
+      "quotas" -> Json.obj(
+        "enabled" -> on(service),
+        "throttling_quota" -> perSecondOf(serviceConfig, "throttling_quota"),
+        "daily_quota" -> limitOf(serviceConfig, "daily_quota"),
+        "monthly_quota" -> limitOf(serviceConfig, "monthly_quota"),
+      ),
+      "caller_quotas" -> Json.obj(
+        "enabled" -> (on(callerQuotas) || on(callerThrottling)),
+        "by" -> (if (expression == CallerIp) "ip" else "expression"),
+        "expression" -> expression,
+        "throttling_quota" -> (if (on(callerThrottling)) perSecondOf(throttlingConfig, "throttling_quota") else JsNull).as[JsValue],
+        "daily_quota" -> limitOf(quotasConfig, "daily_quota"),
+        "monthly_quota" -> limitOf(quotasConfig, "monthly_quota"),
+      ),
+      "force_https" -> on(firstPlugin(route, ForceHttpsPlugin)),
+    )
+  }
+
+  private def limitFrom(o: JsObject, key: String): Option[Long] = o.value.get(key) match {
+    case Some(JsNumber(n)) if n > 0 => Some(n.toLong)
+    case Some(JsString(v)) => v.trim.toLongOption.filter(_ > 0)
+    case _ => None
+  }
+
+  /**
+   * The protection plugins of the route: a part the form leaves out keeps the plugin as it is; a plugin is only put
+   * on a route that had it or turns it on (a route without quotas keeps the plugins it had).
+   */
+  private def protectionHead(form: Option[JsObject], existing: Option[JsObject]): Seq[JsObject] = {
+    val current = protectionOf(existing)
+    val f = form.getOrElse(Json.obj())
+    def section(key: String): JsObject = if (has(f, key)) obj(f, key).getOrElse(throw badRequest(s"'protection.$key' must be an object")) else objOf(current.select(key))
+    val quotas = section("quotas")
+    val caller = section("caller_quotas")
+    val by = string(caller, "by").getOrElse("ip")
+    if (by != "ip" && by != "expression") throw badRequest("'protection.caller_quotas.by' must be 'ip' or 'expression'")
+    val expression = if (by == "ip") CallerIp else string(caller, "expression").map(_.trim).filter(_.nonEmpty).getOrElse(throw badRequest("'protection.caller_quotas.expression' is required to count by an expression"))
+    val forceHttps = if (has(f, "force_https")) boolean(f, "force_https").getOrElse(false) else current.select("force_https").asOptBoolean.getOrElse(false)
+    // a plugin as the route had it, its other settings kept, or a new one
+    def instance(plugin: String, enabled: Boolean, config: JsObject): Option[JsObject] =
+      firstPlugin(existing, plugin) match {
+        case Some(p) => Some(p ++ Json.obj("enabled" -> enabled, "config" -> (objOf(p.select("config")) ++ config)))
+        case None if enabled => Some(pluginInstance(plugin, config))
+        case None => None
+      }
+    def limit(o: JsObject, key: String): Long = limitFrom(o, key).getOrElse(Unlimited)
+    def perWindow(o: JsObject, key: String): Long = limitFrom(o, key).map(_ * window).getOrElse(Unlimited)
+    val quotasOn = boolean(quotas, "enabled").getOrElse(false)
+    val callerOn = boolean(caller, "enabled").getOrElse(false)
+    val callerThrottling = limitFrom(caller, "throttling_quota")
+    Seq(
+      instance(ForceHttpsPlugin, forceHttps, Json.obj()),
+      instance(ServiceQuotasPlugin, quotasOn, Json.obj(
+        "throttling_quota" -> perWindow(quotas, "throttling_quota"),
+        "daily_quota" -> limit(quotas, "daily_quota"),
+        "monthly_quota" -> limit(quotas, "monthly_quota"),
+      )),
+      instance(CallerThrottlingPlugin, callerOn && callerThrottling.isDefined, Json.obj(
+        "throttling_quota" -> callerThrottling.map(_ * window).getOrElse(Unlimited),
+        "per_route" -> true,
+        "global" -> false,
+        "expression" -> expression,
+      )),
+      instance(CallerQuotasPlugin, callerOn && (limitFrom(caller, "daily_quota").isDefined || limitFrom(caller, "monthly_quota").isDefined), Json.obj(
+        "daily_quota" -> limit(caller, "daily_quota"),
+        "monthly_quota" -> limit(caller, "monthly_quota"),
+        "per_route" -> true,
+        "global" -> false,
+        "expression" -> expression,
+      )),
+    ).flatten
+  }
 
   // how a server is called: OAuth2, a key of the workspace, or nothing
   protected def authModeOf(server: JsObject): String =
@@ -164,6 +278,7 @@ trait McpStudioServers extends McpStudioApiCore {
       "openai_challenge_url" -> (if (exposureOf(slug, config).ownHost) JsString(s"${publicBaseOf(exposureOf(slug, config), config)}$OpenAiChallengePath") else JsNull).as[JsValue],
       "allowed_ip_addresses" -> ipAddressesOf(route, IpAllowPlugin),
       "blocked_ip_addresses" -> ipAddressesOf(route, IpBlockPlugin),
+      "protection" -> protectionOf(route),
     )
   }
 
@@ -253,17 +368,24 @@ trait McpStudioServers extends McpStudioApiCore {
   protected def urlOnHost(host: String, exposure: Exposure, config: McpStudioConfig): String = s"${publicBaseOf(Exposure(host, exposure.base), config)}/mcp"
 
   // the plugins of the route of a server, the ones added from the console kept between the studio ones
-  private def routePlugins(ws: Workspace, serverId: String, slug: String, mode: String, challenge: Option[String], existing: Option[JsObject], allowed: Seq[String], blocked: Seq[String], otherHosts: Seq[String]): JsArray = {
+  private def routePlugins(ws: Workspace, serverId: String, slug: String, mode: String, challenge: Option[String], existing: Option[JsObject], allowed: Seq[String], blocked: Seq[String], otherHosts: Seq[String], protection: Option[JsObject]): JsArray = {
     val config = McpStudioConfig.current(environment)
     val exposure = exposureOf(slug, config)
     val oauth = mode == "oauth"
     val challengePaths = if (challenge.isDefined && exposure.ownHost) Seq(OpenAiChallengePath) else Seq.empty
-    val foreign = existing.map(r => pluginsOf(r).filterNot(p => p.select("plugin").asOptString.exists(studioPlugins.contains))).getOrElse(Seq.empty)
+    val foreign = existing.map { r =>
+      val all = pluginsOf(r)
+      // the first instance of a protection plugin is the studio's, the others were added from the console
+      all.zipWithIndex.filterNot { case (p, i) =>
+        val id = p.select("plugin").asOptString.getOrElse("")
+        studioPlugins.contains(id) && (!protectionPlugins.contains(id) || all.indexWhere(_.select("plugin").asOptString.contains(id)) == i)
+      }.map(_._1)
+    }.getOrElse(Seq.empty)
     def only(paths: Seq[String])(p: JsObject): JsObject = p ++ Json.obj("include" -> paths)
     val head = Seq(
       pluginInstance(IpAllowPlugin, Json.obj("addresses" -> allowed), Json.obj("validate_access" -> 0), enabled = allowed.nonEmpty),
       pluginInstance(IpBlockPlugin, Json.obj("addresses" -> blocked), Json.obj("validate_access" -> 1), enabled = blocked.nonEmpty),
-    ) ++ (if (mode != "apikey") Seq.empty else Seq(
+    ) ++ protectionHead(protection, existing) ++ (if (mode != "apikey") Seq.empty else Seq(
       // the whole route needs a key of the workspace (a preset applies to every path of its route), but the proof of
       // the publisher OpenAI reads
       pluginInstance(ConsumerPresetPlugin, Json.obj("ref" -> JsNull, "tags" -> Json.arr(consumerTagOf(ws.id)))) ++
@@ -289,7 +411,7 @@ trait McpStudioServers extends McpStudioApiCore {
     JsArray(head ++ foreign ++ tail)
   }
 
-  private def serverRoute(ws: Workspace, serverId: String, slug: String, name: String, description: String, enabled: Boolean, mode: String, challenge: Option[String], existing: Option[JsObject], allowed: Seq[String], blocked: Seq[String], otherHosts: Seq[String]): JsObject = {
+  private def serverRoute(ws: Workspace, serverId: String, slug: String, name: String, description: String, enabled: Boolean, mode: String, challenge: Option[String], existing: Option[JsObject], allowed: Seq[String], blocked: Seq[String], otherHosts: Seq[String], protection: Option[JsObject]): JsObject = {
     val config = McpStudioConfig.current(environment)
     val exposure = exposureOf(slug, config)
     val template = existing.getOrElse(Routes.template())
@@ -317,7 +439,7 @@ trait McpStudioServers extends McpStudioApiCore {
         "rewrite" -> false,
         "load_balancing" -> Json.obj("type" -> "RoundRobin"),
       )),
-      "plugins" -> routePlugins(ws, serverId, slug, mode, challenge, existing, allowed, blocked, otherHosts),
+      "plugins" -> routePlugins(ws, serverId, slug, mode, challenge, existing, allowed, blocked, otherHosts, protection),
     )
   }
 
@@ -463,7 +585,7 @@ trait McpStudioServers extends McpStudioApiCore {
       )
       saved <- if (existing.isDefined) McpVirtualServers.update(entity) else McpVirtualServers.create(entity)
       _ <- ensureGroup(ws)
-      routeEntity = serverRoute(ws, serverId, slug, name, description, enabled, mode, challenge, route, allowed, blocked, otherHosts)
+      routeEntity = serverRoute(ws, serverId, slug, name, description, enabled, mode, challenge, route, allowed, blocked, otherHosts, obj(form, "protection"))
       savedRoute <- (if (route.isDefined) Routes.update(routeEntity) else Routes.create(routeEntity)).recoverWith { case e: Throwable =>
         // a server never stays without its route
         (if (existing.isEmpty) McpVirtualServers.delete(serverId).recover { case _ => () } else ().vfuture).flatMap(_ => Future.failed(e))
@@ -717,8 +839,13 @@ trait McpStudioServers extends McpStudioApiCore {
       "forward_client_hints" -> source.select("forward_client_hints").asOptBoolean.getOrElse(false),
       "openapi" -> (if (kind == "openapi") options - "headers" - "timeout" else Json.obj()),
       "used_by" -> servers.filter(s => stringsOf(s.select("config").select("mcp_refs")).contains(id)).map(McpVirtualServers.idOf),
+      "version" -> copyVersionOf(source),
     )
   }
+
+  // the version of a publication an entity was copied for (`v2`), shown next to its name: the copies keep the names
+  protected def copyVersionOf(entity: JsValue): JsValue =
+    metaOf(entity, "mcp_studio_copy_for").flatMap(_.split(":v").lastOption).filter(_.nonEmpty).map(v => JsString(s"v$v")).getOrElse(JsNull)
 
   // the transport of a source from a form: an MCP server by url, or an OpenAPI spec (see the functions part)
   protected def sourceTransportFrom(form: JsObject, current: JsObject): JsObject = {

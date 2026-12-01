@@ -3,7 +3,8 @@ import { useWorkspace } from '../App';
 import { Badge, Card, CopyButton, Empty, Field, Loading, PageHeader, Select, TextInput, useAsync } from '../../components/ui';
 import { Icon } from '../../components/icons';
 import { itemsOf, scalarOf } from '../../lib/analytics';
-import { fmtDate, fmtMs } from '../../lib/format';
+import { fmtDate, fmtInt, fmtMs, fmtRelative } from '../../lib/format';
+import { backend } from '../../lib/backend';
 import { JsonBlock } from '../components/toolresult';
 import { barsOf, mcpQuery, ObserveBar, QueryState, useObserve } from '../components/observe';
 import { useQueryState } from '../../lib/router';
@@ -166,6 +167,80 @@ function CallDetail({ workspace, row, server }) {
   );
 }
 
+const UNITS = { h: 3600000, d: 86400000 };
+// the bounds of a period of the studio, in epoch millis
+function boundsOf(period) {
+  const range = /^(\d+)_(\d+)$/.exec(period || '');
+  if (range) return { from: Number(range[1]), to: Number(range[2]) };
+  const m = /^(\d+)([hd])$/.exec(period || '24h') || [null, '24', 'h'];
+  return { from: Date.now() - Number(m[1]) * UNITS[m[2]], to: Date.now() };
+}
+
+/**
+ * Whether the audit trail is sealed, and the seals of the period checked again on demand: their signature, their
+ * chain, and their calls read again (a call changed, removed or added after its seal shows).
+ */
+function IntegrityStrip({ workspace, period }) {
+  const status = useAsync(() => backend.run('audit.seals', workspace.id).catch((e) => ({ error: e })), [workspace.id]);
+  const [report, setReport] = useState(null);
+  const [checking, setChecking] = useState(false);
+  useEffect(() => setReport(null), [period]);
+  const s = status.data;
+  if (!s || s.error) return null;
+  if (!s.enabled && !s.last) {
+    return (
+      <div className="integrity row faint small">
+        <Icon name="lock" />
+        The audit trail is not sealed: turn on « Seal the audit trail » in the danger zone of Otoroshi (MCP Studio).
+      </div>
+    );
+  }
+  const verify = () => {
+    setChecking(true);
+    backend
+      .run('audit.verify', workspace.id, { body: boundsOf(period) })
+      .then(setReport)
+      .catch((e) => setReport({ error: e.message }))
+      .finally(() => setChecking(false));
+  };
+  const altered = report && !report.error ? report.seals.filter((x) => !x.ok) : [];
+  return (
+    <div className={`integrity stack tight ${report && !report.error ? (report.intact ? 'ok' : 'ko') : ''}`}>
+      <div className="row between">
+        <div className="row" style={{ gap: 8 }}>
+          <Icon name="lock" />
+          {s.last ? (
+            <span className="small">
+              Sealed up to <strong title={fmtDate(s.sealed_until)}>{fmtRelative(s.sealed_until)}</strong> · {fmtInt(s.last.seq)} seal{s.last.seq === 1 ? '' : 's'}
+              {s.unsealed > 0 ? ` · ${fmtInt(s.unsealed)} newer calls waiting for their seal` : ''}
+            </span>
+          ) : (
+            <span className="small">Sealing on: the first seal comes with the next calls.</span>
+          )}
+          {report && !report.error && (report.intact ? <Badge kind="positive">Intact</Badge> : <Badge kind="negative">{`${report.altered} seal${report.altered === 1 ? '' : 's'} broken`}</Badge>)}
+        </div>
+        <button className="btn sm" disabled={checking || !s.last} onClick={verify} title="Check the signatures and the chain of the seals of the period, and read their calls again">
+          <Icon name="check" />
+          {checking ? 'Checking…' : 'Verify the period'}
+        </button>
+      </div>
+      {report && report.error && <div className="alert error small">{report.error}</div>}
+      {report && !report.error && (
+        <span className="faint small">
+          {report.checked === 0
+            ? 'No seal in this period.'
+            : `${fmtInt(report.checked)} seal${report.checked === 1 ? '' : 's'}, ${fmtInt(report.calls)} call${report.calls === 1 ? '' : 's'} checked: signatures, chain, and the calls read again.`}
+        </span>
+      )}
+      {altered.map((x) => (
+        <div key={x.seq} className="small negative-text">
+          Seal #{x.seq} ({fmtDate(x.from)} – {fmtDate(x.to)}): {x.issues.join('; ')}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function AuditPage() {
   const { workspace } = useWorkspace();
   const observe = useObserve('audit', '24h');
@@ -195,6 +270,7 @@ export function AuditPage() {
       <PageHeader title="Audit trail" description="Every call of the servers, one by one: who, with which client, what it did, and how it went.">
         <ObserveBar workspace={workspace} observe={observe} loading={first.loading} loadedAt={first.loadedAt} onRefresh={first.reload} />
       </PageHeader>
+      <IntegrityStrip workspace={workspace} period={observe.period} />
       <SubjectsStrip workspace={workspace} observe={observe} />
       <div className="card row" style={{ gap: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
         <Field label="Tool">

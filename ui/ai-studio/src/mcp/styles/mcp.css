@@ -164,3 +164,8 @@ td.mono .badge, .check .badge { margin-left: 6px; vertical-align: middle; }
 .version-card.current { border-color: var(--grape); box-shadow: 0 0 0 1px var(--accent-subtle); }
 .link-button { background: none; border: none; padding: 0; text-align: left; color: var(--accent-text); cursor: pointer; font: inherit; }
 .link-button:hover { text-decoration: underline; }
+
+/* the seals of the audit trail */
+.integrity { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 14px; background: var(--surface); }
+.integrity.ok { border-color: var(--positive-text); }
+.integrity.ko { border-color: var(--negative-text); }

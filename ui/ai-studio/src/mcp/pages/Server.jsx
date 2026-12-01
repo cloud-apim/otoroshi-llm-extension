@@ -264,6 +264,7 @@ function ToolsTab({ server, onSaved }) {
               <label key={f.id} className="check">
                 <input type="checkbox" disabled={!write} checked={picked.includes(f.id)} onChange={(e) => setPicked(e.target.checked ? [...picked, f.id] : picked.filter((x) => x !== f.id))} />
                 <span className="mono">{f.name}</span>
+                {f.version && <Badge title="A copy made for this version of a published server">{f.version}</Badge>}
                 {f.app && (
                   <Badge kind="info" title="Its result shows in an app">
                     App
@@ -354,6 +355,113 @@ function ScopesEditor({ value, onChange, tools, disabled }) {
   );
 }
 
+// a limit: a number, or nothing for no limit
+function LimitInput({ value, onChange, placeholder = 'no limit' }) {
+  return (
+    <input
+      className="input"
+      type="number"
+      min="1"
+      value={value || ''}
+      placeholder={placeholder}
+      onChange={(e) => {
+        const n = Number(e.target.value);
+        onChange(n > 0 ? n : null);
+      }}
+    />
+  );
+}
+
+// the defaults offered when quotas are turned on, those of a server published in ChatGPT
+const SERVER_QUOTAS = { throttling_quota: 50, daily_quota: 50000, monthly_quota: 1000000 };
+const CALLER_QUOTAS = { by: 'ip', expression: '${req.ip}', throttling_quota: 5, daily_quota: 10000, monthly_quota: 300000 };
+
+/**
+ * The quotas of a server, on its route: all its callers together (a ceiling the server never goes past, whoever
+ * calls it), each caller (by its address or by what an expression reads of the request), and https only. Bans and
+ * attacks are the Threat Studio's.
+ */
+function QuotasCard({ value, onChange }) {
+  const quotas = value.quotas || {};
+  const caller = value.caller_quotas || {};
+  const setQuotas = (patch) => onChange({ ...value, quotas: { ...quotas, ...patch } });
+  const setCaller = (patch) => onChange({ ...value, caller_quotas: { ...caller, ...patch } });
+  const turnOn = (current, defaults) => {
+    const empty = !current.throttling_quota && !current.daily_quota && !current.monthly_quota;
+    return { ...(empty ? defaults : {}), enabled: true };
+  };
+  return (
+    <Card title="Quotas" description="Calls the server takes, counted by the gateway before anything else runs. Bans and attacks are handled by the Threat Studio.">
+      <div className="stack">
+        <div className="stack tight">
+          <label className="check">
+            <Toggle value={!!quotas.enabled} onChange={(on) => setQuotas(on ? turnOn(quotas, SERVER_QUOTAS) : { enabled: false })} />
+            <strong>All callers together</strong>
+            <span className="faint small">a ceiling for the whole server, whoever calls it</span>
+          </label>
+          {quotas.enabled && (
+            <div className="grid cols-3">
+              <Field label="Per second">
+                <LimitInput value={quotas.throttling_quota} onChange={(throttling_quota) => setQuotas({ throttling_quota })} />
+              </Field>
+              <Field label="Per day">
+                <LimitInput value={quotas.daily_quota} onChange={(daily_quota) => setQuotas({ daily_quota })} />
+              </Field>
+              <Field label="Per month">
+                <LimitInput value={quotas.monthly_quota} onChange={(monthly_quota) => setQuotas({ monthly_quota })} />
+              </Field>
+            </div>
+          )}
+        </div>
+        <div className="stack tight">
+          <label className="check">
+            <Toggle value={!!caller.enabled} onChange={(on) => setCaller(on ? turnOn(caller, CALLER_QUOTAS) : { enabled: false })} />
+            <strong>Each caller</strong>
+            <span className="faint small">the share of one caller, so one never takes everything</span>
+          </label>
+          {caller.enabled && (
+            <>
+              <div className="grid cols-2">
+                <Field label="A caller is" hint="Assistants call from a few shared addresses: count their users by what they send, as ChatGPT names its user in x-openai-subject.">
+                  <Select
+                    value={caller.by || 'ip'}
+                    onChange={(by) => setCaller({ by, expression: by === 'ip' ? '${req.ip}' : caller.expression && caller.expression !== '${req.ip}' ? caller.expression : '${req.headers.x-openai-subject}' })}
+                    options={[
+                      { value: 'ip', label: 'Its IP address' },
+                      { value: 'expression', label: 'What an expression reads of the request' },
+                    ]}
+                  />
+                </Field>
+                {caller.by === 'expression' && (
+                  <Field label="Expression" hint="An Otoroshi expression: ${req.headers.name}, ${req.ip}, ${apikey.id}…">
+                    <TextInput className="mono" value={caller.expression || ''} onChange={(expression) => setCaller({ expression })} />
+                  </Field>
+                )}
+              </div>
+              <div className="grid cols-3">
+                <Field label="Per second">
+                  <LimitInput value={caller.throttling_quota} onChange={(throttling_quota) => setCaller({ throttling_quota })} />
+                </Field>
+                <Field label="Per day">
+                  <LimitInput value={caller.daily_quota} onChange={(daily_quota) => setCaller({ daily_quota })} />
+                </Field>
+                <Field label="Per month">
+                  <LimitInput value={caller.monthly_quota} onChange={(monthly_quota) => setCaller({ monthly_quota })} />
+                </Field>
+              </div>
+            </>
+          )}
+        </div>
+        <label className="check">
+          <Toggle value={!!value.force_https} onChange={(force_https) => onChange({ ...value, force_https })} />
+          <strong>HTTPS only</strong>
+          <span className="faint small">a call in plain http is redirected to https</span>
+        </label>
+      </div>
+    </Card>
+  );
+}
+
 function SecurityTab({ server, onSaved }) {
   const { workspace, info } = useWorkspace();
   const can = useCan();
@@ -365,6 +473,7 @@ function SecurityTab({ server, onSaved }) {
     tool_rate_limits: server.tool_rate_limits,
     allowed_ip_addresses: server.allowed_ip_addresses,
     blocked_ip_addresses: server.blocked_ip_addresses,
+    protection: server.protection,
   }));
   const [saving, setSaving] = useState(false);
   const preview = useAsync(() => backend.run('servers.preview', workspace.id, { sid: server.id, body: {} }), [workspace.id, server.id]);
@@ -473,6 +582,7 @@ function SecurityTab({ server, onSaved }) {
           </table>
         )}
       </Card>
+      {form.protection && <QuotasCard value={form.protection} onChange={(protection) => set({ protection })} />}
       <Card title="Network" description="Addresses or CIDR ranges, one per line.">
         <div className="grid cols-2">
           <Field label="Only from">

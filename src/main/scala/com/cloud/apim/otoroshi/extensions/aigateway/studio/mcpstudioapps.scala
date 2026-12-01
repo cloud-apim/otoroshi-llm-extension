@@ -66,6 +66,7 @@ trait McpStudioApps extends McpStudioOps {
       "invoking" -> app.select("invoking").asOpt[JsValue].getOrElse(JsNull).as[JsValue],
       "invoked" -> app.select("invoked").asOpt[JsValue].getOrElse(JsNull).as[JsValue],
       "bindings" -> appBindingsOf(id, servers),
+      "version" -> copyVersionOf(app),
     ) ++ (if (withFiles) Json.obj("files" -> files) else Json.obj())
   }
 

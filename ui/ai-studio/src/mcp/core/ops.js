@@ -108,6 +108,10 @@ export const ops = defineOps({
 
   // the activity of the servers, always narrowed to the workspace (or one of its servers) by the api
   'analytics.query': { access: 'activity:read', method: 'POST', path: '/analytics/_query' },
+  // the seals of the audit trail of the organization of the workspace (danger zone: seal the audit trail)
+  'audit.seals': { access: 'activity:read', method: 'GET', path: '/audit/_seals' },
+  'audit.verify': { access: 'activity:read', method: 'POST', path: '/audit/_verify' },
+  'audit.keys': { access: 'activity:read', method: 'GET', path: '/audit/_seal-keys' },
 
   // alerts, the channels they are posted to, and the probes of the sources
   'alerts.list': { access: 'activity:read', method: 'GET', path: '/alerts' },

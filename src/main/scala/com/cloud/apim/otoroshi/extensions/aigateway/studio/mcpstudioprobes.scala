@@ -42,6 +42,8 @@ object McpStudioProbes {
           lastRun.set(System.currentTimeMillis())
           runAll(env, ext)
         }
+        // the seals of the audit trail, when they are on
+        McpAuditSealing.tick(env)
         // the planned switches of versions and the retirement of the old ones, every 30 seconds
         if (leader && McpStudioConfig.current(env).enabled && System.currentTimeMillis() - lastReleases.get() >= 30000L) {
           lastReleases.set(System.currentTimeMillis())

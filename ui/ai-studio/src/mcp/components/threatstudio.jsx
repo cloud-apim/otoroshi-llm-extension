@@ -9,11 +9,15 @@ const THREAT_STUDIO_API = '/bo/api/proxy/api/extensions/cloud-apim/extensions/wa
 
 export const threatStudioRuleOf = (workspace) => `mcp_studio_${workspace.id}`;
 
-export function ThreatStudioCard({ workspace, canWrite }) {
-  const toast = useToast();
+// one workspace of the Threat Studio per workspace of MCP Studio: it follows its name, and goes with it
+export const threatStudio = {
+  rename: (workspace, name) => request('PATCH', `${THREAT_STUDIO_API}/workspaces/${encodeURIComponent(threatStudioRuleOf(workspace))}`, { name: `MCP Studio - ${name}` }).catch(() => null),
+  remove: (workspace) => request('DELETE', `${THREAT_STUDIO_API}/workspaces/${encodeURIComponent(threatStudioRuleOf(workspace))}`).catch(() => null),
+};
+
+function useThreatWorkspace(workspace) {
   const id = threatStudioRuleOf(workspace);
-  const [busy, setBusy] = useState(false);
-  const rule = useAsync(
+  return useAsync(
     () =>
       request('GET', `${THREAT_STUDIO_API}/workspaces/${encodeURIComponent(id)}`).catch((e) => {
         if (e.status === 404) return null;
@@ -21,15 +25,66 @@ export function ThreatStudioCard({ workspace, canWrite }) {
       }),
     [id]
   );
-  const cover = () => {
+}
+
+function cover(workspace) {
+  return request('POST', `${THREAT_STUDIO_API}/workspaces`, {
+    id: threatStudioRuleOf(workspace),
+    name: `MCP Studio - ${workspace.name}`,
+    targets: [{ path: '$.metadata.mcp_studio_workspace', value: workspace.id }],
+    // monitoring first: nothing is blocked until it is armed in the Threat Studio
+    preset: { gate: true, bots: true, reputation: true, reputation_mode: 'monitor', response: true },
+  });
+}
+
+const threatWorkspaceUrl = (workspace, page = 'overview') => `/extensions/cloud-apim/threat-studio/workspaces/${encodeURIComponent(threatStudioRuleOf(workspace))}/${page}`;
+
+/**
+ * The way to the Threat Studio from a page of the studio: its workspace for this one, for the deeper view (incidents,
+ * bans, rules, bots), or the button that creates it.
+ */
+export function ThreatStudioLink({ workspace, canWrite, page = 'overview' }) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const rule = useThreatWorkspace(workspace);
+  if (rule.loading && !rule.data) return null;
+  if (rule.data)
+    return (
+      <a className="btn sm" href={threatWorkspaceUrl(workspace, page)}>
+        <Icon name="shield" />
+        More in the Threat Studio
+      </a>
+    );
+  if (!canWrite || rule.error) return null;
+  return (
+    <button
+      className="btn sm"
+      disabled={busy}
+      onClick={() => {
+        setBusy(true);
+        cover(workspace)
+          .then(() => {
+            toast.success('The Threat Studio covers the servers of this workspace');
+            rule.reload();
+          })
+          .catch(toast.error)
+          .finally(() => setBusy(false));
+      }}
+    >
+      <Icon name="shield" />
+      {busy ? 'Covering…' : 'Cover with the Threat Studio'}
+    </button>
+  );
+}
+
+export function ThreatStudioCard({ workspace, canWrite }) {
+  const toast = useToast();
+  const id = threatStudioRuleOf(workspace);
+  const [busy, setBusy] = useState(false);
+  const rule = useThreatWorkspace(workspace);
+  const coverIt = () => {
     setBusy(true);
-    request('POST', `${THREAT_STUDIO_API}/workspaces`, {
-      id,
-      name: `MCP Studio - ${workspace.name}`,
-      targets: [{ path: '$.metadata.mcp_studio_workspace', value: workspace.id }],
-      // monitoring first: nothing is blocked until it is armed in the Threat Studio
-      preset: { gate: true, bots: true, reputation: true, reputation_mode: 'monitor', response: true },
-    })
+    cover(workspace)
       .then(() => {
         toast.success('The Threat Studio covers the servers of this workspace');
         rule.reload();
@@ -46,13 +101,13 @@ export function ThreatStudioCard({ workspace, canWrite }) {
     >
       <div className="row">
         {covered ? (
-          <a className="btn" href={`/extensions/cloud-apim/threat-studio/workspaces/${encodeURIComponent(id)}/overview`}>
+          <a className="btn" href={threatWorkspaceUrl(workspace)}>
             <Icon name="shield" />
             Open its workspace in the Threat Studio
           </a>
         ) : (
           canWrite && (
-            <button className="btn primary" disabled={busy || rule.loading} onClick={cover}>
+            <button className="btn primary" disabled={busy || rule.loading} onClick={coverIt}>
               <Icon name="shield" />
               {busy ? 'Covering…' : 'Cover this workspace'}
             </button>

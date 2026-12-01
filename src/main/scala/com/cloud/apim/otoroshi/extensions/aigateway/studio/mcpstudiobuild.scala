@@ -51,6 +51,7 @@ trait McpStudioFunctions extends McpStudioServers {
       "workflow" -> (if (kind == "workflow") Json.obj("workflow_id" -> options.select("workflow_id").asOpt[JsValue].getOrElse(JsNull).as[JsValue]) else Json.obj()),
       "used_by" -> servers.filter(s => stringsOf(s.select("config").select("refs")).contains(id)).map(McpVirtualServers.idOf),
       "app" -> metaOf(fn, MetaFunctionApp).map(JsString.apply).getOrElse(JsNull).as[JsValue],
+      "version" -> copyVersionOf(fn),
     )
   }
 

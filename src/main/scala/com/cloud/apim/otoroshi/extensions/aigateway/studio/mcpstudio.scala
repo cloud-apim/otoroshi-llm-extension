@@ -32,6 +32,12 @@ case class McpStudioConfig(raw: JsObject) {
   // the environment this Otoroshi is (production, staging…): shown in the studio and before the alerts it posts
   def environment: Option[String] = raw.select("environment").asOptString.map(_.trim).filter(_.nonEmpty).map(_.take(32))
   def labelOf(workspace: String): String = environment.map(e => s"$e · $workspace").getOrElse(workspace)
+  // the seals of the audit trail (see McpAuditSeals), off by default
+  private def seals: JsObject = raw.select("audit_seals").asOpt[JsObject].getOrElse(Json.obj())
+  def sealsEnabled: Boolean = seals.select("enabled").asOptBoolean.getOrElse(false)
+  def sealsInterval: Long = seals.select("interval_seconds").asOpt[Long].filter(_ >= 10).getOrElse(60L)
+  def sealsLag: Long = seals.select("lag_seconds").asOpt[Long].filter(_ >= 0).getOrElse(120L)
+  def sealsKeypair: Option[String] = seals.select("keypair_ref").asOptString.map(_.trim).filter(_.nonEmpty)
 
   def frontendJson(env: Env): JsObject = Json.obj(
     "enabled" -> enabled,
@@ -43,6 +49,7 @@ case class McpStudioConfig(raw: JsObject) {
     "default_daily_quota" -> quota("default_daily_quota"),
     "default_monthly_quota" -> quota("default_monthly_quota"),
     "environment" -> environment.map(JsString.apply).getOrElse(JsNull).as[JsValue],
+    "audit_seals" -> sealsEnabled,
   )
 }
 
@@ -75,6 +82,9 @@ object McpStudioBackofficeJs {
       |    KEY.default_throttling_quota`,
       |    KEY.default_daily_quota`,
       |    KEY.default_monthly_quota`,
+      |    KEY.audit_seals.enabled`,
+      |    KEY.audit_seals.keypair_ref`,
+      |    KEY.audit_seals.interval_seconds`,
       |  ],
       |  schema: {
       |    [KEY.enabled`]: {
@@ -118,6 +128,18 @@ object McpStudioBackofficeJs {
       |    [KEY.default_monthly_quota`]: {
       |      type: 'number',
       |      props: { label: 'Default api key monthly quota', placeholder: '10000000' },
+      |    },
+      |    [KEY.audit_seals.enabled`]: {
+      |      type: 'bool',
+      |      props: { label: 'Seal the audit trail', help: 'The leader seals the MCP calls of the user analytics: hash chain, Merkle roots, signed seals. Needs a user analytics exporter' },
+      |    },
+      |    [KEY.audit_seals.keypair_ref`]: {
+      |      type: 'string',
+      |      props: { label: 'Key pair of the seals', placeholder: 'mcp-studio-audit-seals', help: 'The id of an RSA key pair certificate. Empty: one is created for the seals' },
+      |    },
+      |    [KEY.audit_seals.interval_seconds`]: {
+      |      type: 'number',
+      |      props: { label: 'Seal every (seconds)', placeholder: '60' },
       |    },
       |  }
       |},""".stripMargin.replace("KEY", key).replace("DOMAIN", domain.replace("'", ""))

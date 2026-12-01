@@ -4,9 +4,11 @@ import { Card, Field, PageHeader, Readonly, Select, TextInput, useAsync, useConf
 import { backend } from '../../lib/backend';
 import { chatApi } from '../lib/chat';
 import { useRouter } from '../../lib/router';
+import { threatStudio } from '../components/threatstudio';
 
 export function SettingsPage() {
-  const { workspace, reload } = useWorkspace();
+  const { workspace, reload, info } = useWorkspace();
+  const withThreatStudio = !!(info && info.integrations && info.integrations.threat_studio);
   const can = useCan();
   const toast = useToast();
   const confirm = useConfirm();
@@ -24,6 +26,8 @@ export function SettingsPage() {
       .run('workspace.update', workspace.id, { body: { name, description, settings: { chat_provider: chatProvider || null } } })
       .then(() => {
         toast.success('Workspace saved');
+        // its workspace of the Threat Studio follows its name
+        if (withThreatStudio && name !== workspace.name) threatStudio.rename(workspace, name);
         reload();
       })
       .catch(toast.error)
@@ -33,13 +37,15 @@ export function SettingsPage() {
   const remove = () =>
     confirm({
       title: `Delete ${workspace.name}?`,
-      message: 'Its servers stop answering, and their routes, sources, functions, apps, keys and alerts are deleted. This cannot be undone.',
+      message: 'Its servers stop answering, and their routes, sources, functions, apps, keys, alerts and publications are deleted, with its workspace of the Threat Studio. This cannot be undone.',
       danger: true,
       confirmLabel: 'Delete the workspace',
     }).then((ok) => {
       if (!ok) return;
       backend
         .run('workspace.delete', workspace.id)
+        // its workspace of the Threat Studio goes with it
+        .then(() => (withThreatStudio ? threatStudio.remove(workspace) : null))
         .then(() => {
           toast.success('Workspace deleted');
           reload();

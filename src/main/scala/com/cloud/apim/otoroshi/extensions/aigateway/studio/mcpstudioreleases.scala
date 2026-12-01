@@ -481,7 +481,7 @@ trait McpStudioReleases extends McpStudioPublish {
         "app_bindings" -> JsArray(liveView.select("app_bindings").asOpt[Seq[JsObject]].getOrElse(Seq.empty).map(b => b ++ Json.obj("app_ref" -> appCopies.getOrElse(b.select("app_ref").asString, b.select("app_ref").asString)))),
         "domains" -> Json.arr(),
         "openai_challenge" -> liveView.select("openai_challenge").asOpt[JsValue].getOrElse(JsNull).as[JsValue],
-      ) ++ JsObject(Seq("expose_as_meta", "meta_semantic_search", "structured_results", "resources_passthrough", "tool_scopes", "tool_rate_limits", "tool_cache_ttls", "zero_trust", "resources", "prompts", "overlays", "capture_payloads", "chatgpt_compat", "allowed_ip_addresses", "blocked_ip_addresses")
+      ) ++ JsObject(Seq("expose_as_meta", "meta_semantic_search", "structured_results", "resources_passthrough", "tool_scopes", "tool_rate_limits", "tool_cache_ttls", "zero_trust", "resources", "prompts", "overlays", "capture_payloads", "chatgpt_compat", "allowed_ip_addresses", "blocked_ip_addresses", "protection")
         .flatMap(k => liveView.select(k).asOpt[JsValue].map(k -> _)))
       created  <- saveServer(ws, candidateForm, None)
       cid       = created.select("id").asString

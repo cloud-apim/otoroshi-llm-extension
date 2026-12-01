@@ -893,5 +893,54 @@ class McpStudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assert(aiEntity("mcp-publications", pubId).isEmpty)
   }
 
+  test("the quotas of a server: all its callers together, each caller, https only, as core plugins of its route") {
+    val wsId = expect(mcpStudio("POST", "/workspaces", Json.obj("name" -> "Quotas")), 201).select("id").asString
+    val fid = expect(mcpStudio("POST", s"/workspaces/$wsId/functions", Json.obj("name" -> "get_flight_times", "kind" -> "http", "http" -> Json.obj("method" -> "GET", "url" -> s"http://localhost:$apiPort/flight"))), 201).select("id").asString
+    val server = expect(mcpStudio("POST", s"/workspaces/$wsId/servers", Json.obj("name" -> "Quota flights", "auth" -> Json.obj("mode" -> "public"), "functions" -> Json.arr(fid))), 201)
+    val sid = server.select("id").asString
+    val routeId = server.select("route_id").asString
+    def plugins() = entity("proxy.otoroshi.io", "routes", routeId).get.select("plugins").as[Seq[JsObject]]
+    def ids() = plugins().map(_.select("plugin").asString.split('.').last)
+    val quotaPlugins = Seq("NgServiceQuotas", "NgCustomQuotas", "NgCustomThrottling", "ForceHttpsTraffic")
+    // without quotas, the route has the plugins it always had
+    assertEquals(server.select("protection").select("quotas").select("enabled").as[Boolean], false)
+    assert(!ids().exists(quotaPlugins.contains), ids().toString)
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("description" -> "no quotas")), 200)
+    assert(!ids().exists(quotaPlugins.contains), ids().toString)
+    // the whole server: 2 calls a day
+    val limited = expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("protection" -> Json.obj("quotas" -> Json.obj("enabled" -> true, "throttling_quota" -> 100, "daily_quota" -> 2)))), 200)
+    assertEquals(limited.select("protection").select("quotas").select("daily_quota").asOpt[Long], Some(2L))
+    assertEquals(limited.select("protection").select("quotas").select("monthly_quota").asOpt[Long], None)
+    assertEquals(plugins().find(_.select("plugin").asString.endsWith("NgServiceQuotas")).get.select("config").select("daily_quota").as[Long], 2L)
+    // per second in the studio, per throttling window (10 seconds) in the core plugin
+    assertEquals(limited.select("protection").select("quotas").select("throttling_quota").asOpt[Long], Some(100L))
+    assertEquals(plugins().find(_.select("plugin").asString.endsWith("NgServiceQuotas")).get.select("config").select("throttling_quota").as[Long], 1000L)
+    def call() = client.call("POST", s"http://quota-flights.oto.tools:$port/mcp", Map.empty, Some(Json.obj("jsonrpc" -> "2.0", "id" -> 1, "method" -> "tools/list"))).awaitf(30.seconds).status
+    eventually("the quotas on the route") { call() != 200 || call() != 200 || call() != 200 }
+    assertNotEquals(call(), 200)
+    // turned off: the plugin stays on the route, off, and remembers its limits
+    val off = expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("protection" -> Json.obj("quotas" -> Json.obj("enabled" -> false, "daily_quota" -> 2)))), 200)
+    assertEquals(off.select("protection").select("quotas").select("enabled").as[Boolean], false)
+    assertEquals(off.select("protection").select("quotas").select("daily_quota").asOpt[Long], Some(2L))
+    assertEquals(plugins().find(_.select("plugin").asString.endsWith("NgServiceQuotas")).get.select("enabled").as[Boolean], false)
+    eventually("the quotas off") { call() == 200 }
+    // each caller, by its ip or by an expression; https only
+    val callers = expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("protection" -> Json.obj(
+      "caller_quotas" -> Json.obj("enabled" -> true, "by" -> "expression", "expression" -> "${req.headers.x-openai-subject}", "throttling_quota" -> 5, "daily_quota" -> 1000),
+      "force_https" -> true,
+    ))), 200)
+    val caller = callers.select("protection").select("caller_quotas")
+    assertEquals(caller.select("by").asString, "expression")
+    assertEquals(caller.select("throttling_quota").asOpt[Long], Some(5L))
+    assertEquals(caller.select("daily_quota").asOpt[Long], Some(1000L))
+    assertEquals(callers.select("protection").select("force_https").as[Boolean], true)
+    assert(Seq("NgCustomQuotas", "NgCustomThrottling", "ForceHttpsTraffic").forall(ids().contains), ids().toString)
+    assertEquals(plugins().find(_.select("plugin").asString.endsWith("NgCustomQuotas")).get.select("config").select("expression").asString, "${req.headers.x-openai-subject}")
+    // kept when the server is saved without them, and copied by a candidate
+    assertEquals(expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("description" -> "kept")), 200).select("protection").select("caller_quotas").select("daily_quota").asOpt[Long], Some(1000L))
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("protection" -> Json.obj("caller_quotas" -> Json.obj("enabled" -> true, "by" -> "expression")))), 400)
+    expect(mcpStudio("DELETE", s"/workspaces/$wsId"), 204)
+  }
+
   def aiEntityOf(group: String, plural: String, id: String): Option[JsObject] = entity(group, plural, id)
 }

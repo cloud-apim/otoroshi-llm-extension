@@ -450,7 +450,9 @@ function FunctionsList() {
             <tbody>
               {list.map((f) => (
                 <tr key={f.id} className="clickable" onClick={() => open(f.id)}>
-                  <td className="mono">{f.name}</td>
+                  <td className="mono">
+                    {f.name} {f.version && <Badge title="A copy made for this version of a published server">{f.version}</Badge>}
+                  </td>
                   <td>
                     <Badge>{(KINDS.find((k) => k.value === f.kind) || {}).label || f.kind}</Badge>
                   </td>

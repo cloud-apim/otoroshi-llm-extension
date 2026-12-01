@@ -1,4 +1,4 @@
-import { useWorkspace } from '../App';
+import { useCan, useWorkspace } from '../App';
 import { Card, Empty, PageHeader, useAsync } from '../../components/ui';
 import { AreaChart, StackedBars } from '../../components/charts';
 import { Kpi } from '../../components/usage';
@@ -6,6 +6,7 @@ import { compareOf, itemsOf, scalarOf, seriesOf, totalPoints } from '../../lib/a
 import { fmtDate, fmtInt, fmtMs, fmtNumber, fmtPercent } from '../../lib/format';
 import { useRouter } from '../../lib/router';
 import { barsOf, DataTable, Donut, HBars, mcpQuery, ObserveBar, QueryState, useObserve } from '../components/observe';
+import { ThreatStudioLink } from '../components/threatstudio';
 
 const fmtRate = (v) => fmtPercent(v);
 const bucketOf = (res) => res && res.meta && res.meta.bucket;
@@ -322,6 +323,7 @@ export function GatewayPage() {
 
 export function SecurityPage() {
   const { workspace, info } = useWorkspace();
+  const can = useCan();
   const observe = useObserve('security');
   const threatStudio = !!(info && info.integrations && info.integrations.threat_studio);
   const state = useAsync(async () => {
@@ -340,6 +342,11 @@ export function SecurityPage() {
   return (
     <div className="content wide">
       <Header title="Security" description="What the gateway caught: rug pulls, poisoned descriptions and results, secrets redacted, and the attacks the Threat Studio stopped." observe={observe} state={state} />
+      {threatStudio && (
+        <div className="row end">
+          <ThreatStudioLink workspace={workspace} canWrite={can('config:write')} />
+        </div>
+      )}
       <QueryState state={state}>
         {d && (
           <div className="stack">

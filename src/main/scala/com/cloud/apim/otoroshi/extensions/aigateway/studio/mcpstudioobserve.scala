@@ -75,9 +75,36 @@ trait McpStudioObserve extends McpStudioIdentity {
     } yield result
   }
 
+  // the seals of the audit trail live in the database of the user analytics, read on the leader
+  private def withAnalyticsDb(f: (otoroshi.next.analytics.exporter.UserAnalyticsExporterSettings, io.vertx.sqlclient.Pool) => Future[JsObject]): Future[Result] =
+    if (!(environment.clusterConfig.mode.isOff || environment.clusterConfig.mode.isLeader)) throw notFound("leader-only endpoint")
+    else otoroshi.next.analytics.exporter.UserAnalyticsExporterRegistry.activeRunning(using environment, ec).flatMap {
+      case None => Results.PreconditionFailed(Json.obj("error" -> "precondition_failed", "error_description" -> "no active user-analytics exporter")).vfuture
+      case Some((settings, pool)) => f(settings, pool).map(ok)
+    }
+
   protected def observeRoutes: Seq[AdminExtensionAdminApiRoute] = Seq(
     route("POST", "/workspaces/:id/analytics/_query", wantsBody = true) {
       withWorkspace(ws => runAnalytics(ws, call.form))
+    },
+    // the seals of the audit trail of the organization of the workspace: the last one, the calls not sealed yet
+    route("GET", "/workspaces/:id/audit/_seals") {
+      withWorkspace { ws =>
+        val config = McpStudioConfig.current(environment)
+        withAnalyticsDb((s, pool) => McpAuditSeals.status(s, pool, ws.tenant).map(_ ++ Json.obj("enabled" -> config.sealsEnabled, "kid" -> McpAuditSealKeys.certIdOf(environment))))
+      }
+    },
+    // the seals of a period checked again: signatures, hashes, chain, and their calls read again
+    route("POST", "/workspaces/:id/audit/_verify", wantsBody = true) {
+      withWorkspace { ws =>
+        val to = call.form.select("to").asOpt[Long].map(java.time.Instant.ofEpochMilli).getOrElse(java.time.Instant.now())
+        val from = call.form.select("from").asOpt[Long].map(java.time.Instant.ofEpochMilli).getOrElse(to.minusSeconds(24 * 3600))
+        withAnalyticsDb((s, pool) => McpAuditSeals.verify(s, pool, kid => McpAuditSealKeys.algorithmOf(kid)(using environment), ws.tenant, from, to))
+      }
+    },
+    // the public keys of the seals, to check them anywhere
+    route("GET", "/workspaces/:id/audit/_seal-keys") {
+      withWorkspace(ws => withAnalyticsDb((s, pool) => McpAuditSeals.kids(s, pool, ws.tenant).map(kids => McpAuditSealKeys.jwks(kids :+ McpAuditSealKeys.certIdOf(environment)))))
     },
   )
 }
