@@ -18,9 +18,12 @@
 //   --force  writes a file even when it lost more than 20% of its entries
 //   --out    writes the files in another directory than src/main/resources/data
 //
-// The Coding Index comes from the free data api of Artificial Analysis (https://artificialanalysis.ai/documentation),
-// which needs a key: set ARTIFICIAL_ANALYSIS_API_KEY. Without it that file is left as it is, and the other ones are
-// refreshed. Their data must be attributed to https://artificialanalysis.ai/, which the documentation of the router does.
+// The Coding Index comes from the data api of Artificial Analysis (https://artificialanalysis.ai/data-api), which needs
+// a key: set ARTIFICIAL_ANALYSIS_API_KEY. Without it that file is left as it is, and the other ones are refreshed.
+// Since November 2026 only its Pro tier gives the index: its legacy /api/v2/data endpoints answer 410, and its free tier
+// lists the models with the index left null. With a free key the file is left as it is too. Their data must be
+// attributed to https://artificialanalysis.ai/, which the documentation of the router does, and their terms decide what
+// may be redistributed: read them before committing a refreshed file.
 //
 // Requires node 18 or later (global fetch), no dependency.
 
@@ -40,11 +43,69 @@ function invalid(message) {
   throw new Error(`unexpected content: ${message}`);
 }
 
+// a source that can not be refreshed for a reason that is not a failure (a key without access to it): its file is left
+// as it is, and the run only fails when that source was asked for by name
+class Skipped extends Error {}
+
+// an answer of an upstream api that is not a 2xx, with what it said
+class HttpError extends Error {
+  constructor(status, body) {
+    super(`HTTP ${status}${status === 401 || status === 403 ? ', the api key was refused' : ''}`);
+    this.status = status;
+    this.body = body;
+  }
+}
+
 const MODELS_DEV_URL = 'https://models.dev/catalog.json';
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/models';
-const ARTIFICIAL_ANALYSIS_URL = 'https://artificialanalysis.ai/api/v2/data/llms/models';
+// the language models of the Pro tier, paginated (`pagination.has_more`, `?page=`). The free tier is the same list at
+// `/free`, without the coding index
+const ARTIFICIAL_ANALYSIS_URL = 'https://artificialanalysis.ai/api/v2/language/models';
 const ARTIFICIAL_ANALYSIS_KEY = 'ARTIFICIAL_ANALYSIS_API_KEY';
+const ARTIFICIAL_ANALYSIS_MAX_PAGES = 50;
 const CODING_INDEX = 'artificial_analysis_coding_index';
+
+// every page of the models of Artificial Analysis, as one answer with all of them in `data`
+async function artificialAnalysisModels(entry) {
+  const headers = entry.headers();
+  let first;
+  const data = [];
+  for (let page = 1; page <= ARTIFICIAL_ANALYSIS_MAX_PAGES; page++) {
+    const url = new URL(entry.url);
+    if (page > 1) url.searchParams.set('page', String(page));
+    let text;
+    try {
+      text = await download(url.toString(), headers);
+    } catch (e) {
+      if (e.cause instanceof HttpError && e.cause.status === 403) {
+        let said = '';
+        try {
+          said = JSON.parse(e.cause.body).error || '';
+        } catch (_) {}
+        throw new Skipped(`the key has no access to the coding index, only given by the Pro tier of the api${said ? ` (${said})` : ''}`);
+      }
+      throw e;
+    }
+    let json;
+    try {
+      json = JSON.parse(text);
+    } catch (e) {
+      throw new Error(`not json: ${e.message}`);
+    }
+    if (!isObject(json) || !Array.isArray(json.data)) invalid(`no \`data\` array on page ${page}`);
+    first = first || json;
+    data.push(...json.data);
+    if (!isObject(json.pagination) || !json.pagination.has_more || json.data.length === 0) {
+      const all = { ...first, data };
+      delete all.pagination;
+      if (all.tier && all.tier !== 'pro' && codingIndexed(all).length === 0) {
+        throw new Skipped(`the ${all.tier} tier of the api gives no coding index, only its Pro tier does`);
+      }
+      return all;
+    }
+  }
+  throw new Error(`more than ${ARTIFICIAL_ANALYSIS_MAX_PAGES} pages`);
+}
 
 // The models Artificial Analysis gave a coding index, as the bundled file keeps them: its api answers with
 // `data`, a list of models with their `evaluations`, the bundled file is `{ models: [{ slug, coding_index }] }`
@@ -58,7 +119,8 @@ function codingIndexed(json) {
     .map((m) => ({
       slug: m.slug,
       name: m.name,
-      creator: isObject(m.model_creator) ? m.model_creator.slug : undefined,
+      // informative, the router does not read it: the free tier of the api has no slug for a creator, only its name
+      creator: isObject(m.model_creator) ? m.model_creator.slug ?? m.model_creator.name : undefined,
       coding_index: m.evaluations[CODING_INDEX],
     }));
 }
@@ -147,6 +209,7 @@ const SOURCES = [
     // the name of the environment variable holding the api key this source cannot be read without
     key: ARTIFICIAL_ANALYSIS_KEY,
     headers: () => ({ 'x-api-key': process.env[ARTIFICIAL_ANALYSIS_KEY] }),
+    load: artificialAnalysisModels,
     count: (json) => codingIndexed(json).length,
     // the scores alone, the best coders first: what the router reads, in an order that does not move for nothing
     format: (json) => {
@@ -186,19 +249,22 @@ async function download(url, headers = {}) {
   for (let attempt = 0; attempt <= RETRIES; attempt++) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS), headers: { 'User-Agent': 'otoroshi-llm-extension-data-update', ...headers } });
-      if (res.status === 401 || res.status === 403) {
-        // a refused key will be refused again
-        lastError = new Error(`HTTP ${res.status}, the api key was refused`);
-        break;
+      if (!res.ok) {
+        const error = new HttpError(res.status, await res.text().catch(() => ''));
+        // a refused key will be refused again, a retired endpoint stays retired
+        if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
+          lastError = error;
+          break;
+        }
+        throw error;
       }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.text();
     } catch (e) {
       lastError = e;
       if (attempt < RETRIES) await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
     }
   }
-  throw new Error(`download failed: ${lastError.message}`);
+  throw new Error(`download failed: ${lastError.message}`, { cause: lastError });
 }
 
 function currentCount(entry, path) {
@@ -215,12 +281,17 @@ const kb = (bytes) => `${Math.round(bytes / 1024)} kB`;
 async function refresh(entry, args) {
   if (entry.key && !process.env[entry.key]) throw new Error(`${entry.key} is not set`);
   const target = join(args.out, entry.file);
-  const text = await download(entry.url, entry.headers ? entry.headers() : {});
+  let text;
   let json;
-  try {
-    json = JSON.parse(text);
-  } catch (e) {
-    throw new Error(`not json: ${e.message}`);
+  if (entry.load) {
+    json = await entry.load(entry);
+  } else {
+    text = await download(entry.url, entry.headers ? entry.headers() : {});
+    try {
+      json = JSON.parse(text);
+    } catch (e) {
+      throw new Error(`not json: ${e.message}`);
+    }
   }
   const count = entry.count(json);
   if (count === 0) invalid('no entry at all');
@@ -262,6 +333,9 @@ async function main() {
     if (r.status === 'fulfilled') {
       if (r.value.changed) written++;
       console.log(`  ok    ${entry.file.padEnd(22)} ${r.value.message}`);
+    } else if (r.reason instanceof Skipped) {
+      if (args.only) failures++;
+      console.log(`  skip  ${entry.file.padEnd(22)} ${r.reason.message}, left as it is`);
     } else {
       failures++;
       console.log(`  error ${entry.file.padEnd(22)} ${r.reason.message} (${entry.url})`);
