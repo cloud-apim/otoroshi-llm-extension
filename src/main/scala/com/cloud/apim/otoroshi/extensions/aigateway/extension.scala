@@ -40,6 +40,7 @@ class AiGatewayExtensionDatastores(env: Env, extensionId: AdminExtensionId) {
   val mcpVirtualServersDataStore: McpVirtualServersDataStore = new KvMcpVirtualServersDataStore(extensionId, env.datastores.redis, env)
   val mcpStudioWorkspacesDataStore: McpStudioWorkspacesDataStore = new KvMcpStudioWorkspacesDataStore(extensionId, env.datastores.redis, env)
   val mcpAppsDataStore: McpAppsDataStore = new KvMcpAppsDataStore(extensionId, env.datastores.redis, env)
+  val mcpPublicationsDataStore: McpPublicationsDataStore = new KvMcpPublicationsDataStore(extensionId, env.datastores.redis, env)
   val moderationModelsDataStore: ModerationModelsDataStore = new KvModerationModelsDataStore(extensionId, env.datastores.redis, env)
   val decisionModelsDataStore: DecisionModelsDataStore = new KvDecisionModelsDataStore(extensionId, env.datastores.redis, env)
   val AudioModelsDataStore: AudioModelsDataStore = new KvAudioModelsDataStore(extensionId, env.datastores.redis, env)
@@ -183,6 +184,16 @@ class AiGatewayExtensionState(env: Env) {
 
   def updateMcpApps(values: Seq[McpApp]): Unit = {
     _mcpApps.addAll(values.map(v => (v.id, v))).remAll(_mcpApps.keySet.toSeq.diff(values.map(_.id)))
+  }
+
+  private val _mcpPublications = new UnboundedTrieMap[String, McpPublication]()
+
+  def mcpPublication(id: String): Option[McpPublication] = _mcpPublications.get(id)
+
+  def allMcpPublications(): Seq[McpPublication] = _mcpPublications.values.toSeq
+
+  def updateMcpPublications(values: Seq[McpPublication]): Unit = {
+    _mcpPublications.addAll(values.map(v => (v.id, v))).remAll(_mcpPublications.keySet.toSeq.diff(values.map(_.id)))
   }
 
   private val _moderationModels = new UnboundedTrieMap[String, ModerationModel]()
@@ -2406,6 +2417,7 @@ class AiExtension(val env: Env) extends AdminExtension {
       mcpVirtualServers <- datastores.mcpVirtualServersDataStore.findAllAndFillSecrets()
       mcpStudioWorkspaces <- datastores.mcpStudioWorkspacesDataStore.findAll()
       mcpApps <- datastores.mcpAppsDataStore.findAll()
+      mcpPublications <- datastores.mcpPublicationsDataStore.findAll()
       moderationModels <- datastores.moderationModelsDataStore.findAllAndFillSecrets()
       decisionModels <- datastores.decisionModelsDataStore.findAllAndFillSecrets()
       audioModels <- datastores.AudioModelsDataStore.findAllAndFillSecrets()
@@ -2429,6 +2441,7 @@ class AiExtension(val env: Env) extends AdminExtension {
       states.updateMcpVirtualServers(mcpVirtualServers)
       states.updateMcpStudioWorkspaces(mcpStudioWorkspaces)
       states.updateMcpApps(mcpApps)
+      states.updateMcpPublications(mcpPublications)
       states.updateModerationModels(moderationModels)
       states.updateDecisionModels(decisionModels)
       states.updateAudioModel(audioModels)
@@ -2477,6 +2490,7 @@ class AiExtension(val env: Env) extends AdminExtension {
       AdminExtensionEntity(McpVirtualServer.resource(env, datastores, states)),
       AdminExtensionEntity(McpStudioWorkspace.resource(env, datastores, states)),
       AdminExtensionEntity(McpApp.resource(env, datastores, states)),
+      AdminExtensionEntity(McpPublication.resource(env, datastores, states)),
       AdminExtensionEntity(ModerationModel.resource(env, datastores, states)),
       AdminExtensionEntity(DecisionModel.resource(env, datastores, states)),
       AdminExtensionEntity(AudioModel.resource(env, datastores, states)),

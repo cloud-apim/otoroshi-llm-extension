@@ -26,6 +26,7 @@ object McpStudioProbes {
   private val logger = Logger("otoroshi-extension-mcp-studio-probes")
   private val schedulerRef = new AtomicReference[Cancellable]()
   private val lastRun = new AtomicReference[Long](0L)
+  private val lastReleases = new AtomicReference[Long](0L)
 
   def intervalOf(env: Env): Long =
     McpStudioConfig.current(env).raw.select("probes_interval_seconds").asOpt[Long].getOrElse(60L)
@@ -40,6 +41,11 @@ object McpStudioProbes {
         if (every > 0 && leader && McpStudioConfig.current(env).enabled && System.currentTimeMillis() - lastRun.get() >= every * 1000L) {
           lastRun.set(System.currentTimeMillis())
           runAll(env, ext)
+        }
+        // the planned switches of versions and the retirement of the old ones, every 30 seconds
+        if (leader && McpStudioConfig.current(env).enabled && System.currentTimeMillis() - lastReleases.get() >= 30000L) {
+          lastReleases.set(System.currentTimeMillis())
+          ext.mcpStudioApi.runDue().recover { case err => logger.error("error while running the planned operations of the publications of mcp studio", err) }
         }
       }.recover { case err => logger.error("error while probing the sources of mcp studio", err) }
       ()

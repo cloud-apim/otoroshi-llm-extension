@@ -152,3 +152,15 @@ td.mono .badge, .check .badge { margin-left: 6px; vertical-align: middle; }
 
 /* the model of a conversation */
 .mcp-chat .chat-head .model-picker { width: 240px; max-width: 240px; }
+
+/* publication: the submission sheet and the versions */
+.submission-bar { position: sticky; top: 0; z-index: 2; background: var(--bg); padding: 8px 0; border-bottom: 1px solid var(--border); }
+.test-case { border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; background: var(--surface); }
+.tool-justifications { border-top: 1px solid var(--border); padding-top: 12px; }
+.tool-justifications:first-child { border-top: none; padding-top: 0; }
+.versions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 900px) { .versions { grid-template-columns: 1fr; } }
+.version-card { display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; min-width: 0; }
+.version-card.current { border-color: var(--grape); box-shadow: 0 0 0 1px var(--accent-subtle); }
+.link-button { background: none; border: none; padding: 0; text-align: left; color: var(--accent-text); cursor: pointer; font: inherit; }
+.link-button:hover { text-decoration: underline; }

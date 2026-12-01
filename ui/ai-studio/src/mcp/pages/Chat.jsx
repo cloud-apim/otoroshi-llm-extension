@@ -5,7 +5,7 @@ import { Markdown } from '../../components/Markdown';
 import { Icon } from '../../components/icons';
 import { backend } from '../../lib/backend';
 import { bootstrap } from '../../lib/bootstrap';
-import { Link } from '../../lib/router';
+import { Link, useRouter } from '../../lib/router';
 import { fmtCost, fmtInt, fmtMs, fmtRelative } from '../../lib/format';
 import { appOf, TestAs } from '../components/playground';
 import { ToolApp } from '../components/apphost';
@@ -368,7 +368,8 @@ export function ChatPage() {
   const convRef = useRef(null);
   const [temporary, setTemporary] = useState(false);
   const temporaryRef = useRef(false);
-  const [input, setInput] = useState('');
+  const { query } = useRouter();
+  const [input, setInput] = useState(query.prompt || '');
   const [busy, setBusy] = useState(false);
   const [streaming, setStreaming] = useState(null);
   const [approval, setApproval] = useState(null);
@@ -398,7 +399,9 @@ export function ChatPage() {
     const preferred = (workspace.settings && workspace.settings.chat_provider) || null;
     const fromLast = last && providerList.find((x) => x.id === last.provider);
     const p = fromLast || providerList.find((x) => x.id === preferred) || providerList[0];
-    commit(newConversation(serverList[0] && serverList[0].id, p && p.id, fromLast ? last.model : null), false);
+    // a server and a prompt given by the page that opened the chat (a test case of a submission)
+    const asked = query.server && serverList.find((x) => x.id === query.server);
+    commit(newConversation((asked || serverList[0] || {}).id, p && p.id, fromLast ? last.model : null), false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [servers.data, providers.data]);
 

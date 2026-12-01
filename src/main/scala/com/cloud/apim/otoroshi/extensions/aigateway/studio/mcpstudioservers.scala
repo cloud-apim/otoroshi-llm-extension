@@ -364,9 +364,10 @@ trait McpStudioServers extends McpStudioApiCore {
 
   /**
    * Creates or updates a server: what the form gives replaces what the server had, what it leaves out is kept, as
-   * is anything set on the virtual server or its route from the Otoroshi console.
+   * is anything set on the virtual server or its route from the Otoroshi console. `sharedHosts` are hosts it may
+   * take while another server still answers on them: a switch of versions moves addresses without a gap.
    */
-  protected def saveServer(ws: Workspace, form: JsObject, existing: Option[JsObject])(using call: AiStudioApiRequest): Future[JsObject] = {
+  protected def saveServer(ws: Workspace, form: JsObject, existing: Option[JsObject], sharedHosts: Seq[String] = Seq.empty)(using call: AiStudioApiRequest): Future[JsObject] = {
     writable(ws)
     val config = McpStudioConfig.current(environment)
     val prev = existing.getOrElse(Json.obj())
@@ -409,7 +410,7 @@ trait McpStudioServers extends McpStudioApiCore {
         .map(hostOf).filter(_.nonEmpty).distinct
       _ = otherHosts.find(h => !HostName.matches(h)).foreach(h => throw badRequest(s"'$h' is not a host name (mcp.example.com)"))
       _ = if (otherHosts.contains(exposure.host)) throw badRequest(s"${exposure.host} is already the main address of the server")
-      _ <- checkHostsFree(otherHosts, exposure.base, existing.map(_ => routeIdOfServer(serverId)))
+      _ <- checkHostsFree(otherHosts.filterNot(sharedHosts.contains), exposure.base, existing.map(_ => routeIdOfServer(serverId)))
       allowed = strings(form, "allowed_ip_addresses").getOrElse(ipAddressesOf(route, IpAllowPlugin)).map(_.trim).filter(_.nonEmpty)
       blocked = strings(form, "blocked_ip_addresses").getOrElse(ipAddressesOf(route, IpBlockPlugin)).map(_.trim).filter(_.nonEmpty)
       base = existing.getOrElse(McpVirtualServers.template())

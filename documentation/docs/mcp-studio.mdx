@@ -20,7 +20,8 @@ workspace, you:
 - **test it** tool by tool in a playground, or in a chat with a model that uses its tools;
 - **watch it**: activity, tools, clients and end users, upstreams, the audit trail of every call,
   uptime of what it relies on, alerts on Slack, Teams or Discord, and a printable report;
-- **publish it in ChatGPT**, with every check of the app directory done on the server as it is.
+- **publish it in ChatGPT**, with every check of the app directory done on the server as it is, its
+  submission sheet ready to import, and new versions reviewed while the published one keeps serving.
 
 Like AI Studio, MCP Studio stores nothing of its own: a workspace is made of **regular Otoroshi
 entities** (a team, MCP virtual servers and connectors, tool functions, routes, API keys, auth modules,
@@ -239,6 +240,47 @@ From the same tab:
   `/.well-known/openai-apps-challenge`;
 - **for the OpenAI dashboard**: the URL, the authentication, the client registration mode, the issuer,
   the scopes and the redirect URIs to allow, ready to copy, and what else the submission asks for.
+
+### The submission sheet
+
+Fill in once what the submission form asks for, next to the server it describes, checked against the
+limits of OpenAI as you type:
+
+- the **listing**: a name and a subtitle of 30 characters at most, a description of 4000, a category of
+  the directory, the developer name;
+- the **links**: website, support, privacy policy and terms of service, all in https;
+- the **review**: a video of the app in use, the release notes, the demo account the reviewers sign in
+  with (its password only goes in the OpenAI dashboard), instructions, and what embedded pages do when an
+  app frames other sites;
+- why each tool **reads only or writes, reaches the open world or not, destroys or not**, started from
+  the effects the tool already declares;
+- **5 prompts that should use the app** — the scenario, the prompt, the tools it should call, the
+  expected result — and **3 that should not**, each one opened in the test chat in one click, to run it
+  the way the reviewers will.
+
+**Download the import file** and import it in the OpenAI dashboard: the sheet in its
+`chatgpt-app-submission.v1.json` format, the listing, the tools with their effects and
+justifications, and the test cases.
+
+### Versions and switch
+
+OpenAI keeps a published app on its URL, and keeps serving the published version while it reviews the
+next one. MCP Studio gives each version a server of its own, and moves the address when the time comes:
+
+- **prepare the next version**: a copy of the live server — its functions and apps copied, its sources
+  shared or copied — on an address of its own (`<server>-review`), with the same keys and the same
+  domain token. Change it freely, the store keeps calling the live one; submit it for review on its own
+  address;
+- **see what changes**: new tools (OpenAI holds them until it approves them), removed tools, and tools
+  whose description, schemas, effects or app changed;
+- **switch** when the review is done, now or at a date and time: the next version takes the addresses
+  of the live one without a gap, its alerts follow, and the version it replaces stays on a versioned
+  address (`<server>-v1`) for the time you choose, to **roll back** in one click;
+- then the old version is **retired**: its server, its route, and the copies made for it that nothing
+  uses any more. A switch that would not pass the checks of the app directory waits for you.
+
+Every step is kept in the history of the publication, and the list of servers shows which one is live,
+next or previous.
 
 Test the prompts of your submission in the chat first: it calls the tools the way ChatGPT does.
 

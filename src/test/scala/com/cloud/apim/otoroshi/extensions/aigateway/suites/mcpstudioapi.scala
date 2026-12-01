@@ -757,5 +757,141 @@ class McpStudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assert(entity("organize.otoroshi.io", "service-groups", s"group_mcp_studio_$wsId").isEmpty)
   }
 
+  test("a published server: its submission sheet, a candidate on an address of its own, a switch, a roll back, a planned switch") {
+    val wsId = expect(mcpStudio("POST", "/workspaces", Json.obj("name" -> "Releases")), 201).select("id").asString
+    val effects = Json.obj("readOnlyHint" -> true, "openWorldHint" -> false, "destructiveHint" -> false)
+    val fid = expect(mcpStudio("POST", s"/workspaces/$wsId/functions", Json.obj("name" -> "get_flight_times", "description" -> "the flight times", "kind" -> "http", "annotations" -> effects, "http" -> Json.obj("method" -> "GET", "url" -> s"http://localhost:$apiPort/flight"))), 201).select("id").asString
+    val sid = expect(mcpStudio("POST", s"/workspaces/$wsId/servers", Json.obj("name" -> "Store app", "auth" -> Json.obj("mode" -> "public"), "functions" -> Json.arr(fid))), 201).select("id").asString
+    val pub = s"/workspaces/$wsId/servers/$sid/publication"
+
+    // the sheet of a server never published: what the server says, and what it lacks
+    val first = expect(mcpStudio("GET", pub), 200)
+    assertEquals(first.select("id").asOpt[String], None)
+    assertEquals(first.select("saved").as[Boolean], false)
+    assertEquals(first.select("sheet").select("app").select("display_name").asOpt[String], Some("Store app"))
+    assertEquals(first.select("valid").as[Boolean], false)
+    assertEquals(first.select("limits").select("subtitle").as[Int], 30)
+    assertEquals(first.select("tools").as[Seq[JsObject]].map(_.select("name").asString), Seq("get_flight_times"))
+    assert(first.select("tools").select(0).select("suggestions").select("read_only").asOpt[String].isDefined)
+    // the limits of OpenAI are said, never refused; a category is one of the directory
+    val tooLong = expect(mcpStudio("PUT", pub, Json.obj("app" -> Json.obj("subtitle" -> ("x" * 31)))), 200)
+    assert(tooLong.select("issues").as[Seq[JsObject]].exists(i => i.select("field").asString == "app.subtitle" && i.select("message").asString.contains("30")), tooLong.toString)
+    expect(mcpStudio("PUT", pub, Json.obj("app" -> Json.obj("category" -> "gardening"))), 400)
+    def testCase(i: Int, tools: Seq[String]) = Json.obj("description" -> s"case $i", "user_prompt" -> s"prompt $i", "tools_triggered" -> tools, "expected_output" -> s"answer $i")
+    val sheet = Json.obj(
+      "app" -> Json.obj("display_name" -> "Flights", "subtitle" -> "Times of your flights", "description" -> "The times of the flights of the day.", "category" -> "travel", "developer_name" -> "Acme"),
+      "links" -> Json.obj("website_url" -> "https://acme.example.com", "support_url" -> "https://acme.example.com/support", "privacy_policy_url" -> "https://acme.example.com/privacy", "terms_of_service_url" -> "https://acme.example.com/terms"),
+      "review" -> Json.obj("demo_recording_url" -> "https://videos.example.com/flights", "release_notes" -> "first version"),
+      "justifications" -> Json.obj("get_flight_times" -> Json.obj("read_only" -> "it reads times", "open_world" -> "only our api", "destructive" -> "it deletes nothing")),
+      "test_cases" -> play.api.libs.json.JsArray((1 to 5).map(i => testCase(i, Seq("get_flight_times")))),
+      "negative_test_cases" -> play.api.libs.json.JsArray((1 to 3).map(i => testCase(i, Seq.empty))),
+    )
+    val saved = expect(mcpStudio("PUT", pub, sheet), 200)
+    assertEquals(saved.select("valid").as[Boolean], true, saved.select("issues").toString)
+    assertEquals(saved.select("role").asOpt[String], Some("live"))
+    assertEquals(saved.select("sheet").select("app").select("category").asOpt[String], Some("TRAVEL"))
+    // the import file of the OpenAI dashboard
+    val exported = expect(mcpStudio("GET", s"$pub/_export"), 200)
+    assertEquals(exported.select("schema_version").as[Int], 1)
+    assertEquals(exported.select("$schema").asString, "https://developers.openai.com/plugins/schemas/chatgpt-app-submission.v1.json")
+    assertEquals(exported.select("app_info").select("subtitle").asString, "Times of your flights")
+    assertEquals(exported.select("tools").select("get_flight_times").select("justifications").select("read_only_justification").asString, "it reads times")
+    assertEquals(exported.select("tools").select("get_flight_times").select("annotations").select("readOnlyHint").as[Boolean], true)
+    assertEquals(exported.select("test_cases").as[Seq[JsObject]].size, 5)
+    assertEquals(exported.select("test_cases").select(0).select("tools_triggered").asString, "get_flight_times")
+    assertEquals(exported.select("negative_test_cases").as[Seq[JsObject]].size, 3)
+    // a prompt naming a tool the server does not serve
+    val unknown = expect(mcpStudio("PUT", pub, Json.obj("test_cases" -> play.api.libs.json.JsArray((1 to 5).map(i => testCase(i, Seq("get_flight_times", "book_flight")))))), 200)
+    assert(unknown.select("issues").as[Seq[JsObject]].exists(_.select("message").asString.contains("book_flight")), unknown.toString)
+    assertEquals(expect(mcpStudio("GET", s"$pub/_export"), 200).select("test_cases").as[Seq[JsObject]].size, 5)
+
+    // a key of the live version reaches the candidate
+    val kid = expect(mcpStudio("POST", s"/workspaces/$wsId/apikeys", Json.obj("name" -> "reviewers", "servers" -> Json.arr(sid))), 201).select("client_id").asString
+    // the next version: a copy on an address of its own, its code copied
+    val candidate = expect(mcpStudio("POST", s"$pub/_candidate", Json.obj()), 201)
+    val cid = candidate.select("candidate").select("id").asString
+    // seen from the server it was asked from: the live one
+    assertEquals(candidate.select("role").asOpt[String], Some("live"))
+    assertEquals(expect(mcpStudio("GET", s"/workspaces/$wsId/servers/$cid/publication"), 200).select("role").asOpt[String], Some("candidate"))
+    assertEquals(candidate.select("candidate").select("slug").asString, "store-app-review")
+    assertEquals(candidate.select("candidate").select("version").as[Int], 2)
+    assertEquals(candidate.select("live").select("id").asString, sid)
+    val copies = expect(mcpStudio("GET", s"/workspaces/$wsId/functions"), 200).as[Seq[JsObject]]
+    assertEquals(copies.map(_.select("name").asString).sorted, Seq("get_flight_times", "get_flight_times"))
+    val copy = copies.find(_.select("id").asString != fid).get.select("id").asString
+    assertEquals(expect(mcpStudio("GET", s"/workspaces/$wsId/servers/$cid"), 200).select("functions").as[Seq[String]], Seq(copy))
+    assert(expect(mcpStudio("GET", s"/workspaces/$wsId/apikeys/$kid"), 200).select("servers").as[Seq[String]].contains(cid))
+    expect(mcpStudio("POST", s"$pub/_candidate", Json.obj()), 409)
+    // the live version can not go while it has another version
+    expect(mcpStudio("DELETE", s"/workspaces/$wsId/servers/$sid"), 409)
+    def tools(host: String): Option[Seq[String]] = scala.util.Try {
+      val r = client.call("POST", s"http://$host:$port/mcp", Map.empty, Some(Json.obj("jsonrpc" -> "2.0", "id" -> 1, "method" -> "tools/list"))).awaitf(30.seconds)
+      if (r.status != 200) None else Some((r.json \ "result" \ "tools").as[Seq[JsObject]].map(_.select("name").asString).sorted)
+    }.toOption.flatten
+    eventually("the candidate on its address") { tools("store-app-review.oto.tools").isDefined }
+    // what changes in the next version: a new tool
+    val gates = expect(mcpStudio("POST", s"/workspaces/$wsId/functions", Json.obj("name" -> "get_gates", "description" -> "the gates", "kind" -> "http", "annotations" -> effects, "http" -> Json.obj("method" -> "GET", "url" -> s"http://localhost:$apiPort/flight"))), 201).select("id").asString
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$cid", Json.obj("functions" -> Json.arr(copy, gates))), 200)
+    val diff = expect(mcpStudio("GET", s"$pub/_diff"), 200)
+    assertEquals(diff.select("added").as[Seq[String]], Seq("get_gates"))
+    assertEquals(diff.select("removed").as[Seq[String]], Seq.empty[String])
+    eventually("the new tool on the review address") { tools("store-app-review.oto.tools").contains(Seq("get_flight_times", "get_gates")) }
+    assertEquals(tools("store-app.oto.tools"), Some(Seq("get_flight_times")))
+
+    // the switch: refused while the candidate has blocking checks (no https here), then forced
+    val refused = mcpStudio("POST", s"$pub/_switch", Json.obj("grace_hours" -> 1))
+    assertEquals(refused.status, 409, refused.body)
+    assert(refused.json.select("checks").as[Seq[JsObject]].exists(_.select("id").asString == "https"), refused.body)
+    val switched = expect(mcpStudio("POST", s"$pub/_switch", Json.obj("grace_hours" -> 1, "force" -> true)), 200)
+    assertEquals(switched.select("role").asOpt[String], Some("previous"))
+    assertEquals(switched.select("live").select("id").asString, cid)
+    assertEquals(switched.select("live").select("slug").asString, "store-app")
+    assertEquals(switched.select("previous").select("id").asString, sid)
+    assertEquals(switched.select("previous").select("slug").asString, "store-app-v1")
+    assertEquals(switched.select("candidate").asOpt[JsObject], None)
+    assertEquals(switched.select("version").as[Int], 2)
+    assertEquals(switched.select("history").select(0).select("kind").asString, "switch")
+    assertEquals(switched.select("history").select(0).select("tools").select("added").as[Seq[String]], Seq("get_gates"))
+    eventually("the store address on the new version") { tools("store-app.oto.tools").contains(Seq("get_flight_times", "get_gates")) }
+    eventually("the old version on its versioned address") { tools("store-app-v1.oto.tools").contains(Seq("get_flight_times")) }
+    eventually("no more review address") { tools("store-app-review.oto.tools").isEmpty }
+    // the sheet is the publication's, whatever the version
+    assertEquals(expect(mcpStudio("GET", s"/workspaces/$wsId/servers/$cid/publication"), 200).select("sheet").select("app").select("display_name").asString, "Flights")
+
+    // the roll back: the old version takes the store address back, the new one is the candidate again
+    val rolledBack = expect(mcpStudio("POST", s"$pub/_rollback", Json.obj()), 200)
+    assertEquals(rolledBack.select("live").select("id").asString, sid)
+    assertEquals(rolledBack.select("candidate").select("id").asString, cid)
+    assertEquals(rolledBack.select("candidate").select("slug").asString, "store-app-review")
+    assertEquals(rolledBack.select("previous").asOpt[JsObject], None)
+    eventually("the store address back on the old version") { tools("store-app.oto.tools").contains(Seq("get_flight_times")) }
+
+    // planned: at its date the leader switches, then retires the old version once its grace period is over
+    val planned = expect(mcpStudio("POST", s"$pub/_switch", Json.obj("at" -> (System.currentTimeMillis() + 3600000L), "force" -> true, "grace_hours" -> 1)), 200)
+    assert(planned.select("schedule").select("at").asOpt[Long].isDefined)
+    assertEquals(expect(mcpStudio("DELETE", s"$pub/_schedule"), 200).select("schedule").asOpt[JsObject], None)
+    expect(mcpStudio("POST", s"$pub/_switch", Json.obj("at" -> (System.currentTimeMillis() + 3600000L), "force" -> true, "grace_hours" -> 1)), 200)
+    val pubId = planned.select("id").asString
+    def setPublication(patch: JsObject) = {
+      val current = aiEntity("mcp-publications", pubId).get
+      val r = client.call("PUT", s"http://otoroshi-api.oto.tools:$port/apis/ai-gateway.extensions.cloud-apim.com/v1/mcp-publications/$pubId", Map("Authorization" -> s"Basic $basic"), Some(current ++ patch)).awaitf(30.seconds)
+      assert(r.status == 200 || r.status == 201, r.body)
+    }
+    val api = otoroshi.env.adminExtensions.extension[otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension].get.mcpStudioApi
+    setPublication(Json.obj("schedule" -> (aiEntity("mcp-publications", pubId).get.select("schedule").as[JsObject] ++ Json.obj("at" -> (System.currentTimeMillis() - 1000L)))))
+    eventually("the planned switch run by the leader") { api.runDue().awaitf(30.seconds); aiEntity("mcp-publications", pubId).get.select("live").asString == cid }
+    assertEquals(aiEntity("mcp-publications", pubId).get.select("previous").asOpt[String], Some(sid))
+    setPublication(Json.obj("previous_until" -> (System.currentTimeMillis() - 1000L)))
+    eventually("the old version retired") { api.runDue().awaitf(30.seconds); aiEntity("mcp-publications", pubId).get.select("previous").asOpt[String].isEmpty }
+    expect(mcpStudio("GET", s"/workspaces/$wsId/servers/$sid"), 404)
+    // the function of the first version is not a copy: it stays
+    assert(expect(mcpStudio("GET", s"/workspaces/$wsId/functions"), 200).as[Seq[JsObject]].exists(_.select("id").asString == fid))
+    val history = expect(mcpStudio("GET", s"/workspaces/$wsId/servers/$cid/publication"), 200).select("history").as[Seq[JsObject]].map(_.select("kind").asString)
+    assertEquals(history.take(3), Seq("retire", "switch", "schedule"))
+    assertEquals(expect(mcpStudio("GET", s"/workspaces/$wsId/publications"), 200).as[Seq[JsObject]].size, 1)
+    expect(mcpStudio("DELETE", s"/workspaces/$wsId"), 204)
+    assert(aiEntity("mcp-publications", pubId).isEmpty)
+  }
+
   def aiEntityOf(group: String, plural: String, id: String): Option[JsObject] = entity(group, plural, id)
 }

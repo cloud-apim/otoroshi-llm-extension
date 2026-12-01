@@ -148,7 +148,15 @@ export function ServersPage() {
   const { navigate } = useRouter();
   const [creating, setCreating] = useState(false);
   const servers = useAsync(() => backend.run('servers.list', workspace.id), [workspace.id]);
+  const publications = useAsync(() => backend.run('publications.list', workspace.id).catch(() => []), [workspace.id]);
   const list = servers.data || [];
+  // the part of each server in a publication (the store, the next version, the previous one)
+  const roles = {};
+  (publications.data || []).forEach((p) => {
+    if (p.live) roles[p.live.id] = { kind: 'positive', label: `Store · v${p.live.version || 1}` };
+    if (p.candidate) roles[p.candidate.id] = { kind: 'info', label: `Review · v${p.candidate.version}` };
+    if (p.previous) roles[p.previous.id] = { kind: 'warning', label: `Previous · v${p.previous.version}` };
+  });
   return (
     <div className="content">
       <PageHeader title="Servers" description="What your assistants connect to. Each server has its URL, its authentication and its tools.">
@@ -183,7 +191,8 @@ export function ServersPage() {
             <div className="card-title">
               <h2 className="truncate">{s.name}</h2>
               <div className="row">
-                <Badge kind={s.auth.mode === 'oauth' ? 'info' : ''}>{s.auth.mode === 'oauth' ? 'OAuth2' : 'API keys'}</Badge>
+                {roles[s.id] && <Badge kind={roles[s.id].kind}>{roles[s.id].label}</Badge>}
+                <Badge kind={s.auth.mode === 'oauth' ? 'info' : ''}>{s.auth.mode === 'oauth' ? 'OAuth2' : s.auth.mode === 'public' ? 'Public' : 'API keys'}</Badge>
                 {s.enabled ? (
                   <Badge kind="positive" dot>
                     Live

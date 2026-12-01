@@ -235,7 +235,7 @@ abstract class McpStudioApiCore(env: Env, ext: AiExtension) extends StudioApiBas
   protected def threatStudioAvailable: Boolean =
     env.adminExtensions.enabledExtensions().select("cloud-apim.extensions.Waf").asOpt[Boolean].contains(true)
 
-  protected val features: Seq[String] = Seq("workspaces", "servers", "sources", "apikeys", "playground", "functions", "identity-providers", "analytics", "alerts", "probes")
+  protected val features: Seq[String] = Seq("workspaces", "servers", "sources", "apikeys", "playground", "functions", "identity-providers", "analytics", "alerts", "probes", "publications")
 
   protected def infoJson: JsObject = Json.obj(
     "version" -> version,
@@ -275,6 +275,6 @@ abstract class McpStudioApiCore(env: Env, ext: AiExtension) extends StudioApiBas
 /**
  * The admin api of MCP Studio: its core and its parts.
  */
-class McpStudioApi(env: Env, ext: AiExtension) extends McpStudioApiCore(env, ext) with McpStudioPublish {
-  lazy val routes: Seq[AdminExtensionAdminApiRoute] = coreRoutes ++ serverRoutes ++ functionRoutes ++ identityRoutes ++ observeRoutes ++ opsRoutes ++ appRoutes ++ chatRoutes ++ publishRoutes
+class McpStudioApi(env: Env, ext: AiExtension) extends McpStudioApiCore(env, ext) with McpStudioReleases {
+  lazy val routes: Seq[AdminExtensionAdminApiRoute] = coreRoutes ++ serverRoutes ++ functionRoutes ++ identityRoutes ++ observeRoutes ++ opsRoutes ++ appRoutes ++ chatRoutes ++ publishRoutes ++ releaseRoutes
 }

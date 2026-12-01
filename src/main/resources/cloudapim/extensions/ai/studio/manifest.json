@@ -681,7 +681,7 @@
     ]
   },
   "src/mcp/App.jsx": {
-    "file": "assets/App-DL_3qFdT.js",
+    "file": "assets/App-CLoHbzIx.js",
     "name": "App",
     "src": "src/mcp/App.jsx",
     "isDynamicEntry": true,
@@ -802,7 +802,7 @@
     ]
   },
   "src/mcp/main.jsx": {
-    "file": "assets/mcp-CEcDRp9U.js",
+    "file": "assets/mcp-BNGfL4Tq.js",
     "name": "mcp",
     "src": "src/mcp/main.jsx",
     "isEntry": true,
@@ -813,7 +813,7 @@
       "src/mcp/App.jsx"
     ],
     "css": [
-      "assets/mcp-BWCrqlJ_.css"
+      "assets/mcp-C_2jP0nZ.css"
     ]
   }
 }

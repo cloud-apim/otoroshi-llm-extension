@@ -118,7 +118,8 @@ trait McpStudioPublish extends McpStudioChatApi {
       if (served.nonEmpty) {
         val appName = (a: JsObject) => a.select("name").asOptString.getOrElse(McpApps.idOf(a))
         val noDomain = served.filter(a => a.select("domain").asOptString.forall(_.trim.isEmpty)).map(appName)
-        val domains = apps.flatMap(a => a.select("domain").asOptString.filter(_.trim.nonEmpty))
+        // one domain per app of the server: the versions of an app (copied for a new version of the server) share theirs
+        val domains = served.flatMap(a => a.select("domain").asOptString.filter(_.trim.nonEmpty))
         val shared = served.filter(a => a.select("domain").asOptString.exists(d => domains.count(_ == d) > 1)).map(appName)
         checks += (if (noDomain.isEmpty && shared.isEmpty) check("apps_domain", "Domain of the apps", "ok", "Every app has a sandbox domain of its own.")
           else check("apps_domain", "Domain of the apps", "fail", "An app needs a sandbox domain (_meta.ui.domain), one per app.", Some("Set it in the settings of the app."), noDomain ++ shared))

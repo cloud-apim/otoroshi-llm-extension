@@ -1,8 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useCan, useWorkspace } from '../App';
-import { Badge, Card, CopyButton, ErrorAlert, Field, Loading, TextInput, Toggle, useAsync, useToast } from '../../components/ui';
+import { Badge, Card, CopyButton, ErrorAlert, Field, Loading, Segmented, TextInput, Toggle, useAsync, useToast } from '../../components/ui';
 import { Icon } from '../../components/icons';
 import { backend } from '../../lib/backend';
+import { useQueryState } from '../../lib/router';
+import { SubmissionSheet, usePublication, VersionsPanel } from './release';
 
 const STATUS = {
   ok: { kind: 'positive', label: 'ok' },
@@ -26,11 +28,47 @@ function Value({ label, value }) {
   );
 }
 
+const PARTS = [
+  { value: 'checks', label: 'Checks' },
+  { value: 'sheet', label: 'Submission sheet' },
+  { value: 'versions', label: 'Versions' },
+];
+
 /**
- * Getting a server into the ChatGPT app directory: what OpenAI checks, checked on the server as it is, the proof of
- * its domain and its compatibility with ChatGPT set here, and what the OpenAI dashboard asks for, ready to copy.
+ * Getting a server into the ChatGPT app directory, and keeping it there: what OpenAI checks, the submission sheet,
+ * and the versions of the server behind the address of the app.
  */
 export function PublishTab({ server, onSaved }) {
+  const { workspace } = useWorkspace();
+  const [query, setQuery] = useQueryState();
+  const part = query.part || 'checks';
+  const loaded = usePublication(workspace, server);
+  const [publication, setPublication] = useState(null);
+  useEffect(() => setPublication(loaded.data), [loaded.data]);
+  const p = publication;
+  return (
+    <div className="stack">
+      <div className="row between">
+        <Segmented options={PARTS} value={part} onChange={(v) => setQuery({ part: v === 'checks' ? null : v })} />
+        {p && (
+          <div className="row" style={{ gap: 6 }}>
+            {p.role === 'candidate' && <Badge kind="info">{`Next version, v${p.candidate.version}`}</Badge>}
+            {p.role === 'live' && p.id && <Badge kind="positive">{`Live in the store, v${p.live.version || 1}`}</Badge>}
+            {p.role === 'previous' && <Badge kind="warning">{`Previous version, v${p.previous.version}`}</Badge>}
+            {p.id && <Badge kind={p.valid ? 'positive' : 'warning'}>{p.valid ? 'Sheet complete' : 'Sheet to complete'}</Badge>}
+          </div>
+        )}
+      </div>
+      <ErrorAlert error={loaded.error} />
+      {part === 'checks' && <ReadinessPart server={server} onSaved={onSaved} />}
+      {part !== 'checks' && !p && loaded.loading && <Loading />}
+      {part === 'sheet' && p && <SubmissionSheet server={server} publication={p} onChange={setPublication} />}
+      {part === 'versions' && p && <VersionsPanel server={server} publication={p} onChange={setPublication} onServerChanged={onSaved} />}
+    </div>
+  );
+}
+
+function ReadinessPart({ server, onSaved }) {
   const { workspace } = useWorkspace();
   const can = useCan();
   const toast = useToast();
@@ -131,7 +169,7 @@ export function PublishTab({ server, onSaved }) {
             <ul className="muted small" style={{ margin: 0, paddingLeft: 18 }}>
               <li>A name and a subtitle of 30 characters at most, a description, a category, an icon.</li>
               <li>Website, support, privacy policy and terms of service URLs.</li>
-              <li>5 prompts that should use the server, 3 that should not, with what is expected: try them in the test chat first.</li>
+              <li>5 prompts that should use the server, 3 that should not, with what is expected: fill them in the submission sheet, and try them in the test chat first.</li>
               <li>A video of the app in use, and a demo account with sample data, without MFA, for the reviewers.</li>
             </ul>
           </div>

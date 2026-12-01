@@ -49,6 +49,18 @@ export const ops = defineOps({
   'servers.rpc': { access: 'chat:use', method: 'POST', path: '/servers/:sid/_rpc', audit: true },
   // what OpenAI checks when the server is submitted to the ChatGPT app directory, and what its form asks for
   'servers.readiness': { access: 'config:read', method: 'GET', path: '/servers/:sid/_readiness' },
+  // a server published in the app directory of ChatGPT: its submission sheet, its versions and their switch
+  'publications.list': { access: 'config:read', method: 'GET', path: '/publications' },
+  'publication.get': { access: 'config:read', method: 'GET', path: '/servers/:sid/publication' },
+  'publication.save': { access: 'config:write', method: 'PUT', path: '/servers/:sid/publication', audit: true },
+  'publication.export': { access: 'config:read', method: 'GET', path: '/servers/:sid/publication/_export' },
+  'publication.candidate': { access: 'config:write', method: 'POST', path: '/servers/:sid/publication/_candidate', audit: true },
+  'publication.discard': { access: 'config:write', method: 'DELETE', path: '/servers/:sid/publication/_candidate', audit: true },
+  'publication.diff': { access: 'config:read', method: 'GET', path: '/servers/:sid/publication/_diff' },
+  'publication.switch': { access: 'config:write', method: 'POST', path: '/servers/:sid/publication/_switch', audit: true },
+  'publication.unschedule': { access: 'config:write', method: 'DELETE', path: '/servers/:sid/publication/_schedule', audit: true },
+  'publication.rollback': { access: 'config:write', method: 'POST', path: '/servers/:sid/publication/_rollback', audit: true },
+  'publication.retire': { access: 'config:write', method: 'POST', path: '/servers/:sid/publication/_retire', audit: true },
 
   // sources: the MCP servers and the OpenAPI specs the servers are built on
   'sources.list': { access: 'config:read', method: 'GET', path: '/sources' },
