@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en" dir="ltr" class="docs-wrapper plugin-docs plugin-id-default docs-version-current docs-doc-page docs-doc-id-mcp-studio" data-has-hydrated="false">
+<head>
+<meta charset="UTF-8">
+<meta name="generator" content="Docusaurus v3.10.2">
+<title data-rh="true">MCP Studio | Otoroshi LLM Extension</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:image" content="https://cloud-apim.github.io/otoroshi-llm-extension/img/otoroshi-llm-extension-logo.png"><meta data-rh="true" name="twitter:image" content="https://cloud-apim.github.io/otoroshi-llm-extension/img/otoroshi-llm-extension-logo.png"><meta data-rh="true" property="og:url" content="https://cloud-apim.github.io/otoroshi-llm-extension/docs/mcp-studio"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="MCP Studio | Otoroshi LLM Extension"><meta data-rh="true" name="description" content="Build, secure, test, observe and publish MCP servers - proxy the ones you run, assemble them, write tools as forms, give them interfaces, and get them into ChatGPT - all on regular Otoroshi entities."><meta data-rh="true" property="og:description" content="Build, secure, test, observe and publish MCP servers - proxy the ones you run, assemble them, write tools as forms, give them interfaces, and get them into ChatGPT - all on regular Otoroshi entities."><link data-rh="true" rel="icon" href="/otoroshi-llm-extension/img/otoroshi-llm-extension-logo-no-bg-no-text.png"><link data-rh="true" rel="canonical" href="https://cloud-apim.github.io/otoroshi-llm-extension/docs/mcp-studio"><link data-rh="true" rel="alternate" href="https://cloud-apim.github.io/otoroshi-llm-extension/docs/mcp-studio" hreflang="en"><link data-rh="true" rel="alternate" href="https://cloud-apim.github.io/otoroshi-llm-extension/docs/mcp-studio" hreflang="x-default"><script data-rh="true" type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"MCP Studio","item":"https://cloud-apim.github.io/otoroshi-llm-extension/docs/mcp-studio"}]}</script><link rel="stylesheet" href="/otoroshi-llm-extension/assets/css/styles.33a15500.css">
+<script src="/otoroshi-llm-extension/assets/js/runtime~main.5f6a7db5.js" defer="defer"></script>
+<script src="/otoroshi-llm-extension/assets/js/main.97798169.js" defer="defer"></script>
+</head>
+<body>
+<svg style="display: none;"><defs>
+<symbol id="theme-svg-external-link" viewBox="0 0 24 24"><path fill="currentColor" d="M21 13v10h-21v-19h12v2h-10v15h17v-8h2zm3-12h-10.988l4.035 4-6.977 7.07 2.828 2.828 6.977-7.07 4.125 4.172v-11z"/></symbol>
+</defs></svg>
+<script>!function(){var t=function(){try{return new URLSearchParams(window.location.search).get("docusaurus-theme")}catch(t){}}()||function(){try{return window.localStorage.getItem("theme")}catch(t){}}();document.documentElement.setAttribute("data-theme",t||(window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")),document.documentElement.setAttribute("data-theme-choice",t||"system")}(),function(){try{const c=new URLSearchParams(window.location.search).entries();for(var[t,e]of c)if(t.startsWith("docusaurus-data-")){var a=t.replace("docusaurus-data-","data-");document.documentElement.setAttribute(a,e)}}catch(t){}}()</script><div id="__docusaurus"><link rel="preload" as="image" href="/otoroshi-llm-extension/img/otoroshi-llm-extension-logo-no-bg-no-text.png"><div role="region" aria-label="Skip to main content"><a class="skipToContent_fXgn" href="#__docusaurus_skipToContent_fallback">Skip to main content</a></div><nav aria-label="Main" class="theme-layout-navbar navbar navbar--fixed-top"><div class="navbar__inner"><div class="theme-layout-navbar-left navbar__items"><button aria-label="Toggle navigation bar" aria-expanded="false" class="navbar__toggle clean-btn" type="button"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><path stroke="currentColor" stroke-linecap="round" stroke-miterlimit="10" stroke-width="2" d="M4 7h22M4 15h22M4 23h22"></path></svg></button><a class="navbar__brand" href="/otoroshi-llm-extension/"><div class="navbar__logo"><img src="/otoroshi-llm-extension/img/otoroshi-llm-extension-logo-no-bg-no-text.png" alt="otoroshi-llm-extension Logo" class="themedComponent_mlkZ themedComponent--light_NVdE"><img src="/otoroshi-llm-extension/img/otoroshi-llm-extension-logo-no-bg-no-text.png" alt="otoroshi-llm-extension Logo" class="themedComponent_mlkZ themedComponent--dark_xIcU"></div><b class="navbar__title text--truncate">Otoroshi LLM Extension</b></a><a aria-current="page" class="navbar__item navbar__link navbar__link--active" href="/otoroshi-llm-extension/docs/overview">Documentation</a></div><div class="theme-layout-navbar-right navbar__items navbar__items--right"><a href="https://github.com/cloud-apim/otoroshi-llm-extension" target="_blank" rel="noopener noreferrer" class="navbar__item navbar__link">GitHub<svg width="13.5" height="13.5" aria-label="(opens in new tab)" class="iconExternalLink_nPIU"><use href="#theme-svg-external-link"></use></svg></a><a href="https://www.cloud-apim.com" target="_blank" rel="noopener noreferrer" class="navbar__item navbar__link">Cloud APIM<svg width="13.5" height="13.5" aria-label="(opens in new tab)" class="iconExternalLink_nPIU"><use href="#theme-svg-external-link"></use></svg></a><a href="https://blog.cloud-apim.com" target="_blank" rel="noopener noreferrer" class="navbar__item navbar__link">Cloud APIM Blog<svg width="13.5" height="13.5" aria-label="(opens in new tab)" class="iconExternalLink_nPIU"><use href="#theme-svg-external-link"></use></svg></a><a href="https://maif.github.io/otoroshi/next/" target="_blank" rel="noopener noreferrer" class="navbar__item navbar__link">Otoroshi<svg width="13.5" height="13.5" aria-label="(opens in new tab)" class="iconExternalLink_nPIU"><use href="#theme-svg-external-link"></use></svg></a><div class="toggle_vylO colorModeToggle_DEke"><button class="clean-btn toggleButton_gllP toggleButtonDisabled_aARS" type="button" disabled="" title="system mode" aria-label="Switch between dark and light mode (currently system mode)"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" class="toggleIcon_g3eP lightToggleIcon_pyhR"><path fill="currentColor" d="M12,9c1.65,0,3,1.35,3,3s-1.35,3-3,3s-3-1.35-3-3S10.35,9,12,9 M12,7c-2.76,0-5,2.24-5,5s2.24,5,5,5s5-2.24,5-5 S14.76,7,12,7L12,7z M2,13l2,0c0.55,0,1-0.45,1-1s-0.45-1-1-1l-2,0c-0.55,0-1,0.45-1,1S1.45,13,2,13z M20,13l2,0c0.55,0,1-0.45,1-1 s-0.45-1-1-1l-2,0c-0.55,0-1,0.45-1,1S19.45,13,20,13z M11,2v2c0,0.55,0.45,1,1,1s1-0.45,1-1V2c0-0.55-0.45-1-1-1S11,1.45,11,2z M11,20v2c0,0.55,0.45,1,1,1s1-0.45,1-1v-2c0-0.55-0.45-1-1-1C11.45,19,11,19.45,11,20z M5.99,4.58c-0.39-0.39-1.03-0.39-1.41,0 c-0.39,0.39-0.39,1.03,0,1.41l1.06,1.06c0.39,0.39,1.03,0.39,1.41,0s0.39-1.03,0-1.41L5.99,4.58z M18.36,16.95 c-0.39-0.39-1.03-0.39-1.41,0c-0.39,0.39-0.39,1.03,0,1.41l1.06,1.06c0.39,0.39,1.03,0.39,1.41,0c0.39-0.39,0.39-1.03,0-1.41 L18.36,16.95z M19.42,5.99c0.39-0.39,0.39-1.03,0-1.41c-0.39-0.39-1.03-0.39-1.41,0l-1.06,1.06c-0.39,0.39-0.39,1.03,0,1.41 s1.03,0.39,1.41,0L19.42,5.99z M7.05,18.36c0.39-0.39,0.39-1.03,0-1.41c-0.39-0.39-1.03-0.39-1.41,0l-1.06,1.06 c-0.39,0.39-0.39,1.03,0,1.41s1.03,0.39,1.41,0L7.05,18.36z"></path></svg><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" class="toggleIcon_g3eP darkToggleIcon_wfgR"><path fill="currentColor" d="M9.37,5.51C9.19,6.15,9.1,6.82,9.1,7.5c0,4.08,3.32,7.4,7.4,7.4c0.68,0,1.35-0.09,1.99-0.27C17.45,17.19,14.93,19,12,19 c-3.86,0-7-3.14-7-7C5,9.07,6.81,6.55,9.37,5.51z M12,3c-4.97,0-9,4.03-9,9s4.03,9,9,9s9-4.03,9-9c0-0.46-0.04-0.92-0.1-1.36 c-0.98,1.37-2.58,2.26-4.4,2.26c-2.98,0-5.4-2.42-5.4-5.4c0-1.81,0.89-3.42,2.26-4.4C12.92,3.04,12.46,3,12,3L12,3z"></path></svg><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" class="toggleIcon_g3eP systemToggleIcon_QzmC"><path fill="currentColor" d="m12 21c4.971 0 9-4.029 9-9s-4.029-9-9-9-9 4.029-9 9 4.029 9 9 9zm4.95-13.95c1.313 1.313 2.05 3.093 2.05 4.95s-0.738 3.637-2.05 4.95c-1.313 1.313-3.093 2.05-4.95 2.05v-14c1.857 0 3.637 0.737 4.95 2.05z"></path></svg></button></div><div class="navbarSearchContainer_Bca1"><div class="navbar__search searchBarContainer_NW3z" dir="ltr"><svg aria-hidden="true" class="searchIcon_T3tP" focusable="false" viewBox="0 0 16 16"><path fill="currentColor" d="M6.02945 10.20327a4.17382 4.17382 0 1 1 4.17382-4.17382 4.15609 4.15609 0 0 1-4.17382 4.17382Zm9.69195 4.2199-4.8225-4.82338A5.88021 5.88021 0 0 0 12.058 6.02856 6.00467 6.00467 0 1 0 9.59979 10.8989l4.82338 4.82338a.89729.89729 0 0 0 1.29912 0 .89749.89749 0 0 0-.00087-1.29909Z"></path></svg><input placeholder="Search" aria-label="Search" class="navbar__search-input searchInput_YFbd" value=""><div class="loadingRing_RJI3 searchBarLoadingRing_YnHq"><div></div><div></div><div></div><div></div></div></div></div></div></div><div role="presentation" class="navbar-sidebar__backdrop"></div></nav><div id="__docusaurus_skipToContent_fallback" class="theme-layout-main main-wrapper mainWrapper_z2l0"><div class="docsWrapper_hBAB"><button aria-label="Scroll back to top" class="clean-btn theme-back-to-top-button backToTopButton_sjWU" type="button"></button><div class="docRoot_UBD9"><aside class="theme-doc-sidebar-container docSidebarContainer_YfHR"><div class="sidebarViewport_aRkj"><div class="sidebar_njMd"><nav aria-label="Docs sidebar" class="menu thin-scrollbar menu_SIkG"><ul class="theme-doc-sidebar-menu menu__list"><li class="theme-doc-sidebar-item-link theme-doc-sidebar-item-link-level-1 menu__list-item"><a class="menu__link" href="/otoroshi-llm-extension/docs/overview"><span class="linkLabel_WmDU">Overview</span></a></li><li class="theme-doc-sidebar-item-link theme-doc-sidebar-item-link-level-1 menu__list-item"><a class="menu__link" href="/otoroshi-llm-extension/docs/install"><span class="linkLabel_WmDU">Install</span></a></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/llm-gateway"><span class="categoryLinkLabel_W154">LLM Gateway</span></a><button aria-label="Expand sidebar category &#x27;LLM Gateway&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/-cost-optimization"><span class="categoryLinkLabel_W154">💸 Cost optimization</span></a><button aria-label="Expand sidebar category &#x27;💸 Cost optimization&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/-reporting"><span class="categoryLinkLabel_W154">📊 Reporting</span></a><button aria-label="Expand sidebar category &#x27;📊 Reporting&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/️-guardrails"><span class="categoryLinkLabel_W154">🛡️ Guardrails</span></a><button aria-label="Expand sidebar category &#x27;🛡️ Guardrails&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/mcp-model-context-protocol"><span class="categoryLinkLabel_W154">MCP (Model Context Protocol)</span></a><button aria-label="Expand sidebar category &#x27;MCP (Model Context Protocol)&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/a2a-agent-to-agent"><span class="categoryLinkLabel_W154">A2A (Agent-to-Agent)</span></a><button aria-label="Expand sidebar category &#x27;A2A (Agent-to-Agent)&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/function-calling-tools"><span class="categoryLinkLabel_W154">Function calling (tools)</span></a><button aria-label="Expand sidebar category &#x27;Function calling (tools)&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/workflows"><span class="categoryLinkLabel_W154">Workflows</span></a><button aria-label="Expand sidebar category &#x27;Workflows&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/ai-agents"><span class="categoryLinkLabel_W154">AI Agents</span></a><button aria-label="Expand sidebar category &#x27;AI Agents&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/audio-models"><span class="categoryLinkLabel_W154">Audio Models</span></a><button aria-label="Expand sidebar category &#x27;Audio Models&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/embeddings"><span class="categoryLinkLabel_W154">Embeddings</span></a><button aria-label="Expand sidebar category &#x27;Embeddings&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/images-models"><span class="categoryLinkLabel_W154">Images Models</span></a><button aria-label="Expand sidebar category &#x27;Images Models&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/video-models"><span class="categoryLinkLabel_W154">Video Models</span></a><button aria-label="Expand sidebar category &#x27;Video Models&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/decision-models"><span class="categoryLinkLabel_W154">Decision Models</span></a><button aria-label="Expand sidebar category &#x27;Decision Models&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/moderation-models"><span class="categoryLinkLabel_W154">Moderation Models</span></a><button aria-label="Expand sidebar category &#x27;Moderation Models&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/ocr-models"><span class="categoryLinkLabel_W154">OCR Models</span></a><button aria-label="Expand sidebar category &#x27;OCR Models&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/search-engines"><span class="categoryLinkLabel_W154">Search Engines</span></a><button aria-label="Expand sidebar category &#x27;Search Engines&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/http--llm-plugins"><span class="categoryLinkLabel_W154">HTTP + LLM Plugins</span></a><button aria-label="Expand sidebar category &#x27;HTTP + LLM Plugins&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class="menu__list-item-collapsible"><a class="categoryLink_byQd menu__link menu__link--sublist" href="/otoroshi-llm-extension/docs/category/prompt-engineering"><span class="categoryLinkLabel_W154">Prompt Engineering</span></a><button aria-label="Expand sidebar category &#x27;Prompt Engineering&#x27;" aria-expanded="false" type="button" class="clean-btn menu__caret"></button></div></li><li class="theme-doc-sidebar-item-link theme-doc-sidebar-item-link-level-1 menu__list-item"><a class="menu__link" href="/otoroshi-llm-extension/docs/otoroshi-assistant"><span class="linkLabel_WmDU">Otoroshi Assistant</span></a></li><li class="theme-doc-sidebar-item-link theme-doc-sidebar-item-link-level-1 menu__list-item"><a class="menu__link" href="/otoroshi-llm-extension/docs/ai-studio"><span class="linkLabel_WmDU">AI Studio</span></a></li><li class="theme-doc-sidebar-item-link theme-doc-sidebar-item-link-level-1 menu__list-item"><a class="menu__link menu__link--active" aria-current="page" href="/otoroshi-llm-extension/docs/mcp-studio"><span class="linkLabel_WmDU">MCP Studio</span></a></li><li class="theme-doc-sidebar-item-link theme-doc-sidebar-item-link-level-1 menu__list-item"><a class="menu__link" href="/otoroshi-llm-extension/docs/try-it"><span class="linkLabel_WmDU">Try Otoroshi LLM Extension</span></a></li></ul></nav></div></div></aside><main class="docMainContainer_TBSr"><div class="container padding-top--md padding-bottom--lg"><div class="row"><div class="col docItemCol_VOVn"><div class="docItemContainer_Djhp"><article><nav class="theme-doc-breadcrumbs breadcrumbsContainer_Z_bl" aria-label="Breadcrumbs"><ul class="breadcrumbs"><li class="breadcrumbs__item"><a aria-label="Home page" class="breadcrumbs__link" href="/otoroshi-llm-extension/"><svg viewBox="0 0 24 24" class="breadcrumbHomeIcon_YNFT"><path d="M10 19v-5h4v5c0 .55.45 1 1 1h3c.55 0 1-.45 1-1v-7h1.7c.46 0 .68-.57.33-.87L12.67 3.6c-.38-.34-.96-.34-1.34 0l-8.36 7.53c-.34.3-.13.87.33.87H5v7c0 .55.45 1 1 1h3c.55 0 1-.45 1-1z" fill="currentColor"></path></svg></a></li><li class="breadcrumbs__item breadcrumbs__item--active"><span class="breadcrumbs__link">MCP Studio</span></li></ul></nav><div class="tocCollapsible_ETCw theme-doc-toc-mobile tocMobile_ITEo"><button type="button" class="clean-btn tocCollapsibleButton_TO0P">On this page</button></div><div class="theme-doc-markdown markdown"><header><h1>MCP Studio</h1></header>
+<p><strong>MCP Studio</strong> is the console to put MCP servers in front of your assistants — Claude, ChatGPT, Cursor,
+VS Code, Le Chat, and every MCP client — and to run them like any other API of your gateway. In a
+workspace, you:</p>
+<ul>
+<li class=""><strong>build a server</strong> from what you already have: proxy an MCP server you run, assemble several of them
+into one, turn an OpenAPI spec or a route of the gateway into tools, write tools as forms or in
+JavaScript, or mix all of these;</li>
+<li class=""><strong>give your tools an interface</strong> with MCP Apps: a card, a table, a chart, a form, shown right in the
+conversation, written and previewed in the studio;</li>
+<li class=""><strong>secure it</strong> with API keys, OAuth2 through your own identity provider (Keycloak, Auth0, Entra ID…),
+or open it to everyone, tool by tool, with the Threat Studio on its route;</li>
+<li class=""><strong>test it</strong> tool by tool in a playground, or in a chat with a model that uses its tools;</li>
+<li class=""><strong>watch it</strong>: activity, tools, clients and end users, upstreams, the audit trail of every call —
+sealed, and anchored with a timestamp authority and a locked bucket to prove it untouched —, uptime
+of what it relies on, alerts on Slack, Teams or Discord, and a printable report;</li>
+<li class=""><strong>publish it in ChatGPT</strong>, with every check of the app directory done on the server as it is, its
+submission sheet ready to import, and new versions reviewed while the published one keeps serving.</li>
+</ul>
+<p><img decoding="async" loading="lazy" alt="The overview of an MCP Studio workspace: its servers and sources, the calls, the tools, the clients" src="/otoroshi-llm-extension/assets/images/mcp-studio-overview-cadab2d3b4a9d989f215abfdbcb509d7.png" width="1512" height="785" class="img_ev3q"></p>
+<p>Like AI Studio, MCP Studio stores nothing of its own: a workspace is made of <strong>regular Otoroshi
+entities</strong> (a team, MCP virtual servers and connectors, tool functions, routes, API keys, auth modules,
+alerts) that the studio creates and updates through the admin API. Whatever you do in the studio is
+visible in the Otoroshi backoffice, and the other way around.</p>
+<div class="theme-admonition theme-admonition-caution admonition_xJq3 alert alert--warning"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 16 16"><path fill-rule="evenodd" d="M8.893 1.5c-.183-.31-.52-.5-.887-.5s-.703.19-.886.5L.138 13.499a.98.98 0 0 0 0 1.001c.193.31.53.501.886.501h13.964c.367 0 .704-.19.877-.5a1.03 1.03 0 0 0 .01-1.002L8.893 1.5zm.133 11.497H6.987v-2.003h2.039v2.003zm0-3.004H6.987V5.987h2.039v4.006z"></path></svg></span>Experimental</div><div class="admonitionContent_BuS1"><p>MCP Studio is <strong>experimental</strong>: its screens and behavior may change in future releases.</p></div></div>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="prerequisites">Prerequisites<a href="#prerequisites" class="hash-link" aria-label="Direct link to Prerequisites" title="Direct link to Prerequisites" translate="no">​</a></h2>
+<ul>
+<li class=""><strong>The LLM extension</strong> installed in Otoroshi (see <a class="" href="/otoroshi-llm-extension/docs/install">installation</a>).</li>
+<li class=""><strong>An active User Analytics (PostgreSQL) data exporter</strong> for the dashboards, the audit trail, the
+uptime and the alerts. Without it, servers, keys, apps, the playground and the chat keep working,
+and the pages that read the activity stay empty (see <a class="" href="/otoroshi-llm-extension/docs/reporting/dashboards">built-in dashboards</a>).</li>
+<li class=""><strong>The Threat Studio</strong> (optional): when the WAF extension is installed, a server can be covered by it
+from its security tab.</li>
+<li class=""><strong>An LLM provider</strong> of the extension, for the test chat.</li>
+<li class=""><strong>A timestamp authority and an S3 bucket</strong> (optional), to anchor the seals of the audit trail with
+third parties (see <a href="#a-sealed-audit-trail" class="">a sealed audit trail</a>).</li>
+</ul>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="opening-mcp-studio">Opening MCP Studio<a href="#opening-mcp-studio" class="hash-link" aria-label="Direct link to Opening MCP Studio" title="Direct link to Opening MCP Studio" translate="no">​</a></h2>
+<p>MCP Studio is served at <code>/extensions/cloud-apim/mcp-studio</code>, for instance
+<code>https://otoroshi.oto.tools/extensions/cloud-apim/mcp-studio</code>, with your backoffice session. You can
+also open it from its tile on the backoffice home page, or by searching &quot;MCP Studio&quot; in the backoffice
+search bar. What you see and change follows your rights in Otoroshi: a workspace you can only read is
+shown read-only.</p>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="workspaces">Workspaces<a href="#workspaces" class="hash-link" aria-label="Direct link to Workspaces" title="Direct link to Workspaces" translate="no">​</a></h2>
+<p>A workspace gathers the servers of a team and everything they use: sources, functions, apps, API keys,
+identity providers, alerts. It is an Otoroshi team of its own, and every entity it creates carries its
+location and <code>metadata.mcp_studio_workspace</code>, which is how the rights, the dashboards and the alerts
+stay within it.</p>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="sources">Sources<a href="#sources" class="hash-link" aria-label="Direct link to Sources" title="Direct link to Sources" translate="no">​</a></h2>
+<p>A source is what your tools come from:</p>
+<ul>
+<li class=""><strong>an MCP server</strong> you already run, reached over Streamable HTTP (both revisions of the protocol),
+SSE or WebSocket, with the headers it needs (vault references accepted);</li>
+<li class=""><strong>an OpenAPI spec</strong>, each operation becoming a tool.</li>
+</ul>
+<p>Probe a source before saving it: the studio lists its tools. Each source is then checked every minute
+(see <a href="#observe" class="">uptime</a>).</p>
+<p><strong>Forward who the call is for.</strong> When an assistant says who a call is for — ChatGPT names its end user
+(anonymized), its conversation and the request — the server behind receives it as if the client
+called it directly: as headers (<code>x-openai-subject</code>, <code>x-openai-session</code>, <code>x-request-id</code>) and in the
+<code>_meta</code> of the tool calls. Your own MCP server keeps its audit trail whole, behind the gateway.</p>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="functions">Functions<a href="#functions" class="hash-link" aria-label="Direct link to Functions" title="Direct link to Functions" translate="no">​</a></h2>
+<p>Functions are tools you write yourself, each on its own page:</p>
+<ul>
+<li class=""><strong>HTTP call</strong>: a URL with <code>${argument}</code> placeholders, headers, a body, and what to keep of the json
+response, so the model reads the part that matters;</li>
+<li class=""><strong>route of the gateway</strong>: called through Otoroshi, its plugins, quotas and analytics applying;</li>
+<li class=""><strong>JavaScript</strong>, written in a full code editor and run in a sandbox;</li>
+<li class=""><strong>workflow</strong>, an Otoroshi workflow taking the arguments as its input, picked among the workflows you
+can read.</li>
+</ul>
+<p>Describe the parameters as rows, write what the model should read to pick the tool, and say its
+<strong>effects</strong>: read only, destructive, open world, idempotent. Hosts read them before calling a tool
+(Claude and ChatGPT ask the user first for a tool that changes things), and the ChatGPT app directory
+requires them. Declare an <strong>output schema</strong> for a tool answering structured content, and pick the
+<strong>app</strong> its result shows in. <strong>Try it</strong> calls the function for real, saved or not.</p>
+<p><img decoding="async" loading="lazy" alt="A JavaScript function: its parameters, its code, and a call made from the page" src="/otoroshi-llm-extension/assets/images/mcp-studio-function-cc1af1f09261c9567a3074286536fa1c.png" width="1512" height="785" class="img_ev3q"></p>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="servers">Servers<a href="#servers" class="hash-link" aria-label="Direct link to Servers" title="Direct link to Servers" translate="no">​</a></h2>
+<p>A server is the endpoint your assistants connect to: an MCP virtual server and its own route, at
+<code>https://&lt;server&gt;.&lt;domain&gt;/mcp</code> (or <code>https://&lt;domain&gt;/&lt;server&gt;/mcp</code>, see <a href="#setup" class="">setup</a>).</p>
+<p><img decoding="async" loading="lazy" alt="The servers of a workspace: the published one, its next version in review, and a server assembled into it" src="/otoroshi-llm-extension/assets/images/mcp-studio-servers-216075199e06040ece5874c935ff1fa9.png" width="1512" height="330" class="img_ev3q"></p>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="tools">Tools<a href="#tools" class="hash-link" aria-label="Direct link to Tools" title="Direct link to Tools" translate="no">​</a></h3>
+<p>Pick the sources and the functions the server serves. For each source: a <strong>prefix</strong> so two sources
+never serve the same name, the tools it keeps, and names of their own. Sources fold, and the tools of
+a large one can be searched and selected at once. A tool that shows its result in an app is marked
+<strong>App</strong>, whether it comes from a source or from a function, and the copies of a function made for a new
+version of the server are marked with that version (<strong>v2</strong>). The <strong>instructions</strong> of the server are what
+clients give their model about using it.</p>
+<p><img decoding="async" loading="lazy" alt="The tools of a server: a source unfolded with its prefix, and the functions it serves" src="/otoroshi-llm-extension/assets/images/mcp-studio-server-tools-f3daf959f2ee3e277a85b78530dbc06f.png" width="1512" height="785" class="img_ev3q"></p>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="authentication">Authentication<a href="#authentication" class="hash-link" aria-label="Direct link to Authentication" title="Direct link to Authentication" translate="no">​</a></h3>
+<ul>
+<li class=""><strong>API keys</strong>: the clients call it with a key of the workspace given this server. A key can carry
+scopes (<code>mcp_scopes</code>).</li>
+<li class=""><strong>OAuth2</strong>, the MCP standard: clients sign their users in with your identity provider and the server
+checks their tokens — signature, audience (RFC 8707), and the scopes each tool requires. Clients
+find the identity provider through the protected resource metadata of the server (RFC 9728).</li>
+<li class=""><strong>Public</strong>: anyone can call it, for public data. IP lists, rate limits and the Threat Studio still
+apply.</li>
+<li class=""><strong>Hybrid</strong>: on an OAuth2 server, pick the tools <strong>open to everyone</strong>. A client that has not signed in
+gets those; the others are for signed-in users. ChatGPT sees all of them and asks the user to link
+their account when a call needs it — a <em>mixed</em> app.</li>
+</ul>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="security">Security<a href="#security" class="hash-link" aria-label="Direct link to Security" title="Direct link to Security" translate="no">​</a></h3>
+<p>Scopes per tool, rate limits per tool and per client, IP allow and block lists, the zero-trust controls
+of the virtual server (pinning of tool definitions, scanning of descriptions, redaction), and the
+coverage by the Threat Studio.</p>
+<p><strong>Quotas</strong> cap the calls the server takes before anything else runs, per second, per day and per month:</p>
+<ul>
+<li class=""><strong>all callers together</strong>, a ceiling the server never goes past, whoever calls it;</li>
+<li class=""><strong>each caller</strong>, so one never takes everything: a caller is its IP address, or whatever an Otoroshi
+expression reads of the request. Assistants call from a few shared addresses, so count their users by
+what they send, as ChatGPT names its user in <code>x-openai-subject</code>;</li>
+<li class=""><strong>HTTPS only</strong>: a call in plain http is redirected to https.</li>
+</ul>
+<p>Bans, attacks, bots and IP reputation are the job of the Threat Studio: cover the workspace once, and
+open its own workspace in the Threat Studio from the security tab of a server or from the Security page,
+for the incidents, the bans and the rules.</p>
+<p><img decoding="async" loading="lazy" alt="The quotas of a server, and its coverage by the Threat Studio" src="/otoroshi-llm-extension/assets/images/mcp-studio-quotas-c8054d6782cb117b6c095ba6382a3075.png" width="1500" height="785" class="img_ev3q"></p>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="addresses">Addresses<a href="#addresses" class="hash-link" aria-label="Direct link to Addresses" title="Direct link to Addresses" translate="no">​</a></h3>
+<p>A server answers on its address in the studio domain, and on <strong>hosts of your own</strong> (<code>mcp.example.com</code>)
+added in its settings at any time: point their DNS at the gateway, the server answers on each with the
+same paths. An address belongs to one server, so moving it from a server to another one is how a new
+version takes over. With OAuth2, each address is its own protected resource: a client gets its tokens
+for the address it uses.</p>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="connect">Connect<a href="#connect" class="hash-link" aria-label="Direct link to Connect" title="Direct link to Connect" translate="no">​</a></h3>
+<p>The URLs of the server and ready-made configurations for Claude Code, Claude, Cursor, VS Code and the
+other clients, with the key of your choice when the server uses keys.</p>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="identity-providers">Identity providers<a href="#identity-providers" class="hash-link" aria-label="Direct link to Identity providers" title="Direct link to Identity providers" translate="no">​</a></h2>
+<p>Add the OAuth2 / OIDC server your users sign in with from its <strong>issuer</strong> (a Keycloak realm:
+<code>https://keycloak.example.com/realms/&lt;realm&gt;</code>) or from the <strong>URL of its configuration</strong>
+(<code>…/.well-known/openid-configuration</code> or <code>…/.well-known/oauth-authorization-server</code>). The studio
+reads it and tells you what MCP clients need of it: signed tokens, PKCE S256, dynamic client
+registration or client ID metadata documents, the issuer in the authorization response. It becomes an
+Otoroshi OAuth2 auth module, which the servers of the workspace pick in their security tab. The studio
+never runs the authorization server itself.</p>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="apps">Apps<a href="#apps" class="hash-link" aria-label="Direct link to Apps" title="Direct link to Apps" translate="no">​</a></h2>
+<p>An <strong>MCP App</strong> is the interface a tool shows its result in, inside the conversation of the hosts that
+support MCP Apps (Claude, ChatGPT, VS Code, Goose…). In the studio, an app is a few files — an html
+entry, its scripts and its styles — edited file by file in a full code editor (highlighting,
+completion, html, css, JavaScript and json) and previewed live, the way a host shows it:</p>
+<p><img decoding="async" loading="lazy" alt="The editor of an app: its files, and the app previewed with its sample call" src="/otoroshi-llm-extension/assets/images/mcp-studio-app-2b88146c7f182ab57deb7f0e693d9a2e.png" width="1512" height="720" class="img_ev3q"></p>
+<ul>
+<li class=""><strong>start from a template</strong>: blank, card, table, chart, or actions calling other tools;</li>
+<li class=""><strong>preview</strong> with the sample call of the app, or with a <strong>real call</strong> of a tool showing it; the
+preview runs the app in a sandbox of its own under the content security policy it declares (with its
+own storage and cookies, never the ones of the studio), answers its calls to the tools and resources
+of the server, and lists every message exchanged with it;</li>
+<li class=""><strong>declare what it reaches</strong>: the APIs it calls, the hosts of its scripts, styles and fonts, the sites
+it frames, and its sandbox domain;</li>
+<li class=""><strong>bind it</strong> to tools of the servers of the workspace, from the app or from a function.</li>
+</ul>
+<p>The server serves the app as a <code>ui://</code> resource (<code>text/html;profile=mcp-app</code>), its files put inline,
+and the tools bound to it point at it.</p>
+<p>Every app gets <strong>the bridge</strong> with <code>&lt;script src=&quot;mcp-app-bridge.js&quot;&gt;&lt;/script&gt;</code>: <code>mcpApp.onToolInput</code>,
+<code>onToolResult</code>, <code>structured</code>, <code>callTool</code>, <code>readResource</code>, <code>sendMessage</code>, <code>updateModelContext</code>,
+<code>openLink</code>, <code>requestDisplayMode</code>, and the theme of the host applied to the page. Apps written for the
+OpenAI Apps SDK (<code>window.openai</code>) run in every host as well.</p>
+<p><strong>For ChatGPT</strong>, an app also carries the keys of the OpenAI Apps SDK: its output template, its widget
+CSP (with the domains <code>openExternal</code> may open), its description for the model, its domain, and the
+status texts ChatGPT shows while the tool runs.</p>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="test">Test<a href="#test" class="hash-link" aria-label="Direct link to Test" title="Direct link to Test" translate="no">​</a></h2>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="playground">Playground<a href="#playground" class="hash-link" aria-label="Direct link to Playground" title="Direct link to Playground" translate="no">​</a></h3>
+<p>From the <strong>Playground</strong> of the menu (a server picked at the top) or the tab of a server: what a client
+sees of the server — its tools, resources and prompts, and the names served twice — and
+calls of its tools for real, from a form built from their input schema or as raw json. Call as the
+studio, or as one of the API keys of the workspace with its scopes, rules and rate limits. The result
+shows its content, its structured content, whether the tool failed, the raw JSON-RPC answer, and the
+app of the tool when it has one. The last arguments of each tool are kept for the next call.</p>
+<p><img decoding="async" loading="lazy" alt="The playground: a tool of the server called for real, its result and its app" src="/otoroshi-llm-extension/assets/images/mcp-studio-playground-017a44f50d0f277f6c516a6fc42c6357.png" width="1500" height="785" class="img_ev3q"></p>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="chat">Chat<a href="#chat" class="hash-link" aria-label="Direct link to Chat" title="Direct link to Chat" translate="no">​</a></h3>
+<p>A conversation with a model of the extension that uses the tools of a server, the studio being its MCP
+host:</p>
+<ul>
+<li class="">pick the provider and the model: the models the provider lists that can chat, when it lets its
+callers choose, or any other you type; the last ones you picked come back with the next conversation;</li>
+<li class="">the model gets the tools as a client sees them, and a system prompt made for testing a server (its
+instructions included), which you can change per conversation;</li>
+<li class="">each tool call shows as a card — arguments, duration, result — and its app, when it has one, shows in
+the conversation: what the app says becomes a message, the tools it calls are run;</li>
+<li class="">tool calls run automatically, or ask first (always, or for the tools that are not read only);</li>
+<li class="">tool calls can carry what ChatGPT sends (an anonymized end user, the conversation, the locale), to
+test a server published in ChatGPT;</li>
+<li class="">tokens, cost, time to the first token and latency under each answer, a debug drawer with every
+request and response;</li>
+<li class="">delete a question or an answer (with the results of its tool calls) to replay a test from where it
+went wrong, edit and send a question again, or regenerate the last answer;</li>
+<li class="">conversations are kept, can be renamed, exported in Markdown or JSON, or not kept at all (temporary);</li>
+<li class=""><strong>test profiles</strong> keep a way of testing for the whole workspace: a model and its settings, a system
+prompt, the API key the tools are called as, the tools offered and how their calls are approved. Pick
+one at the top of the chat, save the settings of a conversation as a new one or into the one it uses,
+and choose the profile new conversations start with — the reviewer of an app store, a customer on the
+website, a tester trying everything without being asked.</li>
+</ul>
+<p>The completions go through the provider with its whole chain: guardrails, budgets, costs, audit, for
+you as the user.</p>
+<p><img decoding="async" loading="lazy" alt="The test chat: the model calls a tool of the server, its app shows in the conversation" src="/otoroshi-llm-extension/assets/images/mcp-studio-chat-6e0aeadb8f2dd96d01a1e3b0b0b86a99.png" width="1512" height="785" class="img_ev3q"></p>
+<p><img decoding="async" loading="lazy" alt="The settings of a conversation and its test profile, used for the new conversations" src="/otoroshi-llm-extension/assets/images/mcp-studio-chat-profile-95f1fdb6d0b550534c20f7c9f5f3b5da.png" width="1512" height="790" class="img_ev3q"></p>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="observe">Observe<a href="#observe" class="hash-link" aria-label="Direct link to Observe" title="Direct link to Observe" translate="no">​</a></h2>
+<ul>
+<li class=""><strong>Overview</strong>: the servers and the sources at a glance, the alerts of the last hour, requests, tool
+calls, failures, latency and upstream calls, and what the period looked like.</li>
+<li class=""><strong>Activity</strong>, <strong>Tools</strong> (calls, failures, latency percentiles per tool), <strong>Clients &amp; users</strong> (MCP
+clients, users, API keys, and the conversations and end users ChatGPT names), <strong>Upstreams</strong>,
+<strong>Gateway</strong> (statuses, latency, overhead and traffic of every server together, or of one) and
+<strong>Security</strong> (Threat Studio, zero trust).</li>
+<li class=""><strong>Raw events</strong>: on the Gateway page, every request of the servers as the gateway recorded it —
+method, path, status, durations, client address — with the client addresses by request count, and on
+the Security page, each decision of the Threat Studio (what fired, what it did, against whom) and the
+requests its WAF rules inspected. A row opens the event as it was stored; an address shows the
+requests it made.</li>
+<li class=""><strong>Where calls come from</strong>: with the Threat Studio, the client addresses are located — country,
+network (the cloud an assistant calls from, a hosting provider, an ISP) — from its geolocation and
+network databases.</li>
+<li class=""><strong>Audit trail</strong>: every call, one by one — server, method, tool, client, user, end user,
+conversation, IP, status, duration — filterable by tool, client, status, conversation and request,
+with the upstream calls made for it, and its arguments and result when the server keeps them
+(<em>capture payloads</em>, in its settings).</li>
+<li class=""><strong>Uptime</strong>: the sources are asked for their tools every minute; availability, latency and incidents.</li>
+<li class=""><strong>Alerts</strong>: failure rate, failures, p95 latency, no traffic, failing probes, blocked calls, posted to
+Slack, Microsoft Teams, Discord or any webhook, checked every minute.</li>
+<li class=""><strong>Report</strong>: a printable summary of the period.</li>
+</ul>
+<p><img decoding="async" loading="lazy" alt="The client addresses of the servers, located, and their requests one by one" src="/otoroshi-llm-extension/assets/images/mcp-studio-gateway-requests-48fbf962df5f3674d4be0f2dfe7c88ea.png" width="1512" height="785" class="img_ev3q"></p>
+<p><img decoding="async" loading="lazy" alt="The decisions of the Threat Studio on the requests of the servers, with the network of each source" src="/otoroshi-llm-extension/assets/images/mcp-studio-security-decisions-5c663fdefdb0e0bfebe3866c5ba9e797.png" width="1512" height="720" class="img_ev3q"></p>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="a-sealed-audit-trail">A sealed audit trail<a href="#a-sealed-audit-trail" class="hash-link" aria-label="Direct link to A sealed audit trail" title="Direct link to A sealed audit trail" translate="no">​</a></h3>
+<p>Turn on <strong>Seal the audit trail</strong> in the danger zone (MCP Studio) and the audit trail can be proven
+untouched. Every minute or so, the gateway seals the calls of the trail that are a little older than
+now: each seal holds the Merkle root of its calls, their count, and the hash of the seal before it, so
+the seals form a chain, and it is signed with a key pair of Otoroshi (created for the seals, or the one
+you name), whose public key is published as a JWKS. With <strong>Seal the payloads too</strong>, the arguments and
+results kept for the calls are sealed the same way, in a chain of their own.</p>
+<p>The audit trail says up to when it is sealed. <strong>Verify the period</strong> checks the seals of the period
+again — their signatures, their chain — and reads their calls and payloads again: a call changed (even
+one column, the tool or the status), an answer of a tool rewritten, a row removed, or added afterwards
+in a sealed period shows, with the seal it breaks.</p>
+<p><img decoding="async" loading="lazy" alt="The audit trail: calls and payloads sealed, anchored with a timestamp authority and a locked bucket, and the period verified intact" src="/otoroshi-llm-extension/assets/images/mcp-studio-audit-903520d667b9a8e6b03bbf7ca92f0063.png" width="1512" height="785" class="img_ev3q"></p>
+<h4 class="anchor anchorTargetStickyNavbar_Vzrq" id="anchored-with-third-parties">Anchored with third parties<a href="#anchored-with-third-parties" class="hash-link" aria-label="Direct link to Anchored with third parties" title="Direct link to Anchored with third parties" translate="no">​</a></h4>
+<p>Seals prove the trail was not changed by someone without the key. To prove it to anyone — an auditor,
+a court, a customer — even against someone holding the key and the database, turn on <strong>Anchor the
+seals</strong>. Every hour (or what you set), the gateway writes, for each organization, an anchor holding
+the last seal of each chain — whose hash holds every seal before it — chained and signed like the
+seals, then:</p>
+<ul>
+<li class="">has it <strong>stamped by a timestamp authority</strong> (RFC 3161): a third party signs that this hash existed
+at that time. Any public or qualified authority works (FreeTSA, DigiCert, Sectigo, a qualified eIDAS
+provider…), with the headers it wants (an API key) and the certificates you trust it for;</li>
+<li class=""><strong>copies it to a bucket</strong> (S3, or any server speaking its API) under
+<code>&lt;prefix&gt;/&lt;organization&gt;/anchors/&lt;number&gt;.json</code>, with the public keys (<code>keys.json</code>). With object lock
+in compliance mode, no one — the gateway included — can remove or rewrite a copy before its
+retention ends, and a copy is never written twice.</li>
+</ul>
+<p>Each step is optional, and an anchor waits for its timestamp while the authority can not be reached.
+The audit trail then says up to when it is anchored, and <strong>Verify the period</strong> also checks the anchors
+that hold the period: their timestamps (over the right hash, signed by a trusted authority) and their
+copies, read back from the bucket.</p>
+<table><thead><tr><th>Someone…</th><th>Found by</th></tr></thead><tbody><tr><td>changes, removes or adds a call or a payload</td><td>its seal: Merkle root, count</td></tr><tr><td>changes or removes a seal</td><td>its hash, its signature, the chain</td></tr><tr><td>holds the key, and seals the trail again from scratch</td><td>the anchors: they hold the seals of before</td></tr><tr><td>holds the key, and anchors again</td><td>the timestamps (over other hashes) and the copies of the bucket</td></tr><tr><td>removes the last anchors</td><td>the bucket holds anchors the database does not</td></tr></tbody></table>
+<h4 class="anchor anchorTargetStickyNavbar_Vzrq" id="proof-for-an-auditor">Proof for an auditor<a href="#proof-for-an-auditor" class="hash-link" aria-label="Direct link to Proof for an auditor" title="Direct link to Proof for an auditor" translate="no">​</a></h4>
+<p><strong>Proof</strong> downloads the seals of the period, their rows, the anchors that hold them, the public keys
+and the certificates of the timestamp authority. An auditor checks it away from the gateway, with node
+and openssl only, against the copies of the bucket and the root certificate of the authority they
+trust:</p>
+<div class="language-bash codeBlockContainer_Ckt0 theme-code-block" style="--prism-color:#393A34;--prism-background-color:#f6f8fa"><div class="codeBlockContent_QJqH"><pre tabindex="0" class="prism-code language-bash codeBlock_bY9V thin-scrollbar" style="color:#393A34;background-color:#f6f8fa"><code class="codeBlockLines_e6Vv"><div class="token-line" style="color:#393A34"><span class="token plain">aws s3 </span><span class="token function" style="color:#d73a49">sync</span><span class="token plain"> s3://</span><span class="token operator" style="color:#393A34">&lt;</span><span class="token plain">bucket</span><span class="token operator" style="color:#393A34">&gt;</span><span class="token plain">/</span><span class="token operator" style="color:#393A34">&lt;</span><span class="token plain">prefix</span><span class="token operator" style="color:#393A34">&gt;</span><span class="token plain"> ./copies</span><br></div><div class="token-line" style="color:#393A34"><span class="token plain"></span><span class="token function" style="color:#d73a49">node</span><span class="token plain"> scripts/mcp-audit-verify.mjs audit-proof.json </span><span class="token parameter variable" style="color:#36acaa">--keys</span><span class="token plain"> ./copies/keys.json </span><span class="token parameter variable" style="color:#36acaa">--copies</span><span class="token plain"> ./copies --tsa-ca tsa-root.pem</span><br></div></code></pre></div></div>
+<p>The script recomputes every Merkle root from the rows, every hash, checks every signature and chain,
+has openssl verify every timestamp (<code>openssl ts -verify</code>), and compares every anchor to its copy.</p>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="publish-in-chatgpt">Publish in ChatGPT<a href="#publish-in-chatgpt" class="hash-link" aria-label="Direct link to Publish in ChatGPT" title="Direct link to Publish in ChatGPT" translate="no">​</a></h2>
+<p>The <strong>Publish</strong> tab of a server checks what OpenAI checks when the server is submitted to the ChatGPT
+app directory, on the server as it is: a public HTTPS endpoint, its authentication (OAuth 2.1 with PKCE
+and client registration, or public, or mixed), the audience of its tokens, the verification of its
+domain, one tool per operation, the effects, descriptions, names and output schemas of the tools, the
+domains and policies of its apps. Each check says what to change.</p>
+<p><img decoding="async" loading="lazy" alt="The checks of the ChatGPT app directory, run on the server as it is" src="/otoroshi-llm-extension/assets/images/mcp-studio-publish-checks-08cb9b89770cc76c6727729dbf82cade.png" width="1512" height="785" class="img_ev3q"></p>
+<p>From the same tab:</p>
+<ul>
+<li class=""><strong>ChatGPT compatibility</strong>: each tool says how it is authenticated (<code>securitySchemes</code>), and a call
+missing a scope answers the OAuth challenge that makes ChatGPT ask the user to link their account;</li>
+<li class=""><strong>domain verification</strong>: paste the token the OpenAI dashboard gives, the server answers it at
+<code>/.well-known/openai-apps-challenge</code>;</li>
+<li class=""><strong>for the OpenAI dashboard</strong>: the URL, the authentication, the client registration mode, the issuer,
+the scopes and the redirect URIs to allow, ready to copy, and what else the submission asks for.</li>
+</ul>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="the-submission-sheet">The submission sheet<a href="#the-submission-sheet" class="hash-link" aria-label="Direct link to The submission sheet" title="Direct link to The submission sheet" translate="no">​</a></h3>
+<p>Fill in once what the submission form asks for, next to the server it describes, checked against the
+limits of OpenAI as you type:</p>
+<ul>
+<li class="">the <strong>listing</strong>: a name and a subtitle of 30 characters at most, a description of 4000, a category of
+the directory, the developer name;</li>
+<li class="">the <strong>links</strong>: website, support, privacy policy and terms of service, all in https;</li>
+<li class="">the <strong>review</strong>: a video of the app in use, the release notes, the demo account the reviewers sign in
+with (its password only goes in the OpenAI dashboard), instructions, and what embedded pages do when an
+app frames other sites;</li>
+<li class="">why each tool <strong>reads only or writes, reaches the open world or not, destroys or not</strong>, started from
+the effects the tool already declares;</li>
+<li class=""><strong>5 prompts that should use the app</strong> — the scenario, the prompt, the tools it should call, the
+expected result — and <strong>3 that should not</strong>, each one opened in the test chat in one click, to run it
+the way the reviewers will.</li>
+</ul>
+<p><strong>Download the import file</strong> and import it in the OpenAI dashboard: the sheet in its
+<code>chatgpt-app-submission.v1.json</code> format, the listing, the tools with their effects and
+justifications, and the test cases.</p>
+<p><img decoding="async" loading="lazy" alt="The submission sheet: the listing, its links, checked against the limits of OpenAI" src="/otoroshi-llm-extension/assets/images/mcp-studio-submission-sheet-8d2c1ffa9f4ce15fc0796fe22370acdd.png" width="1512" height="785" class="img_ev3q"></p>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="versions-and-switch">Versions and switch<a href="#versions-and-switch" class="hash-link" aria-label="Direct link to Versions and switch" title="Direct link to Versions and switch" translate="no">​</a></h3>
+<p>OpenAI keeps a published app on its URL, and keeps serving the published version while it reviews the
+next one. MCP Studio gives each version a server of its own, and moves the address when the time comes:</p>
+<ul>
+<li class=""><strong>prepare the next version</strong>: a copy of the live server — its functions and apps copied, its sources
+shared or copied — on an address of its own (<code>&lt;server&gt;-review</code>), with the same keys and the same
+domain token. Change it freely, the store keeps calling the live one; submit it for review on its own
+address;</li>
+<li class=""><strong>see what changes</strong>: new tools (OpenAI holds them until it approves them), removed tools, and tools
+whose description, schemas, effects or app changed;</li>
+<li class=""><strong>switch</strong> when the review is done, now or at a date and time: the next version takes the addresses
+of the live one without a gap, its alerts follow, and the version it replaces stays on a versioned
+address (<code>&lt;server&gt;-v1</code>) for the time you choose, to <strong>roll back</strong> in one click;</li>
+<li class="">then the old version is <strong>retired</strong>: its server, its route, and the copies made for it that nothing
+uses any more. A switch that would not pass the checks of the app directory waits for you.</li>
+</ul>
+<p>Every step is kept in the history of the publication, and the list of servers shows which one is in the
+store, in review or previous.</p>
+<p><img decoding="async" loading="lazy" alt="The versions of a published server: the live one, the next one in review, what changes, and the switch" src="/otoroshi-llm-extension/assets/images/mcp-studio-versions-58089c98b5acb4a34d049347ad43dbc4.png" width="1512" height="785" class="img_ev3q"></p>
+<p>Test the prompts of your submission in the chat first: it calls the tools the way ChatGPT does.</p>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="setup">Setup<a href="#setup" class="hash-link" aria-label="Direct link to Setup" title="Direct link to Setup" translate="no">​</a></h2>
+<p>MCP Studio is configured in the danger zone of Otoroshi, under the <strong>MCP Studio</strong> section:</p>
+<ul>
+<li class=""><strong>MCP Studio enabled</strong>: whether the console is served;</li>
+<li class=""><strong>Environment</strong>: a label (production, staging…) shown in the studio and before the alerts it posts;</li>
+<li class=""><strong>Servers domain</strong> and <strong>Servers exposure</strong>: a subdomain per server (<code>&lt;server&gt;.&lt;domain&gt;/mcp</code>, needed
+to publish in ChatGPT) or a path (<code>&lt;domain&gt;/&lt;server&gt;/mcp</code>);</li>
+<li class=""><strong>Public scheme</strong> and <strong>Public port</strong>: how the URLs of the servers are written;</li>
+<li class=""><strong>Default quotas</strong> of the API keys it creates;</li>
+<li class=""><strong>Seal the audit trail</strong>, <strong>Key pair of the seals</strong>, <strong>Seal every</strong> and <strong>Seal the payloads too</strong>:
+the seals of the audit trail (a user analytics exporter must be running);</li>
+<li class=""><strong>Anchor the seals</strong> and <strong>Anchor every</strong>: the anchors of the seals;</li>
+<li class=""><strong>Timestamp authority</strong>, its <strong>trusted certificates</strong> (ids of certificates of Otoroshi, or PEM) and
+its <strong>headers</strong>: where the anchors are stamped;</li>
+<li class=""><strong>Copies bucket</strong>, <strong>endpoint</strong>, <strong>region</strong>, <strong>access</strong> and <strong>secret keys</strong> (vault references work),
+<strong>prefix</strong>, <strong>path style access</strong>, <strong>object lock</strong> and <strong>retention</strong>: where the anchors are copied.</li>
+</ul></div></article><nav class="docusaurus-mt-lg pagination-nav" aria-label="Docs pages"><a class="pagination-nav__link pagination-nav__link--prev" href="/otoroshi-llm-extension/docs/ai-studio"><div class="pagination-nav__sublabel">Previous</div><div class="pagination-nav__label">AI Studio</div></a><a class="pagination-nav__link pagination-nav__link--next" href="/otoroshi-llm-extension/docs/try-it"><div class="pagination-nav__sublabel">Next</div><div class="pagination-nav__label">Try Otoroshi LLM Extension</div></a></nav></div></div><div class="col col--3"><div class="tableOfContents_bqdL thin-scrollbar theme-doc-toc-desktop"><ul class="table-of-contents table-of-contents__left-border"><li><a href="#prerequisites" class="table-of-contents__link toc-highlight">Prerequisites</a></li><li><a href="#opening-mcp-studio" class="table-of-contents__link toc-highlight">Opening MCP Studio</a></li><li><a href="#workspaces" class="table-of-contents__link toc-highlight">Workspaces</a></li><li><a href="#sources" class="table-of-contents__link toc-highlight">Sources</a></li><li><a href="#functions" class="table-of-contents__link toc-highlight">Functions</a></li><li><a href="#servers" class="table-of-contents__link toc-highlight">Servers</a><ul><li><a href="#tools" class="table-of-contents__link toc-highlight">Tools</a></li><li><a href="#authentication" class="table-of-contents__link toc-highlight">Authentication</a></li><li><a href="#security" class="table-of-contents__link toc-highlight">Security</a></li><li><a href="#addresses" class="table-of-contents__link toc-highlight">Addresses</a></li><li><a href="#connect" class="table-of-contents__link toc-highlight">Connect</a></li></ul></li><li><a href="#identity-providers" class="table-of-contents__link toc-highlight">Identity providers</a></li><li><a href="#apps" class="table-of-contents__link toc-highlight">Apps</a></li><li><a href="#test" class="table-of-contents__link toc-highlight">Test</a><ul><li><a href="#playground" class="table-of-contents__link toc-highlight">Playground</a></li><li><a href="#chat" class="table-of-contents__link toc-highlight">Chat</a></li></ul></li><li><a href="#observe" class="table-of-contents__link toc-highlight">Observe</a><ul><li><a href="#a-sealed-audit-trail" class="table-of-contents__link toc-highlight">A sealed audit trail</a></li></ul></li><li><a href="#publish-in-chatgpt" class="table-of-contents__link toc-highlight">Publish in ChatGPT</a><ul><li><a href="#the-submission-sheet" class="table-of-contents__link toc-highlight">The submission sheet</a></li><li><a href="#versions-and-switch" class="table-of-contents__link toc-highlight">Versions and switch</a></li></ul></li><li><a href="#setup" class="table-of-contents__link toc-highlight">Setup</a></li></ul></div></div></div></div></main></div></div></div><footer class="theme-layout-footer footer footer--dark"><div class="container container-fluid"><div class="row footer__links"><div class="theme-layout-footer-column col footer__col"><div class="footer__title">Docs</div><ul class="footer__items clean-list"><li class="footer__item"><a class="footer__link-item" href="/otoroshi-llm-extension/docs/overview">Documentation</a></li></ul></div><div class="theme-layout-footer-column col footer__col"><div class="footer__title">Community</div><ul class="footer__items clean-list"><li class="footer__item"><a href="https://discord.gg/YRc8WEQU3E" target="_blank" rel="noopener noreferrer" class="footer__link-item">Discord<svg width="13.5" height="13.5" aria-label="(opens in new tab)" class="iconExternalLink_nPIU"><use href="#theme-svg-external-link"></use></svg></a></li><li class="footer__item"><a href="https://twitter.com/cloudapim" target="_blank" rel="noopener noreferrer" class="footer__link-item">Twitter<svg width="13.5" height="13.5" aria-label="(opens in new tab)" class="iconExternalLink_nPIU"><use href="#theme-svg-external-link"></use></svg></a></li><li class="footer__item"><a href="https://www.youtube.com/@CloudAPIM" target="_blank" rel="noopener noreferrer" class="footer__link-item">Youtube<svg width="13.5" height="13.5" aria-label="(opens in new tab)" class="iconExternalLink_nPIU"><use href="#theme-svg-external-link"></use></svg></a></li></ul></div><div class="theme-layout-footer-column col footer__col"><div class="footer__title">More</div><ul class="footer__items clean-list"><li class="footer__item"><a href="https://www.cloud-apim.com" target="_blank" rel="noopener noreferrer" class="footer__link-item">Cloud APIM<svg width="13.5" height="13.5" aria-label="(opens in new tab)" class="iconExternalLink_nPIU"><use href="#theme-svg-external-link"></use></svg></a></li><li class="footer__item"><a href="https://blog.cloud-apim.com" target="_blank" rel="noopener noreferrer" class="footer__link-item">Blog<svg width="13.5" height="13.5" aria-label="(opens in new tab)" class="iconExternalLink_nPIU"><use href="#theme-svg-external-link"></use></svg></a></li><li class="footer__item"><a href="https://github.com/cloud-apim/otoroshi-llm-extension" target="_blank" rel="noopener noreferrer" class="footer__link-item">GitHub<svg width="13.5" height="13.5" aria-label="(opens in new tab)" class="iconExternalLink_nPIU"><use href="#theme-svg-external-link"></use></svg></a></li></ul></div><div class="theme-layout-footer-column col footer__col"><div class="footer__title">Ecosystem</div><ul class="footer__items clean-list"><li class="footer__item"><a href="https://maif.github.io/otoroshi/next/" target="_blank" rel="noopener noreferrer" class="footer__link-item">Otoroshi<svg width="13.5" height="13.5" aria-label="(opens in new tab)" class="iconExternalLink_nPIU"><use href="#theme-svg-external-link"></use></svg></a></li></ul></div></div><div class="footer__bottom text--center"><div class="footer__copyright">Copyright © 2026 Cloud APIM Built with Docusaurus.</div></div></div></footer></div>
+</body>
+</html>
