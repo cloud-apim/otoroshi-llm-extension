@@ -52,8 +52,10 @@ only needs to be rebuilt when the scala side changes.
 ## Build
 
 ```sh
-npm run build
+npm run build        # or, from the root of the repository: mise run studio:build
 ```
 
-The bundle is written in `src/main/resources/cloudapim/extensions/ai/studio` and committed, so
-`sbt assembly` never needs node. Run the build before committing front changes.
+The bundle of both studios is written in `src/main/resources/cloudapim/extensions/ai/studio`, which
+is not committed: build it before `sbt assembly` (which refuses to assemble a jar without it) or the
+tests. `mise run assembly`, `mise run test` and `mise run test:offline` build it first, and the
+release workflow does too.

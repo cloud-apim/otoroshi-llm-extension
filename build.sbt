@@ -36,6 +36,10 @@ lazy val netty = Seq(
 
 lazy val all = jackson ++ slf4j
 
+// AI Studio and MCP Studio are built by vite (ui/ai-studio, `mise run studio:build`) into the resources, and the build is
+// not committed: a jar without it would serve empty studio pages
+lazy val studioBuildCheck = taskKey[Unit]("fails when the studio fronts are not built in the resources")
+
 lazy val root = (project in file("."))
   .settings(
     name := "otoroshi-llm-extension",
@@ -120,6 +124,17 @@ lazy val root = (project in file("."))
     Test / parallelExecution := false,
     Test / javaOptions ++= Seq("--add-modules=jdk.incubator.vector", "--enable-preview"),
     assembly / test  := {},
+    studioBuildCheck := {
+      val manifest = (Compile / resourceDirectory).value / "cloudapim" / "extensions" / "ai" / "studio" / "manifest.json"
+      if (!manifest.exists()) {
+        throw new sbt.internal.util.MessageOnlyException(
+          s"the studio fronts are not built ($manifest is missing): run `mise run studio:build`, or `npm install && npm run build` in ui/ai-studio"
+        )
+      }
+    },
+    // checked before anything else runs: a fresh checkout fails at once, not after a full compile. The jar is then
+    // built by the task of sbt-assembly (the one `assembly` has by default), as `assembly` can not refer to itself here
+    assembly := Def.sequential(studioBuildCheck, sbtassembly.Assembly.assemblyTask(assembly)).value,
     assembly / assemblyJarName := "otoroshi-llm-extension-assembly_3-dev.jar",
     // otoroshi already provides the exact same scala3-library at runtime, no need to ship a
     // second copy of the whole stdlib in the plugin jar

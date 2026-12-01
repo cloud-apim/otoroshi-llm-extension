@@ -30,9 +30,9 @@ class StudioManifestSuite extends munit.FunSuite {
     assertEquals(StudioManifest.entryAssets(Json.obj(), "src/main.jsx", assets), (Seq.empty[String], Seq.empty[String]))
   }
 
-  test("the committed build of the studios serves both studios with their styles") {
+  test("the build of the studios serves both studios with their styles") {
     val stream = getClass.getClassLoader.getResourceAsStream("cloudapim/extensions/ai/studio/manifest.json")
-    assert(stream != null, "the build of the studios is in the resources")
+    assert(stream != null, "the build of the studios is in the resources: run `mise run studio:build` (it is not committed)")
     val manifest = Json.parse(stream)
     Seq("src/main.jsx", "src/mcp/main.jsx").foreach { entry =>
       val (scripts, styles) = StudioManifest.entryAssets(manifest, entry, assets)

@@ -21,14 +21,15 @@ description = "Compile the extension"
 run = "sbt compile"
 
 [tasks.assembly]
-description = "Build the fat jar (target/scala-3.x.y/otoroshi-llm-extension-assembly_3-dev.jar) with the committed studio fronts"
+description = "Build the studio fronts and the fat jar (target/scala-3.x.y/otoroshi-llm-extension-assembly_3-dev.jar)"
+# the studio build is not committed, sbt refuses to assemble a jar without it
+depends = ["studio:build"]
 run = "sbt assembly"
 
 [tasks.rebuild]
 description = "Build the studio fronts and the fat jar, then restart the dev Otoroshi that loads it (OTOROSHI_RELOAD_FILE)"
-depends = ["studio:build"]
+depends = ["assembly"]
 run = '''
-sbt assembly
 jar="$(ls -t target/scala-3.*/otoroshi-llm-extension-assembly_3-dev.jar | head -1)"
 # an assembly that failed midway can leave a truncated jar, which otoroshi would load
 if ! unzip -l "$jar" > /dev/null 2>&1; then
@@ -64,10 +65,14 @@ run = 'gh workflow run release.yaml --repo cloud-apim/otoroshi-llm-extension -f 
 
 [tasks.test]
 description = "Run every suite, the online ones need provider keys, an ollama and node (see test:online)"
+# StudioManifestSuite checks the build of the studios
+depends = ["studio:build"]
 run = "sbt test"
 
 [tasks."test:offline"]
 description = "Run the suites that only talk to fake servers: no key, no model, no docker"
+# StudioManifestSuite checks the build of the studios
+depends = ["studio:build"]
 # its real calls only run with a key
 env = { OPENROUTER_API_KEY = "" }
 run = 'sbt "testOnly $(scripts/test-suites.sh offline)"'
@@ -108,18 +113,24 @@ done
 '''
 
 # ---------------------------------------------------------------------------------------------------------------------
-# AI Studio and MCP Studio fronts (one vite build, committed in src/main/resources/cloudapim/extensions/ai/studio)
+# AI Studio and MCP Studio fronts (one vite build into src/main/resources/cloudapim/extensions/ai/studio, not committed)
 # ---------------------------------------------------------------------------------------------------------------------
 
 [tasks."studio:install"]
 description = "Install the dependencies of the studio fronts"
 dir = "{{config_root}}/ui/ai-studio"
-run = "npm install --no-audit --no-fund"
+# skipped while the lock file is older than the last install (--force to run it anyway)
+sources = ["package.json", "package-lock.json"]
+outputs = ["node_modules/.package-lock.json"]
+run = "npm install --no-audit --no-fund && touch node_modules/.package-lock.json"
 
 [tasks."studio:build"]
 description = "Build AI Studio and MCP Studio into the extension resources"
 depends = ["studio:install"]
 dir = "{{config_root}}/ui/ai-studio"
+# skipped while the build is newer than every source of the fronts (--force to build anyway)
+sources = ["src/**/*", "index.html", "mcp.html", "vite.config.js", "package.json", "package-lock.json"]
+outputs = ["../../src/main/resources/cloudapim/extensions/ai/studio/manifest.json"]
 run = "npm run build"
 
 [tasks."studio:dev"]

@@ -3,8 +3,8 @@ import react from '@vitejs/plugin-react';
 import path from 'node:path';
 
 // The bundle is served by the extension asset route and mounted by the html page returned by the
-// `/extensions/cloud-apim/ai-studio` backoffice route (see studio/studio.scala). The build output is
-// committed in the extension resources so `sbt assembly` never needs node.
+// `/extensions/cloud-apim/ai-studio` backoffice route (see studio/studio.scala). The build output goes
+// in the extension resources, and is not committed: `mise run studio:build` before `sbt assembly`.
 // MCP Studio is a second entry of the same build (src/mcp/main.jsx), served by the extension at
 // `/extensions/cloud-apim/mcp-studio` (see studio/mcpstudio.scala). On the dev server its pages get mcp.html.
 const MCP_STUDIO_PATH = '/extensions/cloud-apim/mcp-studio';

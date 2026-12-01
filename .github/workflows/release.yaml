@@ -21,10 +21,12 @@ jobs:
       - name: setup node
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # the node of mise.toml
+          node-version: 24
           cache: npm
           cache-dependency-path: ui/ai-studio/package-lock.json
-      - name: build ai-studio front
+      # the build of AI Studio and MCP Studio is not committed: sbt refuses to assemble the jar without it
+      - name: build the ai studio and mcp studio fronts
         working-directory: ui/ai-studio
         run: |
           npm ci --no-audit --no-fund
