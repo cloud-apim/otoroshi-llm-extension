@@ -1,0 +1,190 @@
+# The tools and the tasks of the project (https://mise.jdx.dev).
+#
+#   mise install                  installs the tools below
+#   mise tasks                    lists the tasks
+#   mise run <task> [args]        runs one, its arguments are passed on (mise run data:update --only litellm)
+
+[tools]
+# JDK 17+, the release is built on 17
+java = "temurin-17"
+# the launcher only, the build runs the sbt of project/build.properties
+sbt = "1.12.9"
+# the studio fronts (vite / rolldown) and the documentation website
+node = "24"
+
+# ---------------------------------------------------------------------------------------------------------------------
+# build
+# ---------------------------------------------------------------------------------------------------------------------
+
+[tasks.compile]
+description = "Compile the extension"
+run = "sbt compile"
+
+[tasks.assembly]
+description = "Build the fat jar (target/scala-3.x.y/otoroshi-llm-extension-assembly_3-dev.jar) with the committed studio fronts"
+run = "sbt assembly"
+
+[tasks.rebuild]
+description = "Build the studio fronts and the fat jar, then restart the dev Otoroshi that loads it (OTOROSHI_RELOAD_FILE)"
+depends = ["studio:build"]
+run = '''
+sbt assembly
+jar="$(ls -t target/scala-3.*/otoroshi-llm-extension-assembly_3-dev.jar | head -1)"
+# an assembly that failed midway can leave a truncated jar, which otoroshi would load
+if ! unzip -l "$jar" > /dev/null 2>&1; then
+  echo "$jar is not a complete jar, the dev otoroshi is not restarted" >&2
+  exit 1
+fi
+reload="${OTOROSHI_RELOAD_FILE:-{{config_root}}/../../otoroshi/otoroshi/app/reload.diff}"
+if [ -d "$(dirname "$reload")" ]; then
+  date > "$reload"
+  echo "built $jar ($(du -h "$jar" | cut -f1)), dev otoroshi restarting"
+else
+  echo "built $jar, no dev otoroshi at $(dirname "$reload") (set OTOROSHI_RELOAD_FILE to the reload.diff of its app directory)"
+fi
+'''
+
+[tasks.clean]
+description = "Remove the build outputs"
+run = "sbt clean"
+
+[tasks."clean:zinc"]
+description = "Remove the incremental compilation state, after an sbt run killed while it compiled (error while loading X.tasty)"
+run = "rm -rf target/scala-3.*/zinc target/scala-3.*/classes target/scala-3.*/test-classes"
+
+[tasks.release]
+description = "Build and publish a release on github through the release workflow: mise run release 0.0.95"
+usage = 'arg "<version>" help="the version to release, also the name of its tag"'
+confirm = "Start the release workflow on github?"
+run = 'gh workflow run release.yaml --repo cloud-apim/otoroshi-llm-extension -f version="${usage_version}"'
+
+# ---------------------------------------------------------------------------------------------------------------------
+# tests (the groups are in scripts/test-suites.sh)
+# ---------------------------------------------------------------------------------------------------------------------
+
+[tasks.test]
+description = "Run every suite, the online ones need provider keys, an ollama and node (see test:online)"
+run = "sbt test"
+
+[tasks."test:offline"]
+description = "Run the suites that only talk to fake servers: no key, no model, no docker"
+# its real calls only run with a key
+env = { OPENROUTER_API_KEY = "" }
+run = 'sbt "testOnly $(scripts/test-suites.sh offline)"'
+
+[tasks."test:docker"]
+description = "Run the suites that start a PostgreSQL with testcontainers (analytics, MCP audit seals)"
+run = 'sbt "testOnly $(scripts/test-suites.sh docker)"'
+
+[tasks."test:online"]
+description = "Run the suites that call real providers (*_TOKEN keys, GEMINI_API_KEY), jlama, a local ollama or node"
+run = 'sbt "testOnly $(scripts/test-suites.sh online)"'
+
+[tasks."test:suite"]
+description = "Run one suite, or only its tests matching a filter: mise run test:suite McpSuite '*stateless*'"
+usage = '''
+arg "<suite>" help="the name of the suite class (McpSuite), or a testOnly pattern"
+arg "[filter]" help="a munit glob on the names of its tests, with * only (*stateless*)"
+'''
+run = '''
+case "${usage_suite}" in
+  *.*|\**) suite="${usage_suite}" ;;
+  *) suite="*.${usage_suite}" ;;
+esac
+if [ -n "${usage_filter:-}" ]; then
+  sbt "testOnly ${suite} -- ${usage_filter}"
+else
+  sbt "testOnly ${suite}"
+fi
+'''
+
+[tasks."test:list"]
+description = "List the suites of each test group"
+run = '''
+for group in offline docker online; do
+  echo "$group:"
+  scripts/test-suites.sh "$group" | tr ' ' '\n' | sed -e '/^$/d' -e 's/^\*\./  /'
+done
+'''
+
+# ---------------------------------------------------------------------------------------------------------------------
+# AI Studio and MCP Studio fronts (one vite build, committed in src/main/resources/cloudapim/extensions/ai/studio)
+# ---------------------------------------------------------------------------------------------------------------------
+
+[tasks."studio:install"]
+description = "Install the dependencies of the studio fronts"
+dir = "{{config_root}}/ui/ai-studio"
+run = "npm install --no-audit --no-fund"
+
+[tasks."studio:build"]
+description = "Build AI Studio and MCP Studio into the extension resources"
+depends = ["studio:install"]
+dir = "{{config_root}}/ui/ai-studio"
+run = "npm run build"
+
+[tasks."studio:dev"]
+description = "Serve the studio fronts with hot reload on http://studio-dev.oto.tools:5173, against the dev Otoroshi"
+depends = ["studio:install"]
+dir = "{{config_root}}/ui/ai-studio"
+run = "npm run dev"
+
+[tasks."studio:test"]
+description = "Check the operations registry of the studio against the routes of studio/api.scala, and the masking"
+depends = ["studio:install"]
+dir = "{{config_root}}/ui/ai-studio"
+run = "npm test"
+
+# ---------------------------------------------------------------------------------------------------------------------
+# documentation website (docusaurus, published on github pages by .github/workflows/docs.yaml)
+# ---------------------------------------------------------------------------------------------------------------------
+
+[tasks."doc:install"]
+description = "Install the dependencies of the documentation website"
+dir = "{{config_root}}/documentation"
+run = "npm install --no-audit --no-fund"
+
+[tasks."doc:dev"]
+description = "Serve the documentation with hot reload on http://localhost:3001"
+depends = ["doc:install"]
+dir = "{{config_root}}/documentation"
+run = "npm start"
+
+[tasks."doc:build"]
+description = "Build the documentation website in documentation/build, as the docs workflow does"
+depends = ["doc:install"]
+dir = "{{config_root}}/documentation"
+run = "npm run build"
+
+[tasks."doc:serve"]
+description = "Serve the built documentation website"
+depends = ["doc:build"]
+dir = "{{config_root}}/documentation"
+run = "npm run serve"
+
+[tasks."doc:publish"]
+description = "Rebuild and publish the documentation website on github pages without a push (docs workflow)"
+run = "gh workflow run docs.yaml --repo cloud-apim/otoroshi-llm-extension"
+
+[tasks."doc:mcp-studio-workspace"]
+description = "Create the Travel desk workspace of the MCP Studio screenshots (OTO_CLIENT_ID, OTO_CLIENT_SECRET; --traffic [rounds], --clean)"
+run = "node documentation/scripts/mcp-studio-docs-workspace.mjs"
+
+[tasks."doc:ai-studio-screenshots"]
+description = "Capture the AI Studio screenshots of the documentation (OTO_USER, OTO_PASSWORD, PLAYWRIGHT_MODULE)"
+run = "node documentation/scripts/ai-studio-screenshots.cjs"
+
+# ---------------------------------------------------------------------------------------------------------------------
+# bundled data and tools
+# ---------------------------------------------------------------------------------------------------------------------
+
+[tasks."data:update"]
+description = "Refresh the bundled data files: prices, models catalog, ecologits, coding index (--only litellm,openrouter,models.dev,ecologits,artificialanalysis)"
+run = "node scripts/update-data-files.mjs"
+
+[tasks."data:check"]
+description = "Download and check the bundled data files without writing them"
+run = "node scripts/update-data-files.mjs --check"
+
+[tasks."mcp:audit-verify"]
+description = "Check a proof of the MCP Studio audit trail away from the gateway: mise run mcp:audit-verify proof.json [--keys keys.json]"
+run = "node scripts/mcp-audit-verify.mjs"

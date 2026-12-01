@@ -1,1 +1,3 @@
-(cd ui/ai-studio && npm install --no-audit --no-fund && npm run build) && sbt assembly && date > /Users/mathieuancelin/projects/otoroshi/otoroshi/app/reload.diff
+#!/bin/sh
+# studio fronts + fat jar, then restarts the dev otoroshi: see the rebuild task of mise.toml
+exec mise run rebuild "$@"

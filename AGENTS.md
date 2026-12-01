@@ -10,22 +10,40 @@ Otoroshi LLM Extension is a set of Otoroshi plugins for building an AI/LLM gatew
 
 ## Build Commands
 
+The tools (JDK 17, sbt, node 24) and the tasks of the project are declared in `mise.toml`: `mise install` sets the tools up, `mise tasks` lists every task.
+
 ```bash
 # Compile the project
-sbt compile
+mise run compile
 
-# Run tests (tests run sequentially, not in parallel)
-sbt test
+# Run the suites that only talk to fake servers (no provider key, no model, no docker)
+mise run test:offline
 
-# Run a single test suite
-sbt "testOnly com.cloud.apim.otoroshi.extensions.aigateway.ProvidersSuite"
+# The other groups: suites starting a PostgreSQL in docker, suites calling real providers / ollama / jlama
+mise run test:docker
+mise run test:online
+# The suites of each group (declared in scripts/test-suites.sh, a new suite is offline unless listed there)
+mise run test:list
 
-# Run only the suites that do not need a real LLM provider
-sh ./scripts/run-offline-tests.sh
+# Run every suite (tests run sequentially, not in parallel)
+mise run test
+
+# Run a single test suite, or only its tests matching a glob (`*` only)
+mise run test:suite McpSuite
+mise run test:suite McpSuite '*stateless*'
 
 # Build fat JAR for deployment
-sbt assembly
+mise run assembly
 # Output: target/scala-3.8.4/otoroshi-llm-extension-assembly_3-dev.jar
+
+# Build the studio fronts and the fat jar, then restart a local dev otoroshi (OTOROSHI_RELOAD_FILE)
+mise run rebuild
+
+# AI Studio / MCP Studio fronts, documentation website, bundled data files
+mise run studio:build
+mise run studio:test
+mise run doc:dev
+mise run data:update
 ```
 
 ## Architecture

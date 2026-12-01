@@ -132,4 +132,15 @@ And 38 more including Abliteration, AI/ML API, Apertis, Arkane Cloud, AssemblyAI
 
 **You have to run it on JDK17+**
 
+## Development
+
+The tools (JDK 17, sbt, node) and the tasks of the project are declared in [`mise.toml`](./mise.toml), for [mise](https://mise.jdx.dev):
+
+```sh
+mise install              # the tools
+mise tasks                # every task
+mise run test:offline     # the test suites that need no provider key
+mise run rebuild          # the studio fronts and the fat jar
+```
+
 
