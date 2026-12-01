@@ -970,10 +970,17 @@ object AiGatewayQueries {
         case u if UserPattern.matches(u) => s"$UserKey = '$u'"
         case _                           => "1 = 0"
       }
-      val clauses = side.map(s => s"side = '$s'").toSeq ++ user ++ Option(extra).filter(_.nonEmpty).map(e => s"($e)")
+      // the routes a studio narrows its views to (the routes of the servers of a workspace): none given, every route,
+      // as before; an empty list, nothing
+      val routes = (ctx.params \ "route_ids").asOpt[Seq[String]].map { ids =>
+        val safe = ids.map(_.trim).filter(RouteIdPattern.matches)
+        if (safe.isEmpty) "1 = 0" else s"route_id IN (${safe.map(i => s"'$i'").mkString(", ")})"
+      }
+      val clauses = side.map(s => s"side = '$s'").toSeq ++ user ++ routes ++ Option(extra).filter(_.nonEmpty).map(e => s"($e)")
       clauses.mkString(" AND ")
     }
 
+    private val RouteIdPattern = "^[A-Za-z0-9_.:-]{1,128}$".r
     private val SidePattern = "^(server|client|fetch)$".r
     private val UserPattern = "^[A-Za-z0-9._%+@-]{1,254}$".r
 
@@ -982,6 +989,7 @@ object AiGatewayQueries {
 
     private val SideParam = QueryParam("side", "string", JsNull, "Only count one side of MCP: `server` (requests Otoroshi served), `client` (calls made through a connector) or `fetch` (resource fetches)")
     private val UserParam = QueryParam("user", "string", JsNull, "Only count the calls of one user (email): the calls they made and the calls of the API keys they own")
+    private val RouteIdsParam = QueryParam("route_ids", "array", JsNull, "Only count the calls of these routes (the servers of an MCP Studio workspace). None: every route")
 
     // every mcp query can be narrowed to one side — "the tools we serve", "what the models consume" — and
     // to one user
@@ -994,7 +1002,7 @@ object AiGatewayQueries {
         compare: Boolean = false,
         params: Seq[QueryParam] = Seq.empty
     )(run: QueryContext => Future[QueryResult]): CatalogQuery =
-      q(id, name, description, shape, widget, compare, params :+ SideParam :+ UserParam)(run)
+      q(id, name, description, shape, widget, compare, params :+ SideParam :+ UserParam :+ RouteIdsParam)(run)
 
     private def metric(id: String, name: String, description: String, expr: String, extra: String = "", asDouble: Boolean = false) =
       mq(s"cloudapim_mcp_$id", name, description, AnalyticsShape.Scalar, "metric", compare = true) { ctx =>
@@ -1105,13 +1113,287 @@ object AiGatewayQueries {
       ), sided(ctx))(ctx)
     }
 
+
+    // ---- what MCP Studio shows: the clients, the tools, the upstreams, the calls one by one -----------------
+
+    // `raw` as a json object, whether the driver stored the event as one or as a json string holding it
+    private val Raw = "(CASE WHEN jsonb_typeof(raw) = 'string' THEN (raw #>> '{}')::jsonb ELSE raw END)"
+    private def rawField(name: String): String = s"$Raw->>'$name'"
+
+    // the MCP client of a call, as its audit event names it (its clientInfo, else its user agent)
+    private val ClientKey = s"COALESCE(${rawField("client_name")}, 'unknown')"
+
+    val DistinctClients = metric("distinct_clients", "MCP clients", "Distinct MCP clients (Claude, ChatGPT, Cursor, VS Code…) that called the servers.", s"COUNT(DISTINCT $ClientKey)", "side = 'server'")
+    val ByClient        = pieOf("by_client", "MCP requests by client", "Which MCP clients call the servers: Claude, ChatGPT, Cursor, VS Code, the studio…", ClientKey, "side = 'server'")
+    val ClientsTable    = mq("cloudapim_mcp_clients_table", "MCP clients", "Requests, tool calls, users and failures per MCP client.", AnalyticsShape.Table, "table", params = Seq(TopNParam)) { ctx =>
+      table(t(ctx.settings), ClientKey, "client", Seq(
+        ("calls", "COUNT(*)", false),
+        ("tool_calls", s"COUNT(*) FILTER (WHERE $ToolCalls)", false),
+        ("users", s"COUNT(DISTINCT $UserKey)", false),
+        ("failures", s"COUNT(*) FILTER (WHERE $Failed)", false),
+        ("avg_ms", "ROUND(COALESCE(AVG(duration_ms), 0))", false)
+      ), sided(ctx, "side = 'server'"))(ctx)
+    }
+    val ToolsPerformance = mq("cloudapim_mcp_tools_performance", "Tools performance", "Calls, protocol and tool failures, and latency percentiles per tool.", AnalyticsShape.Table, "table", params = Seq(TopNParam)) { ctx =>
+      table(t(ctx.settings), "tool", "tool", Seq(
+        ("calls", "COUNT(*)", false),
+        ("failures", "COUNT(*) FILTER (WHERE err)", false),
+        ("tool_errors", "COUNT(*) FILTER (WHERE tool_error)", false),
+        ("failure_rate_pct", s"ROUND(($FailRate * 100)::numeric, 2)", true),
+        ("p50_ms", "ROUND(COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms), 0)::numeric)", false),
+        ("p95_ms", "ROUND(COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms), 0)::numeric)", false),
+        ("p99_ms", "ROUND(COALESCE(percentile_cont(0.99) WITHIN GROUP (ORDER BY duration_ms), 0)::numeric)", false),
+        ("users", s"COUNT(DISTINCT $UserKey)", false)
+      ), sided(ctx, s"$ToolCalls AND tool IS NOT NULL"))(ctx)
+    }
+    val UpstreamsTable = mq("cloudapim_mcp_upstreams_table", "MCP upstreams", "The MCP servers and APIs the servers call: calls, failures and latency per upstream.", AnalyticsShape.Table, "table", params = Seq(TopNParam)) { ctx =>
+      table(t(ctx.settings), "COALESCE(connector_name, connector_id)", "upstream", Seq(
+        ("calls", "COUNT(*)", false),
+        ("tool_calls", s"COUNT(*) FILTER (WHERE $ToolCalls)", false),
+        ("failures", s"COUNT(*) FILTER (WHERE $Failed)", false),
+        ("failure_rate_pct", s"ROUND(($FailRate * 100)::numeric, 2)", true),
+        ("avg_ms", "ROUND(COALESCE(AVG(duration_ms), 0))", false),
+        ("p95_ms", "ROUND(COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms), 0)::numeric)", false)
+      ), sided(ctx, "side = 'client' AND connector_id IS NOT NULL"))(ctx)
+    }
+
+    // every column as json, typed: numbers stay numbers, timestamps become epoch millis, `raw` its json
+    private def rowJson(row: io.vertx.sqlclient.Row): JsObject = JsObject((0 until row.size()).map { i =>
+      val value: JsValue = row.getValue(i) match {
+        case null                             => JsNull
+        case v: java.time.OffsetDateTime      => QueryHelpers.jsTs(v)
+        case v: java.lang.Boolean             => JsBoolean(v)
+        case v: java.lang.Number              => JsNumber(BigDecimal(v.toString))
+        case v: io.vertx.core.json.JsonObject => Json.parse(v.encode())
+        case v: Array[?]                      => JsArray(v.toSeq.map(x => JsString(String.valueOf(x))))
+        case v                                => JsString(v.toString)
+      }
+      val parsed = value match {
+        case JsString(str) if row.getColumnName(i) == "raw" => scala.util.Try(Json.parse(str)).getOrElse(value)
+        case other                                          => other
+      }
+      row.getColumnName(i) -> parsed
+    })
+
+    private final class Binder(start: Int) {
+      val clauses = scala.collection.mutable.ListBuffer[String]()
+      val values  = scala.collection.mutable.ListBuffer[AnyRef]()
+      private var idx = start
+      def bind(clause: String, value: AnyRef): Unit = {
+        clauses += clause.replace("?", s"$$$idx")
+        values += value
+        idx += 1
+      }
+      def sql: String = clauses.mkString(" AND ")
+    }
+
+    private def param(ctx: QueryContext, name: String): Option[String] =
+      (ctx.params \ name).asOpt[String].map(_.trim).filter(_.nonEmpty)
+
+    private val LogColumns = Seq(
+      "id", "ts", "request_id", "side", "method", "tool", "target", "route_id", "route_name", "transport", "protocol_version",
+      "connector_id", "connector_name", "apikey_id", "apikey_name", "apikey_owner", "user_email", "err", "tool_error",
+      "error_message", "duration_ms", s"${rawField("client_name")} AS client_name", s"${rawField("client_version")} AS client_version",
+      s"${rawField("subject")} AS subject", s"${rawField("oauth_client_id")} AS oauth_client_id", s"${rawField("user_agent")} AS user_agent",
+      s"${rawField("client_session")} AS client_session", s"${rawField("client_subject")} AS client_subject",
+      s"${rawField("client_ip")} AS client_ip", s"${rawField("client_request_id")} AS client_request_id"
+    )
+
+    val CallsLog = mq("cloudapim_mcp_calls_log", "MCP calls log", "The MCP calls of the period one by one, newest first, filterable by tool, method, client, consumer and status. Page with `before` (epoch millis of the last row).", AnalyticsShape.Table, "table", params = Seq(
+      QueryParam("limit", "int", JsNumber(50), "Number of calls (max 200)"),
+      QueryParam("before", "int", JsNull, "Only calls older than this instant (epoch millis), to fetch the next page"),
+      QueryParam("tool", "string", JsNull, "Only the calls of this tool"),
+      QueryParam("method", "string", JsNull, "Only the calls of this method (tools/call, resources/read…)"),
+      QueryParam("client", "string", JsNull, "Only the calls of this MCP client"),
+      QueryParam("session", "string", JsNull, "Only the calls of this conversation of the client (ChatGPT: `openai/session`)"),
+      QueryParam("subject", "string", JsNull, "Only the calls of this end user of the client (ChatGPT: `openai/subject`)"),
+      QueryParam("request_id", "string", JsNull, "Only the calls of this request (the request id of the gateway, or the one the client sent)"),
+      QueryParam("status", "string", JsNull, "ok, error (protocol or transport) or tool_error"),
+      QueryParam("search", "string", JsNull, "Text searched in the tool, the target, the consumer and the error message")
+    )) { ctx =>
+      given ExecutionContext = ctx.ec
+      val (where, vals) = FilterSql.whereClause(ctx.filters)
+      val b             = new Binder(vals.size + 1)
+      (ctx.params \ "before").asOpt[Long].foreach(v => b.bind("ts < ?", java.time.OffsetDateTime.ofInstant(java.time.Instant.ofEpochMilli(v), java.time.ZoneOffset.UTC)))
+      param(ctx, "tool").foreach(v => b.bind("tool = ?", v))
+      param(ctx, "method").foreach(v => b.bind("method = ?", v))
+      param(ctx, "client").foreach(v => b.bind(s"$ClientKey = ?", v))
+      param(ctx, "session").foreach(v => b.bind(s"${rawField("client_session")} = ?", v))
+      param(ctx, "subject").foreach(v => b.bind(s"${rawField("client_subject")} = ?", v))
+      param(ctx, "request_id").foreach(v => b.bind(s"(request_id = ? OR ${rawField("client_request_id")} = ?)", v))
+      param(ctx, "search").foreach(v => b.bind(s"(tool ILIKE ? OR target ILIKE ? OR apikey_name ILIKE ? OR user_email ILIKE ? OR apikey_owner ILIKE ? OR error_message ILIKE ? OR request_id ILIKE ? OR ${rawField("client_session")} ILIKE ? OR ${rawField("client_subject")} ILIKE ? OR ${rawField("client_ip")} ILIKE ?)", s"%$v%"))
+      param(ctx, "status").collect {
+        case "ok"         => b.clauses += "err = false AND tool_error = false"
+        case "error"      => b.clauses += "err = true"
+        case "tool_error" => b.clauses += "tool_error = true"
+      }
+      val limit = (ctx.params \ "limit").asOpt[Int].getOrElse(50).max(1).min(200)
+      val sql   = s"SELECT ${LogColumns.mkString(", ")} FROM ${t(ctx.settings)}${and(where, sided(ctx, b.sql))} ORDER BY ts DESC LIMIT $limit"
+      QueryHelpers.runSelect(ctx.pool, sql, vals ++ b.values).map { rows =>
+        val items = rows.map(rowJson)
+        val next  = if (rows.size < limit) JsNull else items.lastOption.flatMap(i => (i \ "ts").asOpt[JsValue]).getOrElse(JsNull)
+        QueryResult(AnalyticsShape.Table, Json.obj("items" -> JsArray(items), "next_before" -> next), JsArray(items))
+      }
+    }
+
+    // the conversations and the end users of the clients that name them (ChatGPT, see ClientHints)
+    private val SessionKey = rawField("client_session")
+    private val SubjectKey = rawField("client_subject")
+
+    val DistinctSessions = metric("distinct_sessions", "Client conversations", "Distinct conversations of the clients that name the one a call belongs to (ChatGPT: `openai/session`).", s"COUNT(DISTINCT $SessionKey)", "side = 'server'")
+    val CallsWithSubject = metric("calls_with_subject", "Calls naming their end user", "Calls whose client named the end user they are for (ChatGPT: `openai/subject`).", s"COUNT(*) FILTER (WHERE $SubjectKey IS NOT NULL)", "side = 'server'")
+    val TopSubjects = top("top_subjects", "Top client end users", "The end users the clients name (ChatGPT: the anonymized `openai/subject`), by calls.", SubjectKey, extra = s"side = 'server' AND $SubjectKey IS NOT NULL")
+    val DistinctSubjects = metric("distinct_subjects", "Client end users", "Distinct end users of the clients that name them (ChatGPT: the anonymized `openai/subject`).", s"COUNT(DISTINCT $SubjectKey)", "side = 'server'")
+    val SessionsTable = mq("cloudapim_mcp_sessions_table", "Client conversations", "Per conversation of a client that names it (ChatGPT): the client, its end user, the calls, tools and failures, when it started and when it last called.", AnalyticsShape.Table, "table", params = Seq(TopNParam)) { ctx =>
+      given ExecutionContext = ctx.ec
+      val (where, vals) = FilterSql.whereClause(ctx.filters)
+      val limit = (ctx.params \ "top_n").asOpt[Int].getOrElse(50).max(1).min(500)
+      val sql =
+        s"""SELECT $SessionKey AS session, MAX($ClientKey) AS client, MAX($SubjectKey) AS subject, MAX(${rawField("client_organization")}) AS organization,
+           |  COUNT(*) AS calls, COUNT(*) FILTER (WHERE $ToolCalls) AS tool_calls, COUNT(DISTINCT tool) AS tools,
+           |  COUNT(*) FILTER (WHERE $Failed) AS failures, ROUND(COALESCE(AVG(duration_ms), 0)) AS avg_ms,
+           |  MIN(ts) AS first_call, MAX(ts) AS last_call
+           |FROM ${t(ctx.settings)}${and(where, sided(ctx, s"side = 'server' AND $SessionKey IS NOT NULL"))}
+           |GROUP BY $SessionKey
+           |ORDER BY MAX(ts) DESC
+           |LIMIT $limit""".stripMargin
+      QueryHelpers.runSelect(ctx.pool, sql, vals).map { rows =>
+        val items = rows.map(rowJson)
+        QueryResult(AnalyticsShape.Table, Json.obj("items" -> JsArray(items)), JsArray(items))
+      }
+    }
+
+    private val RequestIdPattern = "^[A-Za-z0-9_.:-]{1,128}$".r
+
+    // the rows of one request: the call served, the calls made upstream for it, the resource fetches
+    val CallDetail = mq("cloudapim_mcp_call_detail", "MCP call detail", "Everything audited for one request (`request_id`): the call served, the upstream calls made for it, the resource fetches.", AnalyticsShape.Table, "table", params = Seq(
+      QueryParam("request_id", "string", JsNull, "The request")
+    )) { ctx =>
+      given ExecutionContext = ctx.ec
+      param(ctx, "request_id").filter(RequestIdPattern.matches) match {
+        case None => Future.successful(QueryResult(AnalyticsShape.Table, Json.obj("items" -> Json.arr()), Json.arr()))
+        case Some(rid) =>
+          val (where, vals) = FilterSql.whereClause(ctx.filters)
+          val b             = new Binder(vals.size + 1)
+          b.bind("request_id = ?", rid)
+          val sql = s"SELECT ${(LogColumns :+ "raw").mkString(", ")} FROM ${t(ctx.settings)}${and(where, sided(ctx, b.sql))} ORDER BY ts ASC LIMIT 200"
+          QueryHelpers.runSelect(ctx.pool, sql, vals ++ b.values).map { rows =>
+            val items = rows.map(rowJson)
+            QueryResult(AnalyticsShape.Table, Json.obj("items" -> JsArray(items)), JsArray(items))
+          }
+      }
+    }
+
+    // the arguments and the result of one request, for the servers that keep them
+    val CallPayload = q("cloudapim_mcp_call_payload", "MCP call payload", "The arguments and the result of one request (`request_id`), for the servers that keep them.", AnalyticsShape.Table, "table", params = Seq(
+      QueryParam("request_id", "string", JsNull, "The request"), RouteIdsParam
+    )) { ctx =>
+      given ExecutionContext = ctx.ec
+      param(ctx, "request_id").filter(RequestIdPattern.matches) match {
+        case None => Future.successful(QueryResult(AnalyticsShape.Table, Json.obj("items" -> Json.arr()), Json.arr()))
+        case Some(rid) =>
+          val (where, vals) = FilterSql.whereClause(ctx.filters)
+          val b             = new Binder(vals.size + 1)
+          b.bind("request_id = ?", rid)
+          val routes = (ctx.params \ "route_ids").asOpt[Seq[String]].map { ids =>
+            val safe = ids.map(_.trim).filter(RouteIdPattern.matches)
+            if (safe.isEmpty) "1 = 0" else s"route_id IN (${safe.map(i => s"'$i'").mkString(", ")})"
+          }
+          val extra = (b.clauses.toSeq ++ routes).mkString(" AND ")
+          val sql = s"SELECT id, ts, request_id, method, target, status, client_name, duration_ms, raw FROM ${McpPayloadsProjection.table(ctx.settings)}${and(where, extra)} ORDER BY ts ASC LIMIT 20"
+          QueryHelpers.runSelect(ctx.pool, sql, vals ++ b.values).map { rows =>
+            val items = rows.map(rowJson)
+            QueryResult(AnalyticsShape.Table, Json.obj("items" -> JsArray(items)), JsArray(items))
+          }
+      }
+    }
+
     lazy val all: Seq[AnalyticsQuery] = Seq(
       CallsTotal, ToolCallsTotal, ErrorsTotal, ErrorRate, LatencyP95, CallsOverTime, ErrorRateTs, ByMethod, BySide,
       ByTransport, ByProtocol, TopTools, FailingTools, SlowestTools, TopServers, TopConnectors, FailingConnectors,
       TopApikeys, TopUsers, TopErrors, FailingFetches, CallsByToolTs, LatencyPctTs, LatencyHeatmap, ToolsTable,
-      DistinctUsers, DistinctApikeys, DistinctTools, CallsByUserTs, UsersTable, ApikeysTable, RecentCalls
+      DistinctUsers, DistinctApikeys, DistinctTools, CallsByUserTs, UsersTable, ApikeysTable, RecentCalls,
+      DistinctClients, ByClient, ClientsTable, ToolsPerformance, UpstreamsTable, CallsLog, CallDetail, CallPayload,
+      DistinctSessions, DistinctSubjects, SessionsTable, CallsWithSubject, TopSubjects
     )
   }
 
-  lazy val all: Seq[AnalyticsQuery] = Llm.all ++ Budgets.all ++ Alerts.all ++ Mcp.all
+  // =================================================================================================
+  // MCP Studio probes
+  // =================================================================================================
+
+  object Probes {
+
+    private def t(s: UserAnalyticsExporterSettings): String = McpProbesProjection.table(s)
+
+    private val WorkspacePattern = "^[A-Za-z0-9_-]{1,64}$".r
+    private val WorkspaceParam = QueryParam("workspace", "string", JsNull, "The MCP Studio workspace whose sources were probed")
+
+    // always one workspace: none (or a wrong one) is nothing
+    private def scoped(ctx: QueryContext, extra: String = ""): String = {
+      val ws = (ctx.params \ "workspace").asOpt[String].map(_.trim).filter(WorkspacePattern.matches)
+      (Seq(ws.map(w => s"workspace = '$w'").getOrElse("1 = 0")) ++ Option(extra).filter(_.nonEmpty).map(e => s"($e)")).mkString(" AND ")
+    }
+
+    private def pq(id: String, name: String, description: String, shape: AnalyticsShape, widget: String, params: Seq[QueryParam] = Seq.empty)(run: QueryContext => Future[QueryResult]) =
+      q(id, name, description, shape, widget, false, params :+ WorkspaceParam)(run)
+
+    val Failures = pq("cloudapim_mcp_probes_failures", "Failed probes", "Probes of the sources that failed.", AnalyticsShape.Scalar, "metric") { ctx =>
+      scalar(t(ctx.settings), "COUNT(*) FILTER (WHERE NOT ok)", "Failed probes", scoped(ctx))(ctx)
+    }
+    val Availability = pq("cloudapim_mcp_probes_availability", "Availability", "Share of the probes of the sources that succeeded.", AnalyticsShape.Scalar, "metric") { ctx =>
+      scalar(t(ctx.settings), "COALESCE(AVG(CASE WHEN ok THEN 1.0 ELSE 0.0 END), 1)", "Availability", scoped(ctx), asDouble = true)(ctx)
+    }
+    // every column as json, typed (the table helper only renders numbers)
+    private def rowJson(row: io.vertx.sqlclient.Row): JsObject = JsObject((0 until row.size()).map { i =>
+      row.getColumnName(i) -> (row.getValue(i) match {
+        case null                        => JsNull
+        case v: java.time.OffsetDateTime => QueryHelpers.jsTs(v)
+        case v: java.lang.Boolean        => JsBoolean(v)
+        case v: java.lang.Number         => JsNumber(BigDecimal(v.toString))
+        case v                           => JsString(v.toString)
+      })
+    })
+
+    val Status = pq("cloudapim_mcp_probes_status", "Sources status", "Per source: its last probe, its availability and its latency over the period.", AnalyticsShape.Table, "table", params = Seq(TopNParam)) { ctx =>
+      given ExecutionContext = ctx.ec
+      val (where, vals) = FilterSql.whereClause(ctx.filters)
+      val limit = (ctx.params \ "top_n").asOpt[Int].getOrElse(200).max(1).min(1000)
+      val sql =
+        s"""SELECT target_id AS source, MAX(target_name) AS name, COUNT(*) AS checks,
+           |  COUNT(*) FILTER (WHERE NOT ok) AS failures,
+           |  ROUND((COALESCE(AVG(CASE WHEN ok THEN 1.0 ELSE 0.0 END), 1) * 100)::numeric, 2) AS availability_pct,
+           |  ROUND(COALESCE(AVG(latency_ms) FILTER (WHERE ok), 0)) AS avg_ms,
+           |  (array_agg(ok ORDER BY ts DESC))[1] AS up,
+           |  (array_agg(tools ORDER BY ts DESC))[1] AS tools,
+           |  (array_agg(error ORDER BY ts DESC) FILTER (WHERE NOT ok))[1] AS last_error,
+           |  MAX(ts) AS last_check
+           |FROM ${t(ctx.settings)}${and(where, scoped(ctx))}
+           |GROUP BY target_id
+           |ORDER BY name
+           |LIMIT $limit""".stripMargin
+      QueryHelpers.runSelect(ctx.pool, sql, vals).map { rows =>
+        val items = rows.map(rowJson)
+        QueryResult(AnalyticsShape.Table, Json.obj("items" -> JsArray(items)), JsArray(items))
+      }
+    }
+    val LatencyTs = pq("cloudapim_mcp_probes_latency_over_time", "Probe latency", "Average latency of the probes, per source.", AnalyticsShape.Timeseries, "line", params = Seq(QueryParam("top_n", "int", JsNumber(10), "Number of series"))) { ctx =>
+      seriesByKey(t(ctx.settings), "target_name", "COALESCE(AVG(latency_ms) FILTER (WHERE ok), 0)", scoped(ctx), asDouble = true, defaultTopN = 10)(ctx)
+    }
+    val AvailabilityTs = pq("cloudapim_mcp_probes_availability_over_time", "Availability over time", "Share of the probes that succeeded, per source.", AnalyticsShape.Timeseries, "line", params = Seq(QueryParam("top_n", "int", JsNumber(10), "Number of series"))) { ctx =>
+      seriesByKey(t(ctx.settings), "target_name", "AVG(CASE WHEN ok THEN 100.0 ELSE 0.0 END)", scoped(ctx), asDouble = true, defaultTopN = 10)(ctx)
+    }
+    val Incidents = pq("cloudapim_mcp_probes_incidents", "Incidents", "The last probes that failed.", AnalyticsShape.Table, "table", params = Seq(QueryParam("top_n", "int", JsNumber(50), "Number of probes"))) { ctx =>
+      latest(t(ctx.settings), Seq(
+        "time"   -> "to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')",
+        "source" -> "COALESCE(target_name, target_id)",
+        "error"  -> "COALESCE(error, '—')",
+        "ms"     -> "COALESCE(latency_ms::text, '—')"
+      ), scoped(ctx, "NOT ok"), defaultLimit = 50)(ctx)
+    }
+
+    lazy val all: Seq[AnalyticsQuery] = Seq(Failures, Availability, Status, LatencyTs, AvailabilityTs, Incidents)
+  }
+
+  lazy val all: Seq[AnalyticsQuery] = Llm.all ++ Budgets.all ++ Alerts.all ++ Mcp.all ++ Probes.all
 }

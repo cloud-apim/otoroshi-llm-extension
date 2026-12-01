@@ -492,6 +492,132 @@ object McpCallsProjection extends AnalyticsProjection {
 }
 
 /**
+ * `McpPayloadAudit` — the arguments and the result of the MCP calls of the servers that keep them for their audit
+ * trail (`capture_payloads`, opt-in): content, kept apart from the calls table, which only says what a call was.
+ */
+object McpPayloadsProjection extends AnalyticsProjection {
+
+  import EventJson.*
+
+  override val id: String = "cloud-apim.mcp-payloads"
+
+  override def name: String = "MCP call payloads"
+
+  override def description: String = "The arguments and results of the MCP calls of the servers that keep them (opt-in), for their audit trail."
+
+  override def accepts(event: JsValue): Boolean =
+    (event \ "@type").asOpt[String].contains("AuditEvent") && (event \ "audit").asOpt[String].contains("McpPayloadAudit")
+
+  override def table(s: UserAnalyticsExporterSettings): String = s.prefixedTable("cloudapim_mcp_payloads")
+
+  private def indexPrefix(s: UserAnalyticsExporterSettings): String = s"${s.tablePrefix}_campl"
+
+  override def createTableSql(s: UserAnalyticsExporterSettings): String =
+    s"""CREATE TABLE IF NOT EXISTS ${table(s)} (
+       |${AnalyticsProjection.commonColumns}
+       |  request_id   TEXT,
+       |  method       TEXT,
+       |  target       TEXT,
+       |  status       TEXT,
+       |  client_name  TEXT,
+       |  duration_ms  BIGINT,
+       |  raw          JSONB       NOT NULL DEFAULT '{}'::jsonb
+       |);""".stripMargin
+
+  override def indexStatements(s: UserAnalyticsExporterSettings): Seq[String] =
+    AnalyticsProjection.commonIndexes(table(s), indexPrefix(s)) ++ Seq(
+      s"CREATE INDEX IF NOT EXISTS idx_${indexPrefix(s)}_request ON ${table(s)} (request_id) WHERE request_id IS NOT NULL;"
+    )
+
+  private val columns = Seq("request_id", "method", "target", "status", "client_name", "duration_ms", "raw")
+
+  override def insertSql(s: UserAnalyticsExporterSettings): String = insert(table(s), columns)
+
+  // the payloads are what this table is for: only the identity of the caller is trimmed, like everywhere else
+  override def strip(event: JsValue): JsValue = event match {
+    case obj: JsObject => stripIdentity(obj)
+    case other         => other
+  }
+
+  override def toTuple(event: JsValue): VertxTuple = {
+    val values: Seq[AnyRef] = commonValues(event) ++ Seq(
+      str(event, "request_id").orNull,
+      str(event, "mcp_method").orNull,
+      str(event, "mcp_target").map(truncate(_)).orNull,
+      str(event, "status").orNull,
+      str(event, "client_name").orNull,
+      boxLong(long(event, "duration")),
+      Json.stringify(event)
+    )
+    VertxTuple.from(values.toArray)
+  }
+}
+
+/**
+ * `McpStudioProbe` — how the sources of the servers of MCP Studio answered their probes: the availability pages and
+ * alerts of the studio.
+ */
+object McpProbesProjection extends AnalyticsProjection {
+
+  import EventJson.*
+
+  override val id: String = "cloud-apim.mcp-probes"
+
+  override def name: String = "MCP Studio probes"
+
+  override def description: String = "How the sources of the MCP Studio servers answered their probes, for their availability."
+
+  override def accepts(event: JsValue): Boolean =
+    (event \ "@type").asOpt[String].contains("AuditEvent") && (event \ "audit").asOpt[String].contains("McpStudioProbe")
+
+  override def table(s: UserAnalyticsExporterSettings): String = s.prefixedTable("cloudapim_mcp_probes")
+
+  private def indexPrefix(s: UserAnalyticsExporterSettings): String = s"${s.tablePrefix}_campr"
+
+  override def createTableSql(s: UserAnalyticsExporterSettings): String =
+    s"""CREATE TABLE IF NOT EXISTS ${table(s)} (
+       |${AnalyticsProjection.commonColumns}
+       |  workspace    TEXT,
+       |  target_kind  TEXT,
+       |  target_id    TEXT,
+       |  target_name  TEXT,
+       |  ok           BOOLEAN     NOT NULL DEFAULT true,
+       |  err          BOOLEAN     NOT NULL DEFAULT false,
+       |  latency_ms   BIGINT,
+       |  tools        BIGINT,
+       |  error        TEXT,
+       |  raw          JSONB       NOT NULL DEFAULT '{}'::jsonb
+       |);""".stripMargin
+
+  override def indexStatements(s: UserAnalyticsExporterSettings): Seq[String] =
+    AnalyticsProjection.commonIndexes(table(s), indexPrefix(s)) ++ Seq(
+      s"CREATE INDEX IF NOT EXISTS idx_${indexPrefix(s)}_ws_ts ON ${table(s)} (workspace, ts DESC);",
+      s"CREATE INDEX IF NOT EXISTS idx_${indexPrefix(s)}_target_ts ON ${table(s)} (target_id, ts DESC);"
+    )
+
+  // `err` is the failure filter of the console, as on the other tables
+  private val columns = Seq("workspace", "target_kind", "target_id", "target_name", "ok", "err", "latency_ms", "tools", "error", "raw")
+
+  override def insertSql(s: UserAnalyticsExporterSettings): String = insert(table(s), columns)
+
+  override def toTuple(event: JsValue): VertxTuple = {
+    val values: Seq[AnyRef] = commonValues(event) ++ Seq(
+      str(event, "workspace").orNull,
+      str(event, "target_kind").orNull,
+      str(event, "target_id").orNull,
+      str(event, "target_name").orNull,
+      boxBool((event \ "ok").asOpt[Boolean].getOrElse(false)),
+      boxBool(!(event \ "ok").asOpt[Boolean].getOrElse(false)),
+      boxLong(long(event, "latency_ms")),
+      boxLong(long(event, "tools")),
+      str(event, "error").map(truncate(_)).orNull,
+      Json.stringify(event)
+    )
+    VertxTuple.from(values.toArray)
+  }
+}
+
+/**
  * The extension's alerts: budgets exceeded or about to be, provider quotas hit and recovered, and MCP
  * zero-trust decisions. Rare, but each one is the explanation for a curve bending elsewhere.
  */

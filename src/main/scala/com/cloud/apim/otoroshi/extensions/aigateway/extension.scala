@@ -4,7 +4,7 @@ import org.apache.pekko.stream.scaladsl.{Source, StreamConverters}
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.assistant.OtoroshiAssistant
 import com.cloud.apim.otoroshi.extensions.aigateway.catalog.{ModelsCatalog, ModelsMetadata}
-import com.cloud.apim.otoroshi.extensions.aigateway.studio.{AiStudio, AiStudioApi}
+import com.cloud.apim.otoroshi.extensions.aigateway.studio.{AiStudio, AiStudioApi, McpStudio, McpStudioApi, McpStudioBackofficeJs}
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{CostsTracking, CostsTrackingSettings, LLMImpacts, LLMImpactsSettings}
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.*
 import com.cloud.apim.otoroshi.extensions.aigateway.guardrails.LLMGuardrailsHardcodedItems
@@ -38,6 +38,8 @@ class AiGatewayExtensionDatastores(env: Env, extensionId: AdminExtensionId) {
   val embeddingStoresDataStore: EmbeddingStoresDataStore = new KvEmbeddingStoresDataStore(extensionId, env.datastores.redis, env)
   val mcpConnectorsDatastore: McpConnectorsDataStore = new KvMcpConnectorsDataStore(extensionId, env.datastores.redis, env)
   val mcpVirtualServersDataStore: McpVirtualServersDataStore = new KvMcpVirtualServersDataStore(extensionId, env.datastores.redis, env)
+  val mcpStudioWorkspacesDataStore: McpStudioWorkspacesDataStore = new KvMcpStudioWorkspacesDataStore(extensionId, env.datastores.redis, env)
+  val mcpAppsDataStore: McpAppsDataStore = new KvMcpAppsDataStore(extensionId, env.datastores.redis, env)
   val moderationModelsDataStore: ModerationModelsDataStore = new KvModerationModelsDataStore(extensionId, env.datastores.redis, env)
   val decisionModelsDataStore: DecisionModelsDataStore = new KvDecisionModelsDataStore(extensionId, env.datastores.redis, env)
   val AudioModelsDataStore: AudioModelsDataStore = new KvAudioModelsDataStore(extensionId, env.datastores.redis, env)
@@ -163,6 +165,26 @@ class AiGatewayExtensionState(env: Env) {
     _mcpVirtualServers.addAll(values.map(v => (v.id, v))).remAll(_mcpVirtualServers.keySet.toSeq.diff(values.map(_.id)))
   }
 
+  private val _mcpStudioWorkspaces = new UnboundedTrieMap[String, McpStudioWorkspace]()
+
+  def mcpStudioWorkspace(id: String): Option[McpStudioWorkspace] = _mcpStudioWorkspaces.get(id)
+
+  def allMcpStudioWorkspaces(): Seq[McpStudioWorkspace] = _mcpStudioWorkspaces.values.toSeq
+
+  def updateMcpStudioWorkspaces(values: Seq[McpStudioWorkspace]): Unit = {
+    _mcpStudioWorkspaces.addAll(values.map(v => (v.id, v))).remAll(_mcpStudioWorkspaces.keySet.toSeq.diff(values.map(_.id)))
+  }
+
+  private val _mcpApps = new UnboundedTrieMap[String, McpApp]()
+
+  def mcpApp(id: String): Option[McpApp] = _mcpApps.get(id)
+
+  def allMcpApps(): Seq[McpApp] = _mcpApps.values.toSeq
+
+  def updateMcpApps(values: Seq[McpApp]): Unit = {
+    _mcpApps.addAll(values.map(v => (v.id, v))).remAll(_mcpApps.keySet.toSeq.diff(values.map(_.id)))
+  }
+
   private val _moderationModels = new UnboundedTrieMap[String, ModerationModel]()
   def moderationModel(id: String): Option[ModerationModel] = _moderationModels.get(id)
   def allModerationModels(): Seq[ModerationModel]          = _moderationModels.values.toSeq
@@ -256,6 +278,8 @@ class AiExtension(val env: Env) extends AdminExtension {
   lazy val assistant = new OtoroshiAssistant(env, this)
   lazy val studio = new AiStudio(env, this)
   lazy val studioApi = new AiStudioApi(env, this)
+  lazy val mcpStudio = new McpStudio(env, this)
+  lazy val mcpStudioApi = new McpStudioApi(env, this)
   // one alert when a provider endpoint starts refusing calls on quota grounds, one when it serves again
   lazy val quotaAlertsEnabled = configuration.getOptional[Boolean]("quota-alerts.enabled").getOrElse(true)
   lazy val budgetsEnabled = configuration.getOptional[Boolean]("budgets.enabled").getOrElse(true)
@@ -291,6 +315,7 @@ class AiExtension(val env: Env) extends AdminExtension {
     costsTracking.startModelsCatalog()
     ProviderHealthchecks.start(env, this)
     ProviderStatesAgent.start(env, this)
+    com.cloud.apim.otoroshi.extensions.aigateway.studio.McpStudioProbes.start(env, this)
     env.datastores.wasmPluginsDataStore.findById(LlmToolFunction.wasmPluginId).flatMap {
       case Some(_) => ().vfuture
       case None => {
@@ -307,6 +332,7 @@ class AiExtension(val env: Env) extends AdminExtension {
   override def stop(): Unit = {
     ProviderHealthchecks.stop()
     ProviderStatesAgent.stop()
+    com.cloud.apim.otoroshi.extensions.aigateway.studio.McpStudioProbes.stop()
     costsTracking.stopOpenRouterCatalogSync()
     AiBudgetClusterAgent.stop()
     AiBudgetCountersCleaner.stop()
@@ -1007,7 +1033,7 @@ class AiExtension(val env: Env) extends AdminExtension {
       wantsBody = false,
       handle = handleModelCapabilities,
     )
-  ) ++ providerStatesApi.routes ++ studioApi.routes
+  ) ++ providerStatesApi.routes ++ studioApi.routes ++ mcpStudioApi.routes
 
   override def backofficeAuthRoutes(): Seq[AdminExtensionBackofficeAuthRoute] = Seq(
     AdminExtensionBackofficeAuthRoute(
@@ -1100,7 +1126,7 @@ class AiExtension(val env: Env) extends AdminExtension {
       wantsBody = false,
       handle = handleBudgetExtendBackoffice
     )
-  ) ++ studio.backofficeRoutes
+  ) ++ studio.backofficeRoutes ++ mcpStudio.backofficeRoutes
 
   override def assets(): Seq[AdminExtensionAssetRoute] = studio.assetRoutes ++ Seq(
     AdminExtensionAssetRoute(
@@ -1291,6 +1317,7 @@ class AiExtension(val env: Env) extends AdminExtension {
             |            },
             |          }
             |        },
+            |${McpStudioBackofficeJs.dangerZonePart(env.domain)}
             |        {
             |          title: 'Otoroshi Assistant (LLM)',
             |          flow: [
@@ -1359,6 +1386,7 @@ class AiExtension(val env: Env) extends AdminExtension {
             |            display: () => true,
             |            icon: () => 'fa-wand-magic-sparkles',
             |          },
+            |          ${McpStudioBackofficeJs.featureTile},
             |          {
             |            title: 'LLM Providers',
             |            description: 'All your LLM Providers',
@@ -1530,6 +1558,7 @@ class AiExtension(val env: Env) extends AdminExtension {
             |          display: () => true,
             |          icon: () => 'fa-wand-magic-sparkles',
             |        },
+            |        ${McpStudioBackofficeJs.featureTile},
             |        {
             |          title: 'LLM Providers',
             |          description: 'All your LLM Providers',
@@ -1822,6 +1851,7 @@ class AiExtension(val env: Env) extends AdminExtension {
             |          label: 'AI Studio',
             |          value: 'aistudio',
             |        },
+            |        ${McpStudioBackofficeJs.searchItem},
             |        {
             |          action: () => {
             |            window.location.href = `/bo/dashboard/extensions/cloud-apim/ai-gateway/providers`
@@ -1991,6 +2021,7 @@ class AiExtension(val env: Env) extends AdminExtension {
             |            return null;
             |          },
             |        },
+            |        ${McpStudioBackofficeJs.route},
             |        {
             |          path: '/extensions/cloud-apim/ai-gateway/providers/:taction/:titem',
             |          component: (props) => {
@@ -2373,6 +2404,8 @@ class AiExtension(val env: Env) extends AdminExtension {
       embeddingStores <- datastores.embeddingStoresDataStore.findAllAndFillSecrets()
       mcpConnectors <- datastores.mcpConnectorsDatastore.findAllAndFillSecrets()
       mcpVirtualServers <- datastores.mcpVirtualServersDataStore.findAllAndFillSecrets()
+      mcpStudioWorkspaces <- datastores.mcpStudioWorkspacesDataStore.findAll()
+      mcpApps <- datastores.mcpAppsDataStore.findAll()
       moderationModels <- datastores.moderationModelsDataStore.findAllAndFillSecrets()
       decisionModels <- datastores.decisionModelsDataStore.findAllAndFillSecrets()
       audioModels <- datastores.AudioModelsDataStore.findAllAndFillSecrets()
@@ -2394,6 +2427,8 @@ class AiExtension(val env: Env) extends AdminExtension {
       states.updateEmbeddingStores(embeddingStores)
       states.updateMcpConnectors(mcpConnectors)
       states.updateMcpVirtualServers(mcpVirtualServers)
+      states.updateMcpStudioWorkspaces(mcpStudioWorkspaces)
+      states.updateMcpApps(mcpApps)
       states.updateModerationModels(moderationModels)
       states.updateDecisionModels(decisionModels)
       states.updateAudioModel(audioModels)
@@ -2424,6 +2459,8 @@ class AiExtension(val env: Env) extends AdminExtension {
   override def analyticsProjections(): Seq[otoroshi.next.analytics.exporter.AnalyticsProjection] = Seq(
     com.cloud.apim.otoroshi.extensions.aigateway.analytics.LlmUsageProjection,
     com.cloud.apim.otoroshi.extensions.aigateway.analytics.McpCallsProjection,
+    com.cloud.apim.otoroshi.extensions.aigateway.analytics.McpPayloadsProjection,
+    com.cloud.apim.otoroshi.extensions.aigateway.analytics.McpProbesProjection,
     com.cloud.apim.otoroshi.extensions.aigateway.analytics.AiAlertsProjection
   )
 
@@ -2438,6 +2475,8 @@ class AiExtension(val env: Env) extends AdminExtension {
       AdminExtensionEntity(EmbeddingStore.resource(env, datastores, states)),
       AdminExtensionEntity(McpConnector.resource(env, datastores, states)),
       AdminExtensionEntity(McpVirtualServer.resource(env, datastores, states)),
+      AdminExtensionEntity(McpStudioWorkspace.resource(env, datastores, states)),
+      AdminExtensionEntity(McpApp.resource(env, datastores, states)),
       AdminExtensionEntity(ModerationModel.resource(env, datastores, states)),
       AdminExtensionEntity(DecisionModel.resource(env, datastores, states)),
       AdminExtensionEntity(AudioModel.resource(env, datastores, states)),

@@ -7,7 +7,7 @@ import org.apache.pekko.stream.{Materializer, OverflowStrategy}
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.ChatMessage
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{GuardrailItem, GuardrailResult, Guardrails}
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{McpConnector, McpConnectorRules, McpConnectorTransport, McpConnectorTransportKind, McpSupport, McpVirtualServer}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{McpApp, McpConnector, McpConnectorRules, McpConnectorTransport, McpConnectorTransportKind, McpSupport, McpVirtualServer}
 import com.cloud.apim.otoroshi.extensions.aigateway.mcp.McpProtocol
 import dev.langchain4j.agent.tool.ToolSpecification
 import dev.langchain4j.mcp.client.McpResourceContents
@@ -60,7 +60,8 @@ object McpOAuthFilterUtils {
 
   def unauthorizedResult(ctx: NgAccessContext, config: McpProxyEndpointConfig, oidcModule: OAuth2ModuleConfig)(using env: Env, ec: ExecutionContext): Result = {
     val realmName = oidcModule.cookieSuffix(ctx.route.legacy)
-    val authPrmUrl = config.authPrmUrl.getOrElse(s"${ctx.request.theProtocol}://${ctx.request.theHost}/.well-known/oauth-protected-resource")
+    val authPrmUrl = config.authPrmUrl.map(McpHostTemplate.resolve(_, ctx.request.theProtocol, ctx.request.theHost))
+      .getOrElse(s"${ctx.request.theProtocol}://${ctx.request.theHost}/.well-known/oauth-protected-resource")
     Results.Status(401)(Json.obj("error" -> "unauthorized"))
       .withHeaders("WWW-Authenticate"-> s"""Bearer realm="${realmName}", resource_metadata="${authPrmUrl}"""")
       .as("application/json")
@@ -118,6 +119,9 @@ object McpOAuthFilterUtils {
       case None if !config.enforceOAuth => NgAccess.NgAllowed.vfuture
       case None                            => NgAccess.NgDenied(Results.BadRequest(Json.obj("error" -> "no auth. module setup"))).vfuture
       case Some(_) if !config.enforceOAuth => NgAccess.NgAllowed.vfuture
+      // a hybrid server (some tools open to everyone) lets a call without a token through: it only gets the open
+      // tools. A call with a token has it checked as on any OAuth2 server
+      case Some(_) if config.hybrid && sources.forall(_.token(ctx.request).isEmpty) => NgAccess.NgAllowed.vfuture
       case Some(authModuleId)              =>
         env.proxyState.authModule(authModuleId) match {
           case None    => NgAccess.NgDenied(Results.BadRequest(Json.obj("error" -> "auth. module not found"))).vfuture
@@ -684,6 +688,74 @@ object McpZeroTrustConfig {
   }
 }
 
+/**
+ * How a virtual server exposes the tools of one of its connectors: a prefix on their names (`github__`), names of
+ * their own, and the tools it keeps. Without one, the tools of a connector are exposed as the connector lists them.
+ */
+case class McpConnectorExposure(
+  prefix: Option[String] = None,
+  // upstream name -> exposed name (wins over the prefix)
+  rename: Map[String, String] = Map.empty,
+  // the upstream names exposed, all of them when None
+  tools: Option[Seq[String]] = None,
+) {
+  def json: JsValue = McpConnectorExposure.format.writes(this)
+  def kept(upstream: String): Boolean = tools.forall(_.contains(upstream))
+  def exposedName(upstream: String): String = rename.getOrElse(upstream, prefix.getOrElse("") + upstream)
+  // the tools of the connector as the server exposes them
+  def expose(tools: Seq[JsValue]): Seq[JsValue] = tools.flatMap {
+    case o: JsObject =>
+      val upstream = (o \ "name").asOpt[String].getOrElse("")
+      if (kept(upstream)) Some(o ++ Json.obj("name" -> exposedName(upstream))) else None
+    case other => Some(other)
+  }
+  // the upstream name of an exposed one, among the upstream names of the connector
+  def upstreamOf(exposed: String, upstreams: Seq[String]): Option[String] = upstreams.find(u => kept(u) && exposedName(u) == exposed)
+}
+
+object McpConnectorExposure {
+  val format = new Format[McpConnectorExposure] {
+    override def writes(o: McpConnectorExposure): JsValue = Json.obj(
+      "prefix" -> o.prefix.map(_.json).getOrElse(JsNull).asValue,
+      "rename" -> o.rename,
+      "tools" -> o.tools.map(t => JsArray(t.map(JsString.apply))).getOrElse(JsNull).asValue,
+    )
+    override def reads(json: JsValue): JsResult[McpConnectorExposure] = Try {
+      McpConnectorExposure(
+        prefix = json.select("prefix").asOptString.filter(_.nonEmpty),
+        rename = json.select("rename").asOpt[Map[String, String]].getOrElse(Map.empty).filter { case (k, v) => k.nonEmpty && v.trim.nonEmpty },
+        tools = json.select("tools").asOpt[Seq[String]],
+      )
+    } match {
+      case Failure(e) => JsError(e.getMessage)
+      case Success(v) => JsSuccess(v)
+    }
+  }
+}
+
+/**
+ * An MCP App a virtual server serves, and the tools that show their result in it: those carry the `ui://` uri of the
+ * app in their `_meta`, and the app is one of the resources of the server.
+ */
+case class McpAppBinding(appRef: String, tools: Seq[String] = Seq.empty) {
+  def json: JsValue = Json.obj("app_ref" -> appRef, "tools" -> tools)
+}
+
+object McpAppBinding {
+  val format = new Format[McpAppBinding] {
+    override def writes(o: McpAppBinding): JsValue = o.json
+    override def reads(json: JsValue): JsResult[McpAppBinding] = Try {
+      McpAppBinding(
+        appRef = json.select("app_ref").asString,
+        tools = json.select("tools").asOpt[Seq[String]].getOrElse(Seq.empty).map(_.trim).filter(_.nonEmpty).distinct,
+      )
+    } match {
+      case Failure(e) => JsError(e.getMessage)
+      case Success(v) => JsSuccess(v)
+    }
+  }
+}
+
 case class McpProxyEndpointConfig(
   serverRef: Option[String] = None,
   name: Option[String],
@@ -739,6 +811,29 @@ case class McpProxyEndpointConfig(
   protocolVersion: Option[String] = None,
   // 2026-07-28 only: `ttlMs` caching hint returned on cacheable results (discover, lists, resources/read).
   cacheTtlMs: Option[Long] = None,
+  // what `initialize` (and `server/discover`) tells a client about using this server (the MCP `instructions` a
+  // host gives its model). None: no instructions, as before.
+  instructions: Option[String] = None,
+  // connector id -> how its tools are exposed (prefix, names, selection). Empty: tools are exposed as listed.
+  connectorOptions: Map[String, McpConnectorExposure] = Map.empty,
+  // local functions answer a json object as `structuredContent` too, and a failure as `isError`. Off: text only.
+  structuredResults: Boolean = false,
+  // the resources of the http connectors are relayed as their server answers them (`_meta`, annotations, title…),
+  // as their tools already are. Off: through the langchain4j client, as before.
+  resourcesPassthrough: Boolean = false,
+  // the arguments and the result of each call are kept for the audit trail (an `McpPayloadAudit` event, redacted
+  // like the call when the zero-trust redaction is on). Off: only what the call was, as before.
+  capturePayloads: Boolean = false,
+  // the MCP Apps the server serves, and the tools bound to them. Empty: no app, as before.
+  appBindings: Seq[McpAppBinding] = Seq.empty,
+  // what ChatGPT reads to publish the server in its app directory: each tool says how it is authenticated
+  // (`securitySchemes`, and its `_meta` mirror), the tools needing scopes are listed to every caller, and a call
+  // without them answers the OAuth challenge that makes ChatGPT ask the user to link their account
+  // (`_meta["mcp/www_authenticate"]`). Off: tools are listed and refused by scopes as before.
+  chatgptCompat: Boolean = false,
+  // on a server enforcing OAuth2, the tools (names or patterns) anyone can call without signing in: a call without a
+  // token is let through and only gets these (ChatGPT: a "mixed" app). Empty: every call needs a token, as before.
+  publicTools: Seq[String] = Seq.empty,
 ) extends NgPluginConfig {
   def json: JsValue = McpProxyEndpointConfig.format.writes(this)
   def exposedProtocolVersion: String = protocolVersion.filter(McpProtocol.ExposableVersions.contains).getOrElse(McpProtocol.DefaultExposedVersion)
@@ -788,7 +883,77 @@ case class McpProxyEndpointConfig(
     zeroTrust = zeroTrust.merge(o.zeroTrust),
     protocolVersion = o.protocolVersion.orElse(protocolVersion),
     cacheTtlMs = o.cacheTtlMs.orElse(cacheTtlMs),
+    instructions = o.instructions.orElse(instructions),
+    connectorOptions = connectorOptions ++ o.connectorOptions,
+    structuredResults = structuredResults || o.structuredResults,
+    resourcesPassthrough = resourcesPassthrough || o.resourcesPassthrough,
+    capturePayloads = capturePayloads || o.capturePayloads,
+    appBindings = if (o.appBindings.nonEmpty) o.appBindings else appBindings,
+    chatgptCompat = chatgptCompat || o.chatgptCompat,
+    publicTools = if (o.publicTools.nonEmpty) o.publicTools else publicTools,
   )
+
+  def hybrid: Boolean = enforceOAuth && publicTools.nonEmpty
+  def isPublicTool(name: String): Boolean = publicTools.exists(p => p == name || Try(otoroshi.utils.RegexPool.regex(p).matches(name)).getOrElse(false))
+  // a caller of a hybrid server that did not sign in
+  def anonymous(attrs: TypedMap): Boolean = hybrid && attrs.get(McpOAuthFilterUtils.McpUserAuthTokenKey).isEmpty
+  // whether a caller can call a tool: its scopes, or, signed out of a hybrid server, the tool being open
+  def toolAllowedFor(name: String, attrs: TypedMap): Boolean =
+    if (anonymous(attrs)) isPublicTool(name) else toolAllowedForScopes(name, grantedScopes(attrs))
+
+  // the scopes a tool needs: its own entry, or the "*" default
+  def requiredScopes(toolName: String): Seq[String] = toolScopes.getOrElse(toolName, toolScopes.getOrElse("*", Seq.empty))
+
+  // how a tool is authenticated, the way ChatGPT reads it
+  def withSecuritySchemes(tool: JsObject): JsObject = {
+    if (!chatgptCompat) tool
+    else {
+      val name = (tool \ "name").asOpt[String].getOrElse("")
+      val oauth = Json.obj("type" -> "oauth2", "scopes" -> requiredScopes(name))
+      val schemes =
+        if (!enforceOAuth) Json.arr(Json.obj("type" -> "noauth"))
+        else if (hybrid && isPublicTool(name)) Json.arr(Json.obj("type" -> "noauth"), oauth)
+        else Json.arr(oauth)
+      tool ++ Json.obj("securitySchemes" -> schemes, "_meta" -> ((tool \ "_meta").asOpt[JsObject].getOrElse(Json.obj()) ++ Json.obj("securitySchemes" -> schemes)))
+    }
+  }
+
+  // the answer to a call missing scopes, for ChatGPT: a tool error carrying the OAuth challenge of the server
+  def insufficientScope(toolName: String, signedIn: Boolean = true): JsObject = {
+    val scopes = requiredScopes(toolName)
+    val challenge = Seq(
+      authPrmUrl.filter(_.nonEmpty).map(u => s"resource_metadata=\"$u\""),
+      Option.when(signedIn)("error=\"insufficient_scope\""),
+      Option.when(scopes.nonEmpty)(s"scope=\"${scopes.mkString(" ")}\""),
+      Some(if (signedIn) s"error_description=\"the tool '$toolName' needs the scopes ${scopes.mkString(", ")}\"" else s"error_description=\"the tool '$toolName' needs a signed in user\""),
+    ).flatten.mkString("Bearer ", ", ", "")
+    Json.obj(
+      "isError" -> true,
+      "content" -> Json.arr(Json.obj("type" -> "text", "text" -> (if (signedIn) s"The tool '$toolName' needs more access: link your account again to grant ${scopes.mkString(", ")}." else s"The tool '$toolName' needs you to sign in: link your account."))),
+      "_meta" -> Json.obj("mcp/www_authenticate" -> Json.arr(challenge)),
+    )
+  }
+
+  // the apps the server serves, the ones that still exist
+  def apps(using env: Env): Seq[McpApp] = {
+    if (appBindings.isEmpty) Seq.empty
+    else {
+      val states = env.adminExtensions.extension[AiExtension].get.states
+      appBindings.flatMap(b => states.mcpApp(b.appRef)).distinctBy(_.id)
+    }
+  }
+
+  // a tool (as exposed) bound to an app carries its `ui://` uri in its `_meta`
+  def withAppMeta(tool: JsObject)(using env: Env): JsObject = {
+    if (appBindings.isEmpty) tool
+    else {
+      val name = (tool \ "name").asOpt[String].getOrElse("")
+      appBindings.find(_.tools.contains(name)).flatMap(b => env.adminExtensions.extension[AiExtension].get.states.mcpApp(b.appRef)) match {
+        case None => tool
+        case Some(app) => tool ++ Json.obj("_meta" -> (tool \ "_meta").asOpt[JsObject].getOrElse(Json.obj()).deepMerge(app.toolMeta))
+      }
+    }
+  }
 
   // When `serverRef` points to an existing McpVirtualServer, start from its config and overlay these inline
   // overrides. Otherwise return this config unchanged (full backward compatibility for ref-less routes).
@@ -810,6 +975,16 @@ case class McpProxyEndpointConfig(
   def matchesFunction(name: String): Boolean = matchesByName(name, includeFunctions, excludeFunctions)
   // scope→tool authorization: the tool's required scopes (its own entry, or the "*" default) must all be
   // present in the caller's granted scopes. No entry (and no "*") => the tool is open.
+  // the scopes `toolScopes` are checked against: the ones of the OAuth token of the caller, else the ones its api key
+  // carries in its `mcp_scopes` metadata (comma or space separated). A key without that metadata grants none, as
+  // before.
+  def grantedScopes(attrs: TypedMap): Set[String] =
+    attrs.get(McpOAuthFilterUtils.McpGrantedScopesKey).getOrElse {
+      attrs.get(otoroshi.plugins.Keys.ApiKeyKey).flatMap(_.metadata.get("mcp_scopes"))
+        .map(_.split("[,\\s]+").map(_.trim).filter(_.nonEmpty).toSet)
+        .getOrElse(Set.empty[String])
+    }
+
   def toolAllowedForScopes(toolName: String, granted: Set[String]): Boolean = {
     val required = toolScopes.getOrElse(toolName, toolScopes.getOrElse("*", Seq.empty))
     required.forall(granted.contains)
@@ -864,9 +1039,12 @@ case class McpProxyEndpointConfig(
     } yield {
       var caps: JsObject = Json.obj()
       if (hasLocalFunctions || hasTools) caps = caps ++ Json.obj("tools" -> Json.obj())
-      if (hasResources || hasTemplates || resources.nonEmpty) caps = caps ++ Json.obj("resources" -> Json.obj())
+      val hasApps = apps.nonEmpty
+      if (hasResources || hasTemplates || resources.nonEmpty || hasApps) caps = caps ++ Json.obj("resources" -> Json.obj())
       if (hasPrompts || prompts.nonEmpty) caps = caps ++ Json.obj("prompts" -> Json.obj())
       if (includeLogging)                caps = caps ++ Json.obj("logging" -> Json.obj())
+      // the MCP Apps extension, only when the server serves an app
+      if (hasApps) caps = caps ++ Json.obj("extensions" -> Json.obj(McpApp.ExtensionId -> Json.obj("mimeTypes" -> Json.arr(McpApp.MimeType))))
       caps
     }
   }
@@ -1174,7 +1352,17 @@ object McpProxyEndpointConfig {
       "zero_trust" -> o.zeroTrust.json,
       "protocol_version" -> o.protocolVersion.map(_.json).getOrElse(JsNull).asValue,
       "cache_ttl_ms" -> o.cacheTtlMs.map(v => JsNumber(BigDecimal(v))).getOrElse(JsNull).asValue,
-    )
+    ) ++ JsObject(Seq(
+      // written only when set: a config without them gives the same json as before they existed
+      o.instructions.map(i => "instructions" -> JsString(i)),
+      Option.when(o.connectorOptions.nonEmpty)("connector_options" -> JsObject(o.connectorOptions.toSeq.map { case (k, v) => (k, v.json) })),
+      Option.when(o.structuredResults)("structured_results" -> JsBoolean(true)),
+      Option.when(o.resourcesPassthrough)("resources_passthrough" -> JsBoolean(true)),
+      Option.when(o.capturePayloads)("capture_payloads" -> JsBoolean(true)),
+      Option.when(o.appBindings.nonEmpty)("app_bindings" -> JsArray(o.appBindings.map(_.json))),
+      Option.when(o.chatgptCompat)("chatgpt_compat" -> JsBoolean(true)),
+      Option.when(o.publicTools.nonEmpty)("public_tools" -> JsArray(o.publicTools.map(JsString.apply))),
+    ).flatten)
     override def reads(json: JsValue): JsResult[McpProxyEndpointConfig] = Try {
       val singleRef = json.select("ref").asOpt[String].map(r => Seq(r)).getOrElse(Seq.empty)
       val refs = json.select("refs").asOpt[Seq[String]].getOrElse(Seq.empty)
@@ -1218,6 +1406,16 @@ object McpProxyEndpointConfig {
         zeroTrust = json.select("zero_trust").asOpt(using McpZeroTrustConfig.format).getOrElse(McpZeroTrustConfig.empty),
         protocolVersion = json.select("protocol_version").asOptString.map(_.trim).filter(McpProtocol.ExposableVersions.contains),
         cacheTtlMs = json.select("cache_ttl_ms").asOpt[Long].filter(_ >= 0L),
+        instructions = json.select("instructions").asOptString.filter(_.trim.nonEmpty),
+        connectorOptions = json.select("connector_options").asOpt[JsObject].map(_.value.toMap.flatMap { case (k, v) =>
+          McpConnectorExposure.format.reads(v).asOpt.map(k -> _)
+        }).getOrElse(Map.empty),
+        structuredResults = json.select("structured_results").asOptBoolean.getOrElse(false),
+        resourcesPassthrough = json.select("resources_passthrough").asOptBoolean.getOrElse(false),
+        capturePayloads = json.select("capture_payloads").asOptBoolean.getOrElse(false),
+        appBindings = json.select("app_bindings").asOpt[Seq[JsValue]].getOrElse(Seq.empty).flatMap(v => McpAppBinding.format.reads(v).asOpt),
+        chatgptCompat = json.select("chatgpt_compat").asOptBoolean.getOrElse(false),
+        publicTools = json.select("public_tools").asOpt[Seq[String]].getOrElse(Seq.empty).map(_.trim).filter(_.nonEmpty),
       )
     } match {
       case Failure(exception) => JsError(exception.getMessage)
@@ -1251,6 +1449,69 @@ object McpAuditHelper {
     env.metrics.timerUpdate(s"mcp.server.$m.duration", durationMs, java.util.concurrent.TimeUnit.MILLISECONDS)
   }
 
+  // the name a caller of the gateway gives itself when it is not an MCP client (the playground of MCP Studio…)
+  val ClientNameKey: TypedKey[String] = TypedKey[String]("cloud-apim.ai-gateway.mcp.client-name")
+
+  private def jwtClaims(token: String): Option[JsObject] = Try {
+    val parts = token.split("\\.")
+    if (parts.length < 2) None
+    else Some(Json.parse(java.util.Base64.getUrlDecoder.decode(parts(1))).as[JsObject])
+  }.toOption.flatten
+
+  /**
+   * Who made a call, as far as the gateway can tell: the MCP client (the `clientInfo` it gives on `initialize` or in the
+   * `_meta` of a 2026-07-28 request, else its user agent), the subject and the OAuth client of its token, the scopes it
+   * was granted, and what the client says of the call (`ClientHints`: ChatGPT names its end user and its conversation).
+   * Only what is known: an empty object for a call that says nothing of itself.
+   */
+  def identityOf(message: JsValue, attrs: TypedMap): JsObject = {
+    val params = (message \ "params").asOpt[JsObject].getOrElse(Json.obj())
+    val hints = ClientHints.of(params, attrs.get(otoroshi.plugins.Keys.RequestKey))
+    val clientInfo = (params \ "_meta" \ "io.modelcontextprotocol/clientInfo").asOpt[JsObject].orElse((params \ "clientInfo").asOpt[JsObject])
+    val userAgent = attrs.get(otoroshi.plugins.Keys.RequestKey).flatMap(_.headers.get("User-Agent")).map(_.take(300))
+    val claims = attrs.get(McpOAuthFilterUtils.McpUserAuthTokenKey).flatMap(jwtClaims)
+    val name = attrs.get(ClientNameKey)
+      .orElse(clientInfo.flatMap(c => (c \ "name").asOpt[String]))
+      .orElse(userAgent.map(McpClients.fromUserAgent))
+    JsObject(Seq(
+      name.map(n => "client_name" -> JsString(n)),
+      clientInfo.flatMap(c => (c \ "version").asOpt[String]).map(v => "client_version" -> JsString(v)),
+      userAgent.map(ua => "user_agent" -> JsString(ua)),
+      claims.flatMap(c => (c \ "sub").asOpt[String]).map(v => "subject" -> JsString(v)),
+      claims.flatMap(c => (c \ "azp").asOpt[String].orElse((c \ "client_id").asOpt[String])).map(v => "oauth_client_id" -> JsString(v)),
+      attrs.get(McpOAuthFilterUtils.McpGrantedScopesKey).filter(_.nonEmpty).map(s => "granted_scopes" -> JsArray(s.toSeq.sorted.map(JsString.apply))),
+    ).flatten) ++ hints
+  }
+
+  // the address of the client, as the gateway reads it (its trusted proxies and X-Forwarded-For)
+  def clientIpOf(attrs: TypedMap)(using env: Env): JsObject =
+    attrs.get(otoroshi.plugins.Keys.RequestKey).map(r => Json.obj("client_ip" -> r.theIpAddress)).getOrElse(Json.obj())
+
+  /**
+   * The arguments and the result of a call, for the audit trail of a server that keeps them (`capture_payloads`): an
+   * event of its own, so the calls table keeps only what a call was.
+   */
+  def emitPayload(method: String, requestPayload: JsValue, response: JsValue, duration: Long, error: Option[String], config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env): Unit = {
+    val z = config.zeroTrust
+    val arguments = (requestPayload \ "params" \ "arguments").asOpt[JsValue].orElse((requestPayload \ "params").asOpt[JsValue]).getOrElse(JsNull)
+    val redacted = if (z.redactArguments && z.redactionActive) McpRedaction.redactJson(arguments, z) else arguments
+    AuditEvent.generic("McpPayloadAudit") {
+      Json.obj(
+        "request_id" -> attrs.get(otoroshi.plugins.Keys.SnowFlakeKey).map(JsString.apply).getOrElse(JsNull).asValue,
+        "mcp_method" -> method,
+        "mcp_target" -> (requestPayload \ "params" \ "name").asOpt[String].orElse((requestPayload \ "params" \ "uri").asOpt[String]).map(JsString.apply).getOrElse(JsNull).asValue,
+        "arguments" -> redacted,
+        "result" -> (response \ "result").asOpt[JsValue].getOrElse(JsNull).asValue,
+        "rpc_error" -> (response \ "error").asOpt[JsValue].getOrElse(JsNull).asValue,
+        "duration" -> duration,
+        "status" -> (if (error.isEmpty) "success" else "error"),
+        "user" -> attrs.get(otoroshi.plugins.Keys.UserKey).map(_.json).getOrElse(JsNull).asValue,
+        "apikey" -> attrs.get(otoroshi.plugins.Keys.ApiKeyKey).map(_.json).getOrElse(JsNull).asValue,
+        "route" -> attrs.get(otoroshi.next.plugins.Keys.RouteKey).map(_.json).getOrElse(JsNull).asValue,
+      ) ++ identityOf(requestPayload, attrs) ++ clientIpOf(attrs)
+    }.toAnalytics()
+  }
+
   def emit(
     method: String,
     id: JsValue,
@@ -1261,6 +1522,8 @@ object McpAuditHelper {
     attrs: TypedMap,
     response: JsValue = JsNull,
     protocolVersion: Option[String] = None,
+    // fields added to the event (the identity of the caller, see `identityOf`), none by default
+    extra: JsObject = Json.obj(),
   )(using env: Env): Unit = {
     val user = attrs.get(otoroshi.plugins.Keys.UserKey)
     val apikey = attrs.get(otoroshi.plugins.Keys.ApiKeyKey)
@@ -1283,8 +1546,100 @@ object McpAuditHelper {
         "user" -> user.map(_.json).getOrElse(JsNull).asValue,
         "apikey" -> apikey.map(_.json).getOrElse(JsNull).asValue,
         "route" -> route.map(_.json).getOrElse(JsNull).asValue,
-      )
+      ) ++ extra
     }.toAnalytics()
+  }
+}
+
+/**
+ * What a client says of a call in its `_meta`, beside who it is. ChatGPT (OpenAI Apps SDK) sends on its tool calls the
+ * anonymized id of its end user (`openai/subject`), of its conversation (`openai/session`) and of the organization
+ * (`openai/organization`), and its locale (`openai/locale`, `webplus/i18n` for its older clients): kept as
+ * `client_subject`, `client_session`, `client_organization` and `client_locale`. They are hints, never an identity
+ * the gateway trusts. The location it also sends (`openai/userLocation`) is not kept.
+ */
+object ClientHints {
+
+  // the hints of the call at hand, read once by the endpoint serving it (what the connectors forward)
+  val Key: TypedKey[JsObject] = TypedKey[JsObject]("cloud-apim.ai-gateway.mcp.ClientHints")
+
+  // field -> the `_meta` keys and the request headers that carry it, in this order
+  private val Keys: Seq[(String, Seq[String], Seq[String])] = Seq(
+    ("client_subject", Seq("openai/subject"), Seq("x-openai-subject", "x-subject-id")),
+    ("client_session", Seq("openai/session"), Seq("x-openai-session", "x-session-id")),
+    ("client_organization", Seq("openai/organization"), Seq("x-openai-organization")),
+    ("client_locale", Seq("openai/locale", "webplus/i18n"), Seq.empty),
+    ("client_request_id", Seq.empty, Seq("x-request-id")),
+  )
+
+  def of(params: JsObject, request: Option[play.api.mvc.RequestHeader] = None): JsObject = {
+    val meta = (params \ "_meta").asOpt[JsObject].getOrElse(Json.obj())
+    JsObject(Keys.flatMap { case (field, metaKeys, headers) =>
+      (metaKeys.view.flatMap(k => (meta \ k).asOpt[String]) ++ headers.view.flatMap(h => request.flatMap(_.headers.get(h))))
+        .map(_.trim).find(_.nonEmpty).map(v => field -> JsString(v.take(256)))
+    })
+  }
+
+  // the hints of the current call: the ones the endpoint read, else the ones of the request headers
+  def current(attrs: TypedMap): JsObject = attrs.get(Key).getOrElse(of(Json.obj(), attrs.get(otoroshi.plugins.Keys.RequestKey)))
+
+  /**
+   * What a connector that forwards the hints (`forward_client_hints`) adds to its calls: the headers an MCP server
+   * behind the gateway reads them from (`x-openai-subject`, `x-openai-session`, `x-openai-organization`), and the
+   * request id, the one of the client or else the one of the gateway, so both audit trails meet.
+   */
+  def upstreamHeaders(attrs: TypedMap): Map[String, String] = {
+    val hints = current(attrs)
+    def h(field: String) = (hints \ field).asOpt[String]
+    Seq(
+      h("client_subject").map("x-openai-subject" -> _),
+      h("client_session").map("x-openai-session" -> _),
+      h("client_organization").map("x-openai-organization" -> _),
+      h("client_request_id").orElse(attrs.get(otoroshi.plugins.Keys.SnowFlakeKey)).map("x-request-id" -> _),
+    ).flatten.toMap
+  }
+
+  // and what it adds to the `_meta` of a forwarded `tools/call`, the way ChatGPT sends them
+  def upstreamMeta(attrs: TypedMap): JsObject = {
+    val hints = current(attrs)
+    JsObject(Seq("client_subject" -> "openai/subject", "client_session" -> "openai/session", "client_organization" -> "openai/organization", "client_locale" -> "openai/locale")
+      .flatMap { case (field, key) => (hints \ field).asOpt[String].map(v => key -> JsString(v)) })
+  }
+}
+
+/**
+ * An url written for every host a server answers on: `{scheme}` and `{host}` are those of the request (a server with
+ * several addresses gives each its own protected resource). An url without them is used as it is.
+ */
+object McpHostTemplate {
+  def resolve(template: String, scheme: String, host: String): String =
+    if (!template.contains("{host}") && !template.contains("{scheme}")) template
+    else template.replace("{scheme}", scheme).replace("{host}", host)
+}
+
+/** The usual MCP clients, told by their user agent when they do not say who they are */
+object McpClients {
+  private val known: Seq[(String, String)] = Seq(
+    "claude-code" -> "Claude Code",
+    "claude-user" -> "Claude",
+    "claude" -> "Claude",
+    "anthropic" -> "Claude",
+    "openai-mcp" -> "ChatGPT",
+    "chatgpt" -> "ChatGPT",
+    "openai" -> "OpenAI",
+    "cursor" -> "Cursor",
+    "visual studio code" -> "VS Code",
+    "vscode" -> "VS Code",
+    "windsurf" -> "Windsurf",
+    "mcp-inspector" -> "MCP Inspector",
+    "inspector" -> "MCP Inspector",
+    "mistral" -> "Le Chat",
+    "goose" -> "Goose",
+    "gemini" -> "Gemini",
+  )
+  def fromUserAgent(ua: String): String = {
+    val lower = ua.toLowerCase
+    known.collectFirst { case (k, v) if lower.contains(k) => v }.getOrElse(ua.split("[ /;(]").headOption.filter(_.nonEmpty).getOrElse("unknown"))
   }
 }
 
@@ -1475,21 +1830,27 @@ object McpProxyLogic {
         wf.meta.map(v => Json.obj("_meta" -> v)).getOrElse(Json.obj())
     }
     Future.sequence(mcpConnectors.map { c =>
-      if (c.isRawHttpTransport) {
+      val listed = if (c.isRawHttpTransport) {
         c.rawListTools(attrs).map(_.map(_.asInstanceOf[JsValue])).recoverWith { case _ => c.listTools(attrs).map(_.map(McpSupport.toolSpecToJson)) }
       } else {
         c.listTools(attrs).map(_.map(McpSupport.toolSpecToJson))
       }
+      // the prefix, the names and the selection the server gives the tools of this connector, if any
+      config.connectorOptions.get(c.id) match {
+        case None           => listed
+        case Some(exposure) => listed.map(exposure.expose)
+      }
     }).flatMap { perConnector =>
-      val granted = attrs.get(McpOAuthFilterUtils.McpGrantedScopesKey).getOrElse(Set.empty[String])
+      val granted = config.grantedScopes(attrs)
+      // for ChatGPT, every tool is listed with the scopes it needs: calling one without them asks for them
       val afterScope = (localThunks ++ perConnector.flatten).filter {
-        case o: JsObject => config.toolAllowedForScopes((o \ "name").asOpt[String].getOrElse(""), granted)
+        case o: JsObject => config.chatgptCompat || config.toolAllowedFor((o \ "name").asOpt[String].getOrElse(""), attrs)
         case _           => true
       }
       // Zero-Trust: anti-rug-pull pinning + description guardrail scan, before overlays are applied.
       applyZeroTrustToList(config, afterScope, attrs).map { kept =>
         kept.map {
-          case o: JsObject => config.overlays.applyTool(o)
+          case o: JsObject => config.withSecuritySchemes(config.withAppMeta(config.overlays.applyTool(o)))
           case other       => other
         }
       }
@@ -1627,8 +1988,9 @@ object McpProxyLogic {
   // → per-tool result cache (wrapping execution + result scan + result redaction).
   def callTool(config: McpProxyEndpointConfig, name: String, arguments: JsObject, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Either[String, JsObject]] = {
     val z = config.zeroTrust
-    val granted = attrs.get(McpOAuthFilterUtils.McpGrantedScopesKey).getOrElse(Set.empty[String])
-    if (!config.toolAllowedForScopes(name, granted)) Future.successful(Left(name))
+    val granted = config.grantedScopes(attrs)
+    if (!config.toolAllowedFor(name, attrs)) Future.successful(if (config.chatgptCompat) Right(config.copy(authPrmUrl = config.authPrmUrl.map(u =>
+      attrs.get(otoroshi.plugins.Keys.RequestKey).map(r => McpHostTemplate.resolve(u, r.theProtocol, r.theHost)).getOrElse(u))).insufficientScope(name, signedIn = !config.anonymous(attrs))) else Left(name))
     else pinningCallCheck(config, name, attrs).flatMap {
       case Some(deny) => Future.successful(Left(deny))
       case None =>
@@ -1640,21 +2002,62 @@ object McpProxyLogic {
     }
   }
 
+  // The answer of a local function with `structuredResults`: its text, the json object it answered as
+  // `structuredContent`, and `isError` when it failed (no response, or a status of 400 or more)
+  private def structuredPayload(res: com.cloud.apim.otoroshi.extensions.aigateway.entities.LlmToolFunctionResult): JsObject = {
+    val structured = Try(Json.parse(res.text)).toOption.collect { case o: JsObject => o }
+    textPayload(res.text) ++
+      structured.map(o => Json.obj("structuredContent" -> o)).getOrElse(Json.obj()) ++
+      (if (res.isError) Json.obj("isError" -> true) else Json.obj())
+  }
+
+  // calls `upstream` on the connector that serves it
+  private def callOnConnector(c: McpConnector, upstream: String, arguments: JsObject, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Either[String, JsObject]] = {
+    if (c.isRawHttpTransport) {
+      c.rawCallTool(upstream, arguments.stringify, attrs).map(Right(_)).recoverWith { case _ =>
+        c.call(upstream, arguments.stringify, attrs).map(res => Right(textPayload(res)))
+      }
+    } else {
+      c.call(upstream, arguments.stringify, attrs).map(res => Right(textPayload(res)))
+    }
+  }
+
+  // With exposure options, an exposed name is resolved to its connector and its upstream name, the first connector
+  // exposing it winning (as the first connector listing a name always did)
+  private def resolveExposedTool(config: McpProxyEndpointConfig, connectors: Seq[McpConnector], name: String, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Option[(McpConnector, String)]] = {
+    connectors.foldLeft(Future.successful(Option.empty[(McpConnector, String)])) { (acc, c) =>
+      acc.flatMap {
+        case found @ Some(_) => Future.successful(found)
+        case None =>
+          c.listTools(attrs).map(_.map(_.name())).recover { case _ => Seq.empty[String] }.map { upstreams =>
+            config.connectorOptions.get(c.id) match {
+              case None           => upstreams.find(_ == name).map(u => (c, u))
+              case Some(exposure) => exposure.upstreamOf(name, upstreams).map(u => (c, u))
+            }
+          }
+      }
+    }
+  }
+
   private def callToolInternal(config: McpProxyEndpointConfig, name: String, arguments: JsObject, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Either[String, JsObject]] = {
     val ext = env.adminExtensions.extension[AiExtension].get
     val functions = config.functionRefs.flatMap(r => ext.states.toolFunction(r))
     val functionsMap = functions.map(f => (f.name, f)).toMap
     functionsMap.get(name) match {
+      case Some(function) if config.structuredResults => function.callDetailed(arguments.stringify, attrs).map(res => Right(structuredPayload(res)))
       case Some(function) => function.call(arguments.stringify, attrs).map(res => Right(textPayload(res)))
       case None =>
         val mcpConnectors = toolConnectors(config)
-        mcpConnectors.find(c => c.listToolsBlocking(attrs).exists(_.name() == name)) match {
-          case None => Future.successful(Left(name))
-          case Some(c) if c.isRawHttpTransport =>
-            c.rawCallTool(name, arguments.stringify, attrs).map(Right(_)).recoverWith { case _ =>
-              c.call(name, arguments.stringify, attrs).map(res => Right(textPayload(res)))
-            }
-          case Some(c) => c.call(name, arguments.stringify, attrs).map(res => Right(textPayload(res)))
+        if (config.connectorOptions.nonEmpty && !config.exposeAsMeta) {
+          resolveExposedTool(config, mcpConnectors, name, attrs).flatMap {
+            case None                  => Future.successful(Left(name))
+            case Some((c, upstream))   => callOnConnector(c, upstream, arguments, attrs)
+          }
+        } else {
+          mcpConnectors.find(c => c.listToolsBlocking(attrs).exists(_.name() == name)) match {
+            case None => Future.successful(Left(name))
+            case Some(c) => callOnConnector(c, name, arguments, attrs)
+          }
         }
     }
   }
@@ -1665,10 +2068,13 @@ object McpProxyLogic {
     val mcpConnectors = config.mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(config.applyFiltersTo)
     val staticJson: Seq[JsValue] = config.resources.filter(r => config.matchesResource(r.name)).map(_.listJson)
     // recover per connector: a connector that doesn't support resources/list (-32601) must not break the aggregate
-    Future.sequence(mcpConnectors.map(c => c.listResources(attrs).recover { case _ => Nil })).map(perConnector => (staticJson ++ perConnector.flatten.map(McpSupport.resourceToJson)).map {
+    Future.sequence(mcpConnectors.map { c =>
+      if (config.resourcesPassthrough && c.isRawHttpTransport) c.rawListResources(attrs).recover { case _ => Nil }
+      else c.listResources(attrs).recover { case _ => Nil }.map(_.map(McpSupport.resourceToJson))
+    }).map(perConnector => (staticJson ++ perConnector.flatten).map {
       case o: JsObject => config.overlays.applyResource(o)
       case other => other
-    })
+    } ++ config.apps.map(_.listJson))
   }
 
   // Reads a resource by uri. Managed (static) resources take precedence; otherwise it falls back to the
@@ -1676,10 +2082,13 @@ object McpProxyLogic {
   def readResource(config: McpProxyEndpointConfig, uri: String, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsObject]] = {
     config.resources.find(_.uri == uri) match {
       case Some(res) => res.read(attrs, config.resourceFetchAllowedHosts, config.emitAuditEvents).map(Seq(_))
+      case None if config.appBindings.nonEmpty && config.apps.exists(_.uri == uri) =>
+        Future.successful(config.apps.find(_.uri == uri).map(_.contentsJson).toSeq)
       case None =>
         val ext = env.adminExtensions.extension[AiExtension].get
         val mcpConnectors = config.mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(config.applyFiltersTo)
-        Future.sequence(mcpConnectors.map(c => c.listResources(attrs).recover { case _ => Nil }.map(resources => (c, resources)))).flatMap { connectorsWithResources =>
+        if (config.resourcesPassthrough) readResourcePassthrough(mcpConnectors, uri, attrs)
+        else Future.sequence(mcpConnectors.map(c => c.listResources(attrs).recover { case _ => Nil }.map(resources => (c, resources)))).flatMap { connectorsWithResources =>
           val matchingConnectors = connectorsWithResources.collect {
             case (connector, resources) if resources.exists(_.uri() == uri) => connector
           }
@@ -1690,12 +2099,37 @@ object McpProxyLogic {
     }
   }
 
+  // `resources/read` with `resourcesPassthrough`: the http connectors answer as their server does (with the `_meta`
+  // of the contents), the others through langchain4j, as before. The first connector listing the uri answers.
+  private def readResourcePassthrough(connectors: Seq[McpConnector], uri: String, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsObject]] = {
+    connectors.foldLeft(Future.successful(Option.empty[Seq[JsObject]])) { (acc, c) =>
+      acc.flatMap {
+        case found @ Some(_) => Future.successful(found)
+        case None =>
+          if (c.isRawHttpTransport) {
+            c.rawListResources(attrs).recover { case _ => Nil }.flatMap { resources =>
+              if (resources.exists(r => (r \ "uri").asOpt[String].contains(uri))) c.rawReadResource(uri, attrs)
+              else Future.successful(None)
+            }
+          } else {
+            c.listResources(attrs).recover { case _ => Nil }.flatMap { resources =>
+              if (resources.exists(_.uri() == uri)) c.readResource(uri, attrs).map(_.map(_.contents().asScala.toSeq.map(McpSupport.resourceContentsToJson)))
+              else Future.successful(None)
+            }
+          }
+      }
+    }.map(_.getOrElse(Seq.empty))
+  }
+
   // Full "resourceTemplates" array: every connector's resource templates (no managed templates), overlaid.
   def templatesList(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsValue]] = {
     val ext = env.adminExtensions.extension[AiExtension].get
     val mcpConnectors = config.mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(config.applyFiltersTo)
     // recover per connector: a connector that doesn't support resources/templates/list (-32601) must not break the aggregate
-    Future.sequence(mcpConnectors.map(c => c.listResourceTemplates(attrs).recover { case _ => Nil })).map(perConnector => perConnector.flatten.map(McpSupport.resourceTemplateToJson).map(config.overlays.applyResourceTemplate).map(_.asInstanceOf[JsValue]))
+    Future.sequence(mcpConnectors.map { c =>
+      if (config.resourcesPassthrough && c.isRawHttpTransport) c.rawListResourceTemplates(attrs).recover { case _ => Nil }
+      else c.listResourceTemplates(attrs).recover { case _ => Nil }.map(_.map(McpSupport.resourceTemplateToJson))
+    }).map(perConnector => perConnector.flatten.map(config.overlays.applyResourceTemplate).map(_.asInstanceOf[JsValue]))
   }
 
   // Full "prompts" array: this server's managed (static) prompts + every connector's prompts.
@@ -1842,7 +2276,7 @@ class McpSseEndpoint extends NgBackendCall with NgAccessValidator {
           config.name.getOrElse("otoroshi-sse-endpoint").json,
           "version" -> config.version.getOrElse("1.0.0").json,
         ),
-      )
+      ) ++ config.instructions.map(i => Json.obj("instructions" -> i)).getOrElse(Json.obj())
       session.send(id, response)
       jsonRpcResponse(id, response)
     }
@@ -2128,7 +2562,7 @@ class McpActor(out: ActorRef, config: McpProxyEndpointConfig, env: Env, attrs: T
           "name" -> config.name.getOrElse("otoroshi-ws-endpoint").json,
           "version" -> config.version.getOrElse("1.0.0").json,
         ),
-      )
+      ) ++ config.instructions.map(i => Json.obj("instructions" -> i)).getOrElse(Json.obj())
       jsonRpcResponse(id, response)
     }
   }
@@ -2432,7 +2866,8 @@ class McpProtectedResourceMetadata extends NgBackendCall {
           case Some(m) =>
             m match {
               case oidcModule: OAuth2ModuleConfig => {
-                val resource = config.resource.getOrElse(s"${ctx.rawRequest.theProtocol}://${ctx.rawRequest.theHost}")
+                val resource = config.resource.map(McpHostTemplate.resolve(_, ctx.rawRequest.theProtocol, ctx.rawRequest.theHost))
+                  .getOrElse(s"${ctx.rawRequest.theProtocol}://${ctx.rawRequest.theHost}")
                 val authorizationServer = oidcModule
                     .oidConfig
                     .filter(_.trim.nonEmpty)

@@ -553,7 +553,7 @@ class AzureOpenAiChatClient(api: AzureOpenAiApi, options: AzureOpenAiChatClientO
 
   override def call(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     val obody = originalBody.asObject - "messages" - "provider"
-    val mergedOptions = AzureOpenAiApi.withTokenLimit(api.version, withModelForV1(if (options.allowConfigOverride) options.jsonForCall.deepMerge(obody) else options.jsonForCall))
+    val mergedOptions = AzureOpenAiApi.withTokenLimit(api.version, withModelForV1(ClientTools.merged(options.jsonForCall, obody, options.allowConfigOverride, attrs)))
     val finalModel = mergedOptions.select("model").asOptString.orElse(computeModel(mergedOptions)).getOrElse("--")
     val startTime = System.currentTimeMillis()
     val hasToolsInRequest = obody.select("tools").asOpt[JsArray].exists(_.value.nonEmpty)
@@ -612,7 +612,7 @@ class AzureOpenAiChatClient(api: AzureOpenAiApi, options: AzureOpenAiChatClientO
 
   override def stream(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
     val obody = originalBody.asObject - "messages" - "provider"
-    val mergedOptions = AzureOpenAiApi.withTokenLimit(api.version, withModelForV1(if (options.allowConfigOverride) options.jsonForCall.deepMerge(obody) else options.jsonForCall))
+    val mergedOptions = AzureOpenAiApi.withTokenLimit(api.version, withModelForV1(ClientTools.merged(options.jsonForCall, obody, options.allowConfigOverride, attrs)))
     val finalModel = mergedOptions.select("model").asOptString.orElse(computeModel(mergedOptions)).getOrElse("--")
     val startTime = System.currentTimeMillis()
     val hasToolsInRequest = obody.select("tools").asOpt[JsArray].exists(_.value.nonEmpty)
@@ -703,7 +703,7 @@ class AzureOpenAiChatClient(api: AzureOpenAiApi, options: AzureOpenAiChatClientO
 
   override def completion(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     val body = originalBody.asObject - "messages" - "provider" - "prompt"
-    val mergedOptions = withModelForV1(if (options.allowConfigOverride) options.jsonForCall.deepMerge(body) else options.jsonForCall)
+    val mergedOptions = withModelForV1(ClientTools.merged(options.jsonForCall, body, options.allowConfigOverride, attrs))
     val startTime = System.currentTimeMillis()
     val acc = new UsageAccumulator()
     val callF = api.call("POST", "/completions", Some(mergedOptions ++ Json.obj("prompt" -> prompt.messages.head.content)), acc)
