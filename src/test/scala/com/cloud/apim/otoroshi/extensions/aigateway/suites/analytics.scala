@@ -235,8 +235,8 @@ object AnalyticsSamples {
       "error"                -> (if (status == "error") JsString("proxy_engine_error") else JsNull)
     )
 
-  val mcpToolCall: JsObject   = mcpServer("mcp_call", "tools/call", Some("get_weather"))
-  val mcpToolError: JsObject  = mcpServer("mcp_tool_error", "tools/call", Some("get_weather"), isError = true)
+  val mcpToolCall: JsObject   = mcpServer("mcp_call", "tools/call", Some("get_weather")) ++ Json.obj("client_name" -> "Claude", "subject" -> "user-42")
+  val mcpToolError: JsObject  = mcpServer("mcp_tool_error", "tools/call", Some("get_weather"), isError = true) ++ Json.obj("client_name" -> "Cursor")
   val mcpInitialize: JsObject = mcpServer("mcp_init", "initialize", None)
   val mcpClient: JsObject     = envelope("mcp_client", "McpClientAudit") ++ Json.obj(
     "mcp_connector_id"   -> "connector_1",
@@ -264,6 +264,28 @@ object AnalyticsSamples {
   )
 
   val mcp: Seq[JsObject] = Seq(mcpToolCall, mcpToolError, mcpInitialize, mcpClient, mcpFetch, mcpOwned)
+
+  // two probes of the sources of the workspace ws1, one of ws2
+  private def probe(id: String, ws: String, source: String, ok: Boolean) = Json.obj(
+    "@id" -> id, "@timestamp" -> now, "@type" -> "AuditEvent", "@product" -> "otoroshi", "@env" -> "prod", "audit" -> "McpStudioProbe",
+    "workspace" -> ws, "target_kind" -> "source", "target_id" -> s"src_$source", "target_name" -> source, "ok" -> ok,
+    "latency_ms" -> 120, "tools" -> (if (ok) JsNumber(4) else JsNull), "error" -> (if (ok) JsNull else JsString("connection refused")),
+    "route" -> Json.obj("_loc" -> Json.obj("tenant" -> "default", "teams" -> Json.arr("default")))
+  )
+  val probes: Seq[JsObject] = Seq(probe("probe_1", "ws1", "github", ok = true), probe("probe_2", "ws1", "jira", ok = false), probe("probe_3", "ws2", "slack", ok = false))
+
+  // what a server that keeps the payloads of its calls emits for the first one
+  val mcpPayload: JsObject = envelope("mcp_payload", "McpPayloadAudit") ++ Json.obj(
+    "request_id"  -> "req_mcp_call",
+    "mcp_method"  -> "tools/call",
+    "mcp_target"  -> "get_weather",
+    "arguments"   -> Json.obj("city" -> "Paris"),
+    "result"      -> Json.obj("content" -> Json.arr(Json.obj("type" -> "text", "text" -> "sunny"))),
+    "rpc_error"   -> JsNull,
+    "duration"    -> 42,
+    "status"      -> "success",
+    "client_name" -> "Claude"
+  )
 
   private def alert(id: String, name: String) = Json.obj(
     "@id"        -> id,
@@ -311,6 +333,30 @@ class AnalyticsProjectionsSuite extends munit.FunSuite {
   import AnalyticsTestSupport.*
 
   private val projections = Seq(LlmUsageProjection -> llm, McpCallsProjection -> mcp, AiAlertsProjection -> alerts)
+
+  test("an mcp row keeps who called, as its event names it") {
+    val raw = String.valueOf(row(McpCallsProjection, mcpToolCall)("raw"))
+    assert(raw.contains("\"client_name\":\"Claude\""), raw)
+    assert(raw.contains("\"subject\":\"user-42\""), raw)
+  }
+
+  test("the probes of the sources go to their own table") {
+    probes.foreach(p => assert(McpProbesProjection.accepts(p)))
+    (mcp ++ llm ++ alerts :+ mcpPayload).foreach(e => assert(!McpProbesProjection.accepts(e), (e \ "@id").as[String]))
+    assertEquals(McpProbesProjection.toTuple(McpProbesProjection.strip(probes.head)).size(), columns(McpProbesProjection).size)
+    val r = row(McpProbesProjection, probes(1))
+    assertEquals((r("workspace"), r("target_name"), r("ok"), r("error")), ("ws1", "jira", false, "connection refused"))
+  }
+
+  test("the payloads of the calls go to their own table, and only them") {
+    assert(McpPayloadsProjection.accepts(mcpPayload))
+    assert(!McpCallsProjection.accepts(mcpPayload))
+    (mcp ++ llm ++ alerts).foreach(e => assert(!McpPayloadsProjection.accepts(e), (e \ "@id").as[String]))
+    assertEquals(McpPayloadsProjection.toTuple(McpPayloadsProjection.strip(mcpPayload)).size(), columns(McpPayloadsProjection).size)
+    val r = row(McpPayloadsProjection, mcpPayload)
+    assertEquals((r("request_id"), r("method"), r("target"), r("status"), r("client_name")), ("req_mcp_call", "tools/call", "get_weather", "success", "Claude"))
+    assert(String.valueOf(r("raw")).contains("Paris"), "the arguments are what this table keeps")
+  }
 
   test("each projection claims its own events and nothing else") {
     projections.foreach { case (p, own) =>
@@ -559,13 +605,15 @@ class AnalyticsQueriesSuite extends munit.FunSuite {
       .`with`(new PoolOptions().setMaxSize(4))
       .build()
     exec(s"CREATE SCHEMA IF NOT EXISTS ${settings.schema};")
-    Seq(LlmUsageProjection, McpCallsProjection, AiAlertsProjection).foreach { p =>
+    Seq(LlmUsageProjection, McpCallsProjection, AiAlertsProjection, McpPayloadsProjection, McpProbesProjection).foreach { p =>
       exec(p.createTableSql(settings))
       p.indexStatements(settings).foreach(exec)
     }
     insert(LlmUsageProjection, llm)
     insert(McpCallsProjection, mcp)
     insert(AiAlertsProjection, alerts)
+    insert(McpPayloadsProjection, Seq(mcpPayload))
+    insert(McpProbesProjection, probes)
   }
 
   override def afterAll(): Unit = {
@@ -582,7 +630,7 @@ class AnalyticsQueriesSuite extends munit.FunSuite {
 
   private def value(r: QueryResult): Double = (r.data \ "value").as[Double]
 
-  private val sqlQueries: Seq[AnalyticsQuery] = AiGatewayQueries.Llm.all ++ AiGatewayQueries.Alerts.all ++ AiGatewayQueries.Mcp.all
+  private val sqlQueries: Seq[AnalyticsQuery] = AiGatewayQueries.Llm.all ++ AiGatewayQueries.Alerts.all ++ AiGatewayQueries.Mcp.all ++ AiGatewayQueries.Probes.all
 
   test("every query runs, under every filter the console can set") {
     val variants = Seq(
@@ -759,6 +807,53 @@ class AnalyticsQueriesSuite extends munit.FunSuite {
     assertEquals(value(run("cloudapim_llm_provider_quota_refused_calls")), 17.0)
   }
 
+  test("mcp queries count the routes they are given, all of them when given none") {
+    assertEquals(value(run("cloudapim_mcp_calls_total")), 6.0)
+    assertEquals(value(run("cloudapim_mcp_calls_total", params = Json.obj("route_ids" -> Json.arr("route_1")))), 6.0)
+    assertEquals(value(run("cloudapim_mcp_calls_total", params = Json.obj("route_ids" -> Json.arr("route_2", "route_1")))), 6.0)
+    assertEquals(value(run("cloudapim_mcp_calls_total", params = Json.obj("route_ids" -> Json.arr("route_2")))), 0.0)
+    // no route is nothing, and a route id that is not one is dropped rather than inlined
+    assertEquals(value(run("cloudapim_mcp_calls_total", params = Json.obj("route_ids" -> Json.arr()))), 0.0)
+    assertEquals(value(run("cloudapim_mcp_calls_total", params = Json.obj("route_ids" -> Json.arr("x' OR '1'='1")))), 0.0)
+  }
+
+  test("the clients, the tools and the calls one by one, as MCP Studio shows them") {
+    val clients = (run("cloudapim_mcp_by_client").data \ "items").as[Seq[JsObject]].map(i => ((i \ "key").as[String], (i \ "value").as[Long])).toMap
+    assertEquals(clients, Map("Claude" -> 1L, "Cursor" -> 1L, "unknown" -> 2L))
+    assertEquals(value(run("cloudapim_mcp_distinct_clients")), 3.0)
+    val perf = (run("cloudapim_mcp_tools_performance").data \ "items").as[Seq[JsObject]].find(t => (t \ "tool").as[String] == "get_weather").get
+    assertEquals(((perf \ "calls").as[Long], (perf \ "tool_errors").as[Long]), (2L, 1L))
+    val upstreams = (run("cloudapim_mcp_upstreams_table").data \ "items").as[Seq[JsObject]]
+    assertEquals(upstreams.map(u => ((u \ "upstream").as[String], (u \ "calls").as[Long])), Seq(("github", 1L)))
+
+    val log = run("cloudapim_mcp_calls_log", params = Json.obj("limit" -> 4)).data
+    assertEquals((log \ "items").as[Seq[JsObject]].size, 4)
+    assert((log \ "next_before").asOpt[Long].isDefined, "a full page tells where the next one starts")
+    val claude = (run("cloudapim_mcp_calls_log", params = Json.obj("client" -> "Claude")).data \ "items").as[Seq[JsObject]]
+    assertEquals(claude.map(c => ((c \ "tool").as[String], (c \ "subject").as[String])), Seq(("get_weather", "user-42")))
+    assertEquals((run("cloudapim_mcp_calls_log", params = Json.obj("status" -> "tool_error")).data \ "items").as[Seq[JsObject]].map(c => (c \ "client_name").as[String]), Seq("Cursor"))
+
+    val detail = (run("cloudapim_mcp_call_detail", params = Json.obj("request_id" -> "req_mcp_call")).data \ "items").as[Seq[JsObject]]
+    assertEquals(detail.map(d => (d \ "tool").as[String]), Seq("get_weather"))
+    assert((detail.head \ "raw" \ "mcp_request_payload" \ "params" \ "arguments").isEmpty, "the calls table never keeps the arguments")
+    val payload = (run("cloudapim_mcp_call_payload", params = Json.obj("request_id" -> "req_mcp_call")).data \ "items").as[Seq[JsObject]]
+    assertEquals((payload.head \ "raw" \ "arguments" \ "city").as[String], "Paris")
+    assertEquals((run("cloudapim_mcp_call_payload", params = Json.obj("request_id" -> "req_mcp_call", "route_ids" -> Json.arr("route_2"))).data \ "items").as[Seq[JsObject]], Seq.empty[JsObject])
+    assertEquals((run("cloudapim_mcp_call_detail", params = Json.obj("request_id" -> "nope'; DROP TABLE x")).data \ "items").as[Seq[JsObject]], Seq.empty[JsObject])
+  }
+
+  test("the probes of a workspace, and of no other") {
+    assertEquals(value(run("cloudapim_mcp_probes_failures", params = Json.obj("workspace" -> "ws1"))), 1.0)
+    assertEquals(value(run("cloudapim_mcp_probes_failures", params = Json.obj("workspace" -> "ws2"))), 1.0)
+    assertEquals(value(run("cloudapim_mcp_probes_failures")), 0.0)
+    assertEquals(value(run("cloudapim_mcp_probes_failures", params = Json.obj("workspace" -> "ws1' OR '1'='1"))), 0.0)
+    assertEquals(value(run("cloudapim_mcp_probes_availability", params = Json.obj("workspace" -> "ws1"))), 0.5)
+    val status = (run("cloudapim_mcp_probes_status", params = Json.obj("workspace" -> "ws1")).data \ "items").as[Seq[JsObject]]
+    assertEquals(status.map(s => ((s \ "name").as[String], (s \ "up").as[Boolean], (s \ "availability_pct").as[Double])).toSet, Set(("github", true, 100.0), ("jira", false, 0.0)))
+    val incidents = (run("cloudapim_mcp_probes_incidents", params = Json.obj("workspace" -> "ws1")).data \ "items").as[Seq[JsObject]]
+    assertEquals(incidents.map(i => ((i \ "source").as[String], (i \ "error").as[String])), Seq(("jira", "connection refused")))
+  }
+
   test("mcp usage is told apart by side and attributed to a person") {
     // what the gateway served to MCP clients, and what the models consumed through connectors, never add up
     assertEquals(value(run("cloudapim_mcp_calls_total", params = Json.obj("side" -> "server"))), 4.0)
@@ -776,5 +871,40 @@ class AnalyticsQueriesSuite extends munit.FunSuite {
     val recent = (run("cloudapim_mcp_recent_calls").data \ "items").as[Seq[JsObject]]
     assertEquals(recent.size, 6)
     assertEquals(recent.count(r => (r \ "owner").as[String] == "john@acme.io"), 1)
+  }
+
+  test("the gateway requests of the MCP servers one by one, their client addresses, and one of them as recorded") {
+    exec(otoroshi.next.analytics.exporter.AnalyticsSchema.createTableSql(settings))
+    val table = otoroshi.next.analytics.exporter.AnalyticsSchema.fullTable(settings)
+    val raw = Json.obj("to" -> Json.obj("scheme" -> "https", "host" -> "travel.example.com", "uri" -> "/mcp"), "headers" -> Json.obj("user-agent" -> "openai-mcp/1.0")).toString
+    def row(id: String, ip: String, status: Int, route: String, secondsAgo: Int) =
+      exec(s"""INSERT INTO $table (id, ts, tenant, route_id, route_name, method, domain, status, err, duration_ms, from_ip, country, user_agent, raw)
+              |VALUES ('$id', now() - interval '$secondsAgo seconds', 'default', '$route', 'travel', 'POST', 'travel.example.com', $status, ${status >= 500}, 12, '$ip', 'PT', 'openai-mcp/1.0', '$raw'::jsonb)
+              |ON CONFLICT DO NOTHING""".stripMargin)
+    row("gw_1", "23.102.140.10", 200, "route_travel", 30)
+    row("gw_2", "23.102.140.10", 401, "route_travel", 20)
+    row("gw_3", "81.2.69.160", 200, "route_travel", 10)
+    row("gw_4", "81.2.69.160", 200, "route_other", 5)
+    val mine = Json.obj("route_ids" -> Json.arr("route_travel"))
+    val log = run("cloudapim_mcp_gateway_requests_log", params = mine)
+    val items = (log.data \ "items").as[Seq[JsObject]]
+    assertEquals(items.map(i => (i \ "id").as[String]), Seq("gw_3", "gw_2", "gw_1"))
+    assertEquals((items.head \ "path").asOpt[String], Some("/mcp"))
+    assertEquals((items.head \ "from_ip").asOpt[String], Some("81.2.69.160"))
+    assertEquals((run("cloudapim_mcp_gateway_requests_log", params = mine ++ Json.obj("status" -> "4xx")).data \ "items").as[Seq[JsObject]].map(i => (i \ "id").as[String]), Seq("gw_2"))
+    assertEquals((run("cloudapim_mcp_gateway_requests_log", params = mine ++ Json.obj("ip" -> "23.102.140.10")).data \ "items").as[Seq[JsObject]].size, 2)
+    // a page, then the next one from the last row
+    val page = run("cloudapim_mcp_gateway_requests_log", params = mine ++ Json.obj("limit" -> 2))
+    val next = run("cloudapim_mcp_gateway_requests_log", params = mine ++ Json.obj("limit" -> 2, "before" -> (page.data \ "next_before").as[Long], "before_id" -> (page.data \ "next_before_id").as[String]))
+    assertEquals((next.data \ "items").as[Seq[JsObject]].map(i => (i \ "id").as[String]), Seq("gw_1"))
+    // the routes of another workspace stay out, an empty list shows nothing
+    assertEquals((run("cloudapim_mcp_gateway_requests_log", params = Json.obj("route_ids" -> Json.arr())).data \ "items").as[Seq[JsObject]].size, 0)
+    val ips = (run("cloudapim_mcp_gateway_top_ips", params = mine).data \ "items").as[Seq[JsObject]]
+    assertEquals(ips.map(i => (i \ "from_ip").as[String] -> (i \ "requests").as[Long]), Seq("23.102.140.10" -> 2L, "81.2.69.160" -> 1L))
+    assertEquals((ips.head \ "errors").as[Long], 1L)
+    assertEquals((ips.head \ "country").asOpt[String], Some("PT"))
+    val detail = (run("cloudapim_mcp_gateway_request_detail", params = mine ++ Json.obj("id" -> "gw_2")).data \ "items").as[Seq[JsObject]]
+    assertEquals((detail.head \ "raw" \ "to" \ "uri").asOpt[String], Some("/mcp"))
+    assertEquals((run("cloudapim_mcp_gateway_request_detail", params = mine ++ Json.obj("id" -> "gw_4")).data \ "items").as[Seq[JsObject]].size, 0)
   }
 }

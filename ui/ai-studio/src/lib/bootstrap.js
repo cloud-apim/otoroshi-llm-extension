@@ -27,12 +27,14 @@ function apply(values) {
   Object.assign(bootstrap, values, { config: { ...DEFAULT_CONFIG, ...((values && values.config) || {}) } });
 }
 
-export async function loadBootstrap() {
-  if (window.__AI_STUDIO__) {
-    apply(window.__AI_STUDIO__);
+// `global` and `url` name the bootstrap of the studio being loaded: AI Studio by default, MCP Studio from its own
+// entry (src/mcp/main.jsx), which the extension serves at its own base path
+export async function loadBootstrap({ global = '__AI_STUDIO__', url = '/extensions/cloud-apim/extensions/ai-extension/studio/bootstrap' } = {}) {
+  if (window[global]) {
+    apply(window[global]);
     return;
   }
-  const res = await fetch('/extensions/cloud-apim/extensions/ai-extension/studio/bootstrap', { credentials: 'include' });
+  const res = await fetch(url, { credentials: 'include' });
   if (res.status === 401) {
     window.location.href = `${import.meta.env.DEV ? import.meta.env.VITE_OTOROSHI_URL || 'http://otoroshi.oto.tools:9999' : ''}/bo/dashboard`;
     throw new Error('not logged in');

@@ -104,7 +104,7 @@ class CloudflareChatClient(api: CloudflareApi, options: CloudflareChatClientOpti
 
   override def call(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     val obody = originalBody.asObject - "messages" - "provider"
-    val mergedOptions = if (options.allowConfigOverride) options.jsonForCall.deepMerge(obody) else options.jsonForCall
+    val mergedOptions = ClientTools.merged(options.jsonForCall, obody, options.allowConfigOverride, attrs)
     val startTime = System.currentTimeMillis()
     val acc = new UsageAccumulator()
     api.call("POST", "", Some(mergedOptions ++ Json.obj("messages" -> prompt.json)), acc).map {

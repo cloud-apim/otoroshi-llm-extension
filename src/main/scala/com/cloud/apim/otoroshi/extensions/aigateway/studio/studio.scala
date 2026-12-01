@@ -66,6 +66,26 @@ object AiStudioConfig {
   }
 }
 
+/**
+ * Reads the vite manifest of the studios build (ui/ai-studio): the script of an entry, and its styles.
+ */
+object StudioManifest {
+  // The styles of the chunks the entry imports, then its own: with two entries (AI Studio, MCP Studio), vite puts
+  // the styles they share in a chunk of their own, that the entry only imports (see the backend integration guide
+  // of vite). A manifest of a single entry gives the styles of the entry, as it always did.
+  def entryAssets(manifest: JsValue, name: String, assetsPath: String): (Seq[String], Seq[String]) = {
+    val entry = manifest.select(name).asOpt[JsObject].getOrElse(Json.obj())
+    val js = entry.select("file").asOptString.toSeq.map(f => s"$assetsPath/$f")
+    def stylesOf(key: String, seen: Set[String]): Seq[String] = {
+      val chunk = manifest.select(key).asOpt[JsObject].getOrElse(Json.obj())
+      val imported = chunk.select("imports").asOpt[Seq[String]].getOrElse(Seq.empty).filterNot(seen.contains)
+      imported.flatMap(i => stylesOf(i, seen ++ imported + i)) ++ chunk.select("css").asOpt[Seq[String]].getOrElse(Seq.empty)
+    }
+    val css = stylesOf(name, Set(name)).distinct.map(f => s"$assetsPath/$f")
+    (js, css)
+  }
+}
+
 class AiStudio(env: Env, ext: AiExtension) {
 
   private given ec: ExecutionContext = env.otoroshiExecutionContext
@@ -114,20 +134,18 @@ class AiStudio(env: Env, ext: AiExtension) {
   // page and assets
   /////////////////////////////////////////////////////////////////////////////////////////////////
 
-  private def entryAssets(): (Seq[String], Seq[String]) = {
+  // the scripts and the styles of an entry of the build (`src/main.jsx` for AI Studio, `src/mcp/main.jsx` for
+  // MCP Studio, see ui/ai-studio/vite.config.js): both studios are one build, served from the same assets
+  def entryAssets(name: String = "src/main.jsx"): (Seq[String], Seq[String]) = {
     readResource(s"$resourcesRoot/manifest.json").map(_.utf8String.parseJson) match {
       case None => (Seq.empty, Seq.empty)
-      case Some(manifest) =>
-        val entry = manifest.select("src/main.jsx").asOpt[JsObject].getOrElse(Json.obj())
-        val js = entry.select("file").asOptString.toSeq.map(f => s"$assetsPath/$f")
-        val css = entry.select("css").asOpt[Seq[String]].getOrElse(Seq.empty).map(f => s"$assetsPath/$f")
-        (js, css)
+      case Some(manifest) => StudioManifest.entryAssets(manifest, name, assetsPath)
     }
   }
 
   val themePreference = "ai_studio_theme"
 
-  private def themeOf(u: BackOfficeUser): Future[String] =
+  def themeOf(u: BackOfficeUser): Future[String] =
     env.datastores.adminPreferencesDatastore.getPreference(u.email, themePreference)
       .map(_.flatMap(_.asOpt[String]).filter(t => t == "light" || t == "dark" || t == "system").getOrElse("system"))
       .recover { case _ => "system" }

@@ -331,6 +331,9 @@ case class McpConnector(
   disallowRules: McpConnectorRules = McpConnectorRules.empty,
   forwardAuth: Boolean = false,
   auditEvents: Boolean = false,
+  // the hints of the client of the call (ChatGPT: its end user, its conversation) and the request id go to the
+  // upstream server, as headers and in the `_meta` of the tool calls (see ClientHints). Off: nothing of the client.
+  forwardClientHints: Boolean = false,
 ) extends EntityLocationSupport {
   override def internalId: String = id
 
@@ -400,7 +403,7 @@ case class McpConnector(
         .getOrElse("--")
     } else "--"
     val headers: Map[String, String] = if (forwardAuth) finaltransport.sseOptions.headers.view.mapValues(_.applyOnWithPredicate(_.contains("{input_token}"))(_.replace("{input_token}", inputToken))).toMap else transport.sseOptions.headers
-    (finaltransport, headers)
+    (finaltransport, if (forwardClientHints) headers ++ otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.ClientHints.upstreamHeaders(attrs) else headers)
   }
 
   // true when this connector talks to an upstream MCP server over our own streamable-HTTP transport.
@@ -508,13 +511,58 @@ case class McpConnector(
     McpClientAudit.audited[JsObject](this, "tools/call", Json.obj("raw" -> true, "name" -> name, "arguments" -> (Try(Json.parse(args)).getOrElse(JsString(args)): JsValue)), attrs)(res => res) {
       if (matchesByName(name, includeFunctions, excludeFunctions) && matchesRules(name, ctx, allowRules.toolRules, disallowRules.toolRules)) {
         val argsJson: JsValue = Try(Json.parse(args)).getOrElse(Json.obj())
-        rawHttpRpc("tools/call", Json.obj("name" -> name, "arguments" -> argsJson), attrs).map {
+        val hintsMeta = if (forwardClientHints) otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.ClientHints.upstreamMeta(attrs) else Json.obj()
+        rawHttpRpc("tools/call", Json.obj("name" -> name, "arguments" -> argsJson) ++ (if (hintsMeta.keys.isEmpty) Json.obj() else Json.obj("_meta" -> hintsMeta)), attrs).map {
           case o: JsObject => o
           case other => Json.obj("content" -> Json.arr(Json.obj("type" -> "text", "text" -> other.stringify)))
         }
       } else {
         Future.successful(Json.obj("isError" -> true, "content" -> Json.arr(Json.obj("type" -> "text", "text" -> s"you cannot call tool named: '${name}'"))))
       }
+    }
+  }
+
+  // raw, full-fidelity resources/list for Http connectors (preserves _meta/annotations/title/size), with the same
+  // filters and rules as `listResources`
+  def rawListResources(attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[JsObject]] = {
+    val ctx = attrs.json
+    McpClientAudit.audited[Seq[JsObject]](this, "resources/list", Json.obj("raw" -> true), attrs)(rs => Json.obj("resources" -> JsArray(rs))) {
+      rawHttpRpc("resources/list", Json.obj(), attrs).map(result => (result \ "resources").asOpt[Seq[JsObject]].getOrElse(Seq.empty)).map { resources =>
+        resources.filter { r =>
+          val rname = (r \ "name").asOpt[String].getOrElse("")
+          matchesByName(rname, includeResources, excludeResources) && matchesRules(rname, ctx, allowRules.resourceRules, disallowRules.resourceRules)
+        }
+      }
+    }
+  }
+
+  // raw, full-fidelity resources/templates/list for Http connectors, with the same filters and rules as
+  // `listResourceTemplates`
+  def rawListResourceTemplates(attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[JsObject]] = {
+    val ctx = attrs.json
+    McpClientAudit.audited[Seq[JsObject]](this, "resources/templates/list", Json.obj("raw" -> true), attrs)(rs => Json.obj("templates" -> JsArray(rs))) {
+      rawHttpRpc("resources/templates/list", Json.obj(), attrs).map(result => (result \ "resourceTemplates").asOpt[Seq[JsObject]].getOrElse(Seq.empty)).map { templates =>
+        templates.filter { t =>
+          val tname = (t \ "name").asOpt[String].getOrElse("")
+          val turi = (t \ "uriTemplate").asOpt[String].getOrElse("")
+          matchesByName(tname, includeResourceTemplates, excludeResourceTemplates) &&
+            matchesByName(turi, includeResourceTemplateUris, excludeResourceTemplateUris) &&
+            matchesRules(tname, ctx, allowRules.resourceTemplatesRules, disallowRules.resourceTemplatesRules)
+        }
+      }
+    }
+  }
+
+  // raw, full-fidelity resources/read for Http connectors (preserves the `_meta` of the contents): the `contents`,
+  // None when the rules refuse the uri or the call fails, as `readResource`
+  def rawReadResource(uri: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Option[Seq[JsObject]]] = {
+    val ctx = attrs.json
+    if (matchesRules(uri, ctx, allowRules.resourceRules, disallowRules.resourceRules)) {
+      McpClientAudit.audited[Seq[JsObject]](this, "resources/read", Json.obj("raw" -> true, "uri" -> uri), attrs)(cs => Json.obj("contents" -> JsArray(cs))) {
+        rawHttpRpc("resources/read", Json.obj("uri" -> uri), attrs).map(result => (result \ "contents").asOpt[Seq[JsObject]].getOrElse(Seq.empty))
+      }.map(Option(_)).recover { case _ => None }
+    } else {
+      None.vfuture
     }
   }
 
@@ -830,7 +878,7 @@ object McpConnector {
       "disallow_rules" -> o.disallowRules.json,
       "forward_auth" -> o.forwardAuth,
       "audit_events" -> o.auditEvents,
-    )
+    ) ++ (if (o.forwardClientHints) Json.obj("forward_client_hints" -> true) else Json.obj())
 
     override def reads(json: JsValue): JsResult[McpConnector] = Try {
       McpConnector(
@@ -858,6 +906,7 @@ object McpConnector {
         disallowRules = json.select("disallow_rules").asOpt(using McpConnectorRules.format).getOrElse(McpConnectorRules.empty),
         forwardAuth = json.select("forward_auth").asOpt[Boolean].getOrElse(false),
         auditEvents = json.select("audit_events").asOpt[Boolean].getOrElse(false),
+        forwardClientHints = json.select("forward_client_hints").asOpt[Boolean].getOrElse(false),
       )
     } match {
       case Failure(ex) => JsError(ex.getMessage)

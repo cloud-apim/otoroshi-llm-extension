@@ -24,6 +24,8 @@ case class McpRpcError(code: Int, message: String, data: Option[JsValue] = None)
 // what a Streamable HTTP MCP endpoint serves: the protocol handling lives in McpStreamableHttpServer
 trait McpStreamableHttpBackend {
   def serverInfo: JsObject
+  // what `initialize` and `server/discover` tell a client about using the server (MCP `instructions`), none by default
+  def instructions: Option[String] = None
   def exposedProtocolVersion: String
   def cacheTtlMs: Long
   // identity of the served surface, used to cache the `x-mcp-header` annotations of its tools
@@ -52,6 +54,7 @@ case class McpProxyEndpointBackend(config: McpProxyEndpointConfig) extends McpSt
     "name" -> config.name.getOrElse("otoroshi-http-endpoint").json,
     "version" -> config.version.getOrElse("1.0.0").json,
   )
+  override def instructions: Option[String] = config.instructions
   override def exposedProtocolVersion: String = config.exposedProtocolVersion
   override def cacheTtlMs: Long = config.cacheTtlMs.getOrElse(0L)
   override lazy val surfaceKey: String = config.json.stringify.sha256
@@ -70,7 +73,8 @@ case class McpProxyEndpointBackend(config: McpProxyEndpointConfig) extends McpSt
     McpAuditHelper.markMetrics(method, durationMs, isError = error.isDefined)
     McpAuditHelper.record(attrs, response)
     if (config.emitAuditEvents) {
-      McpAuditHelper.emit(method, id, message, durationMs, "http", error, attrs, response, Some(protocolVersion))
+      McpAuditHelper.emit(method, id, message, durationMs, "http", error, attrs, response, Some(protocolVersion), McpAuditHelper.identityOf(message, attrs) ++ McpAuditHelper.clientIpOf(attrs))
+      if (config.capturePayloads) McpAuditHelper.emitPayload(method, message, response, durationMs, error, config, attrs)
     }
   }
 
@@ -100,6 +104,8 @@ case class McpProxyEndpointBackend(config: McpProxyEndpointConfig) extends McpSt
         case None => Left(McpRpcError(ErrorCodes.InvalidParams, "Missing required parameter: name")).vfuture
         case Some(name) =>
           val arguments = p.select("arguments").asOpt[JsObject].getOrElse(Json.obj())
+          // what the client says of the call (its end user, its conversation): the audit and the connectors read it
+          attrs.put(ClientHints.Key -> ClientHints.of(p, attrs.get(otoroshi.plugins.Keys.RequestKey)))
           McpProxyLogic.callTool(config, name, arguments, attrs).map {
             // unknown tools and tools hidden by scopes are protocol errors, other denials (rate limit, zero-trust
             // blocks) are tool execution errors the model can see
@@ -243,7 +249,7 @@ object McpStreamableHttpServer {
               "protocolVersion" -> McpProtocol.negotiateLegacy(requested),
               "capabilities" -> capabilities,
               "serverInfo" -> backend.serverInfo,
-            ))))
+            ) ++ backend.instructions.map(i => Json.obj("instructions" -> i)).getOrElse(Json.obj()))))
           }
         case "ping" => Reply(200, Some(McpProtocol.jsonRpcResult(id, Json.obj()))).vfuture
         case _ => backend.operation(method, params(message), modern = false, attrs) match {
@@ -303,7 +309,7 @@ object McpStreamableHttpServer {
             completeReply(backend, method, id, Json.obj(
               "supportedVersions" -> (McpProtocol.ModernVersions ++ McpProtocol.LegacyVersions),
               "capabilities" -> capabilities,
-            ))
+            ) ++ backend.instructions.map(i => Json.obj("instructions" -> i)).getOrElse(Json.obj()))
           }
         case "subscriptions/listen" => subscriptionStream(id).vfuture
         case "tools/call" =>

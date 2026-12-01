@@ -280,7 +280,11 @@ object LlmToolFunctionBackendOptions {
 
     def json: JsValue = options
 
-    def call(arguments: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[String] = {
+    def call(arguments: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[String] =
+      callDetailed(arguments, attrs).map(_.text)
+
+    // the answer of the call with the status of the response, and whether the call failed (no response at all)
+    def callDetailed(arguments: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[LlmToolFunctionResult] = {
 
       def replace(str: String, params: Map[String, String]): String = {
         if (str.contains("${")) {
@@ -344,7 +348,7 @@ object LlmToolFunctionBackendOptions {
           // `kreuzberg` hands the model the response as markdown instead of raw html (or a pdf, or a docx),
           // which is what it can actually read. It works on the whole body: the json selectors below answer
           // the opposite need, picking one field out of an api response.
-          if (finalOptions.select("kreuzberg").asOpt[Boolean].getOrElse(false)) {
+          (if (finalOptions.select("kreuzberg").asOpt[Boolean].getOrElse(false)) {
             val mimeType = resp.header("Content-Type").getOrElse("application/octet-stream").split(";").head.trim
             KreuzbergHelper
               .extractFromBytes(resp.bodyAsBytes.toArray, mimeType)
@@ -361,17 +365,38 @@ object LlmToolFunctionBackendOptions {
               }
               case Some(at) => resp.json.at(at).asValue.stringify
             }).vfuture
-          }
+          }).map(text => LlmToolFunctionResult(text, status = Some(resp.status)))
         }
         .recover {
-          case t: Throwable => t.getMessage
+          case t: Throwable => LlmToolFunctionResult(t.getMessage, failed = true)
         }
     }
   }
 
+  /**
+   * A route of the gateway as a tool: called through the gateway itself (on its own http port, with the host of the
+   * route), so its plugins, its quotas and its analytics apply. Options: `route_id`, `path` (after the path of the
+   * route, `${arg}` placeholders accepted), and the `method`, `headers`, `body`, `timeout`, `response_path` of an http
+   * function.
+   */
   case class Route(options: JsValue) extends LlmToolFunctionBackendOptions {
     def json: JsValue = options
-    def call(arguments: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[String] = Future.apply("Route backend not supported yet")
+    def call(arguments: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[String] =
+      callDetailed(arguments, attrs).map(_.text)
+    def callDetailed(arguments: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[LlmToolFunctionResult] = {
+      options.select("route_id").asOptString.flatMap(id => env.proxyState.route(id)) match {
+        case None => LlmToolFunctionResult("error, route not found", failed = true).vfuture
+        case Some(route) if !route.enabled => LlmToolFunctionResult("error, the route is disabled", failed = true).vfuture
+        case Some(route) => route.frontend.domains.headOption match {
+          case None => LlmToolFunctionResult("error, the route has no domain", failed = true).vfuture
+          case Some(domain) =>
+            val path = options.select("path").asOptString.map(_.trim).filter(_.nonEmpty).map(p => if (p.startsWith("/")) p else s"/$p").getOrElse("")
+            val url = s"http://127.0.0.1:${env.httpPort}${domain.path.stripSuffix("/")}$path"
+            val headers = options.select("headers").asOpt[Map[String, String]].getOrElse(Map.empty).filterNot(_._1.equalsIgnoreCase("host")) + ("Host" -> domain.domain)
+            Http(options.asObject ++ Json.obj("url" -> url, "headers" -> headers, "followRedirect" -> false)).callDetailed(arguments, attrs)
+        }
+      }
+    }
   }
 
   case class Workflow(options: JsValue, root: JsValue) extends LlmToolFunctionBackendOptions {
@@ -413,6 +438,11 @@ object LlmToolFunctionBackendOptions {
       }
     }
   }
+}
+
+/** what a tool function answered: its text, the status of the response of an http backend, whether it failed */
+case class LlmToolFunctionResult(text: String, status: Option[Int] = None, failed: Boolean = false) {
+  def isError: Boolean = failed || status.exists(_ >= 400)
 }
 
 case class LlmToolFunction(
@@ -496,6 +526,16 @@ case class LlmToolFunction(
   //    }
   //  }
   //}
+
+  // the call with what a caller needing more than the text gets (the MCP exposition answering `isError`): the status
+  // of an http backend, whether the call failed
+  def callDetailed(arguments: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[LlmToolFunctionResult] = {
+    backend.options match {
+      case http: LlmToolFunctionBackendOptions.Http => http.callDetailed(arguments, attrs)
+      case route: LlmToolFunctionBackendOptions.Route => route.callDetailed(arguments, attrs)
+      case _ => call(arguments, attrs).map(text => LlmToolFunctionResult(text))
+    }
+  }
 
   def call(arguments: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[String] = {
     backend.kind match {

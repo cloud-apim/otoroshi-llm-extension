@@ -121,143 +121,19 @@ private object StudioForm {
  * of the caller the way the generic admin api checks them (see `AiStudioApiRequest`): what a caller cannot read
  * does not exist for it, what it cannot write is refused.
  */
-class AiStudioApi(env: Env, ext: AiExtension) {
+class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
 
   import AiStudioApiError.*
   import StudioForm.*
 
-  private given ec: ExecutionContext = env.otoroshiExecutionContext
-  private given mat: Materializer = env.otoroshiMaterializer
-  private given ev: Env = env
-
-  private val logger = Logger("otoroshi-extension-ai-studio-api")
+  override protected val logger: Logger = Logger("otoroshi-extension-ai-studio-api")
 
   val apiPath = "/api/extensions/cloud-apim/extensions/ai-extension/studio"
 
-  /////////////////////////////////////////////////////////////////////////////////////////////////
-  // entities, through the resource access of the admin api
-  /////////////////////////////////////////////////////////////////////////////////////////////////
+  // the entities, the audit events and the routes are the ones of StudioApiBase (studio/base.scala)
+  override protected def auditLabel: String = "AI Studio api"
+  override protected def metaWorkspaceKey: String = MetaWorkspace
 
-  // `located`: the entity with the location its rights are checked on, when it carries none itself (a team, see
-  // `teamLocated`)
-  private final class Entities(group: String, plural: String, located: JsObject => JsObject = identity) {
-
-    private def lookup: Option[Resource] = env.allResources.resources.find(r => r.group == group && r.pluralName == plural)
-
-    private def resource: Resource = lookup.getOrElse(throw AiStudioApiError(500, "internal_error", s"the resource $group/$plural is not available"))
-
-    def idOf(entity: JsValue): String = entity.select(resource.access.idFieldName()).asOptString.getOrElse("")
-
-    // datastore reads, not the in-memory state, so what was just written is always returned. Whatever the
-    // caller cannot read is left out, as the generic admin api does
-    def all()(using call: AiStudioApiRequest): Future[Seq[JsObject]] = everything().map(_.filter(e => call.canUserReadJson(located(e))))
-
-    // every entity, readable by the caller or not: only to keep what must stay unique unique
-    def everything(): Future[Seq[JsObject]] = lookup match {
-      case None    => Seq.empty[JsObject].vfuture
-      case Some(r) => r.access.findAll(r.version.name).map(_.collect { case o: JsObject => o })
-    }
-
-    def list(wsId: String)(using call: AiStudioApiRequest): Future[Seq[JsObject]] = all().map(_.filter(e => metaOf(e, MetaWorkspace).contains(wsId)))
-
-    def get(id: String)(using call: AiStudioApiRequest): Future[Option[JsObject]] = {
-      val r = resource
-      r.access.findOne(r.version.name, id).map(_.collect { case o: JsObject if call.canUserReadJson(located(o)) => o })
-    }
-
-    def template(params: Map[String, String] = Map.empty): JsObject = {
-      val r = resource
-      r.access.template(r.version.name, params, None).asOpt[JsObject].getOrElse(Json.obj())
-    }
-
-    def create(entity: JsObject)(using call: AiStudioApiRequest): Future[JsObject] = write(entity, WriteAction.Create)
-
-    def canWrite(entity: JsObject)(using call: AiStudioApiRequest): Boolean = call.canUserWriteJson(located(entity))
-
-    def update(entity: JsObject)(using call: AiStudioApiRequest): Future[JsObject] = write(entity, WriteAction.Update)
-
-    private def write(entity: JsObject, action: WriteAction)(using call: AiStudioApiRequest): Future[JsObject] = {
-      val r = resource
-      val version = r.version.name
-      val id = idOf(entity)
-      r.access.findOne(version, id).flatMap { old =>
-        (action, old) match {
-          case (WriteAction.Create, Some(_)) => Future.failed(conflict(s"${r.singularName} '$id' already exists"))
-          case (WriteAction.Update, None)    => Future.failed(notFound(s"${r.singularName} '$id' not found"))
-          case (WriteAction.Update, Some(o)) if !call.canUserReadJson(located(o.asObject)) => Future.failed(notFound(s"${r.singularName} '$id' not found"))
-          case _ if !call.canUserWriteJson(located(entity)) || old.exists(o => !call.canUserWriteJson(located(o.asObject))) =>
-            Future.failed(forbidden(s"you cannot write the ${r.singularName} '$id'"))
-          case _ =>
-            r.access.validateToJson(entity, r.singularName, Right(None)) match {
-              case JsError(errors) =>
-                Future.failed(badRequest(s"invalid ${r.singularName}: ${errors.map { case (path, errs) => s"$path ${errs.flatMap(_.messages).mkString(", ")}" }.mkString(", ")}"))
-              case JsSuccess(_, _) =>
-                val update = action == WriteAction.Update
-                r.access.create(version, r.singularName, if (update) id.some else None, entity, action, old).flatMap {
-                  case Left(err) => Future.failed(badRequest(s"invalid ${r.singularName}: ${err.stringify}"))
-                  case Right(saved) =>
-                    audit(s"${if (update) "UPDATE" else "CREATE"}_${r.singularName.toUpperCase}", s"AI Studio api ${if (update) "updated" else "created"} a ${r.singularName}", entity)
-                    saved.asObject.vfuture
-                }
-            }
-        }
-      }
-    }
-
-    def delete(id: String)(using call: AiStudioApiRequest): Future[Unit] = {
-      val r = resource
-      r.access.findOne(r.version.name, id).flatMap {
-        case Some(o) if !call.canUserReadJson(located(o.asObject)) => Future.failed(notFound(s"${r.singularName} '$id' not found"))
-        case Some(o) if !call.canUserWriteJson(located(o.asObject)) => Future.failed(forbidden(s"you cannot delete the ${r.singularName} '$id'"))
-        case _ =>
-          r.access.deleteOne(r.version.name, id, r.singularName).flatMap {
-            case Left(err) => Future.failed(badRequest(s"unable to delete ${r.singularName} '$id': ${err.stringify}"))
-            case Right(_) =>
-              audit(s"DELETE_${r.singularName.toUpperCase}", s"AI Studio api deleted a ${r.singularName}", Json.obj("id" -> id))
-              ().vfuture
-          }
-      }
-    }
-  }
-
-  private def audit(action: String, message: String, meta: JsValue)(using call: AiStudioApiRequest): Unit = {
-    Audit.send(AdminApiEvent(
-      env.snowflakeGenerator.nextIdStr(),
-      env.env,
-      Some(call.apikey),
-      // the backoffice user, for a call relayed by the backoffice
-      call.user,
-      action,
-      message,
-      call.req.theIpAddress,
-      call.req.theUserAgent,
-      meta
-    ))
-  }
-
-  private val AiGroup = "ai-gateway.extensions.cloud-apim.com"
-  private val Routes = new Entities("proxy.otoroshi.io", "routes")
-  private val Apikeys = new Entities("apim.otoroshi.io", "apikeys")
-  // A team has no `_loc`: it is in its tenant, and is its own team. Its rights are checked on that location, or on
-  // the one it is created with (the location of the entities of its workspace).
-  private def teamLocated(team: JsObject): JsObject =
-    if (team.value.contains("_loc")) team
-    else
-      team ++ Json.obj(
-        "_loc" -> Json.obj(
-          "tenant" -> team.select("tenant").asOptString.getOrElse("default"),
-          "teams"  -> Json.arr(team.select("id").asOptString.getOrElse(""))
-        )
-      )
-
-  private val Teams = new Entities("organize.otoroshi.io", "teams", teamLocated)
-  private val Providers = new Entities(AiGroup, "providers")
-  private val Contexts = new Entities(AiGroup, "prompt-contexts")
-  private val Functions = new Entities(AiGroup, "tool-functions")
-  private val McpConnectors = new Entities(AiGroup, "mcp-connectors")
-  private val McpVirtualServers = new Entities(AiGroup, "mcp-virtual-servers")
-  private val SearchEngines = new Entities(AiGroup, "search-engines")
-  private val Budgets = new Entities(AiGroup, "ai-budgets")
 
   private final case class Modality(id: String, entities: Entities, refs: Option[String], kind: String)
 
@@ -307,14 +183,6 @@ class AiStudioApi(env: Env, ext: AiExtension) {
 
   private val VirtualKinds = Seq("loadbalancer", "otoroshi")
 
-  private val alphabet = "abcdefghijklmnopqrstuvwxyz0123456789".toCharArray.map(_.toString)
-
-  private def randomId(size: Int): String = IdGenerator.token(alphabet, size)
-
-  private def stripAccents(value: String): String = Normalizer.normalize(value.toLowerCase, Normalizer.Form.NFD).replaceAll("[\\u0300-\\u036f]", "")
-
-  private def slugify(value: String): String = stripAccents(value).replaceAll("[^a-z0-9]+", "-").replaceAll("^-+|-+$", "").take(48)
-
   // connection names become the model prefix (`<name>/<model>`)
   private def connectionName(value: String): String =
     stripAccents(value).replaceAll("[^a-z0-9_]+", "_").replaceAll("_+", "_").replaceAll("^_+|_+$", "").take(40)
@@ -323,23 +191,8 @@ class AiStudioApi(env: Env, ext: AiExtension) {
   private def routeIdOf(wsId: String): String = s"route_ai_studio_$wsId"
   private def consumerTagOf(wsId: String): String = s"ai_studio_ws_$wsId"
 
-  private def metaOf(entity: JsValue, key: String): Option[String] = entity.select("metadata").select(key).asOptString
-
-  private def objOf(value: JsLookupResult): JsObject = value.asOpt[JsObject].getOrElse(Json.obj())
-
-  private def stringsOf(value: JsLookupResult): Seq[String] = value.asOpt[Seq[String]].getOrElse(Seq.empty)
-
-  private def optString(value: Option[String]): JsValue = value.map(JsString.apply).getOrElse(JsNull)
-
-  private def nonEmptyString(value: JsLookupResult): Option[String] = value.asOptString.filter(_.nonEmpty)
-
   private def workspaceMetadata(wsId: String, kind: String, extra: (String, String)*): JsObject =
     Json.obj(MetaFlag -> "true", MetaWorkspace -> wsId, MetaKind -> kind) ++ JsObject(extra.map { case (k, v) => k -> JsString(v) })
-
-  private def sequentially[A](items: Seq[A])(f: A => Future[Any]): Future[Unit] =
-    items.foldLeft(().vfuture) { (acc, item) => acc.flatMap(_ => f(item).map(_ => ())) }
-
-  private def nowIso(): String = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString
 
   /////////////////////////////////////////////////////////////////////////////////////////////////
   // workspaces
@@ -391,25 +244,7 @@ class AiStudioApi(env: Env, ext: AiExtension) {
       tenants.filter(t => canCreateWorkspaceIn(t.id.value)).sortBy(_.name.toLowerCase).map(t => Json.obj("id" -> t.id.value, "name" -> t.name))
     }
 
-  private def pluginsOf(route: JsObject): Seq[JsObject] = route.select("plugins").asOpt[Seq[JsObject]].getOrElse(Seq.empty)
-
-  private def findPlugin(route: JsObject, plugin: String): Option[JsObject] = pluginsOf(route).find(_.select("plugin").asOptString.contains(plugin))
-
   private def compatConfigOf(route: JsObject): JsObject = findPlugin(route, OpenAiCompatPlugin).map(p => objOf(p.select("config"))).getOrElse(Json.obj())
-
-  private def pluginInstance(plugin: String, config: JsObject, index: JsObject = Json.obj(), enabled: Boolean = true): JsObject = Json.obj(
-    "enabled" -> enabled,
-    "debug" -> false,
-    "plugin" -> plugin,
-    "include" -> Json.arr(),
-    "exclude" -> Json.arr(),
-    "config" -> config,
-    "bound_listeners" -> Json.arr(),
-    "plugin_index" -> index,
-  )
-
-  private def updatePlugin(route: JsObject, plugin: String)(f: JsObject => JsObject): JsObject =
-    route ++ Json.obj("plugins" -> pluginsOf(route).map(p => if (p.select("plugin").asOptString.contains(plugin)) f(p) else p))
 
   // the plugins every workspace route carries, the ip lists being only enabled with at least one address
   private def ensureStudioPlugins(route: JsObject): JsObject = {
@@ -2516,35 +2351,9 @@ class AiStudioApi(env: Env, ext: AiExtension) {
   // routes
   /////////////////////////////////////////////////////////////////////////////////////////////////
 
-  private def route(method: String, path: String, wantsBody: Boolean = false)(handle: AiStudioApiRequest ?=> Future[Result]): AdminExtensionAdminApiRoute =
-    AdminExtensionAdminApiRoute(
-      method = method,
-      path = s"$apiPath$path",
-      wantsBody = wantsBody,
-      handle = (ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]) => {
-        val fuBody: Future[JsValue] = body match {
-          case None => JsNull.vfuture
-          case Some(src) => src.runFold(ByteString.empty)(_ ++ _).map { bytes =>
-            if (bytes.isEmpty) JsNull else Try(Json.parse(bytes.utf8String)).getOrElse(throw badRequest("the body is not valid json"))
-          }
-        }
-        fuBody.flatMap(json => handle(using AiStudioApiRequest(ctx, req, apikey, json))).recover {
-          case e: AiStudioApiError => e.result
-          case e: Throwable =>
-            logger.error(s"error while handling ai studio api call $method ${req.path}", e)
-            Results.InternalServerError(Json.obj("error" -> "internal_error", "error_description" -> e.getMessage))
-        }
-      }
-    )
-
-  private def call(using r: AiStudioApiRequest): AiStudioApiRequest = r
-
   /////////////////////////////////////////////////////////////////////////////////////////////////
   // information and calls on behalf of a user
   /////////////////////////////////////////////////////////////////////////////////////////////////
-
-  // the build of the extension, when it runs from its jar
-  private val version: String = Option(getClass.getPackage).flatMap(p => Option(p.getImplementationVersion)).getOrElse("dev")
 
   // What this api offers beyond the routes of its first version: a client built against it (AI Studio Enterprise)
   // checks the ones it needs before starting
@@ -2603,8 +2412,6 @@ class AiStudioApi(env: Env, ext: AiExtension) {
     )
 
   private def withWorkspace(f: Workspace => Future[Result])(using r: AiStudioApiRequest): Future[Result] = workspace(r.param("id")).flatMap(f)
-
-  private def ok(json: JsValue): Result = Results.Ok(json)
 
   val routes: Seq[AdminExtensionAdminApiRoute] = Seq(
 

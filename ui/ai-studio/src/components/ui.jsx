@@ -220,8 +220,11 @@ export function Toggle({ value, onChange, disabled, title }) {
   );
 }
 
+// the fields of the studios are never sign-in fields: password managers leave them alone (a page can still ask)
+const NOT_A_LOGIN = { autoComplete: 'off', 'data-1p-ignore': 'true', 'data-lpignore': 'true', 'data-bwignore': 'true', 'data-form-type': 'other' };
+
 export function TextInput({ value, onChange, className = '', ...props }) {
-  return <input className={`input ${className}`} value={value ?? ''} onChange={(e) => onChange(e.target.value)} {...props} />;
+  return <input className={`input ${className}`} value={value ?? ''} onChange={(e) => onChange(e.target.value)} {...NOT_A_LOGIN} {...props} />;
 }
 
 export function NumberInput({ value, onChange, className = '', allowEmpty = true, ...props }) {

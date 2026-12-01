@@ -379,7 +379,7 @@ class OllamaAiChatClient(api: OllamaAiApi, options: OllamaAiChatClientOptions, i
 
   override def call(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     val obody = originalBody.asObject - "messages" - "provider"
-    val mergedOptions = (if (options.allowConfigOverride) options.jsonForCall.deepMerge(obody) else options.jsonForCall)
+    val mergedOptions = (ClientTools.merged(options.jsonForCall, obody, options.allowConfigOverride, attrs))
     val finalModel: String = mergedOptions.select("model").asOptString.orElse(computeModel(mergedOptions)).getOrElse("--")
     val mergedOptionsWithoutModel = mergedOptions - "model"
     val startTime = System.currentTimeMillis()
@@ -455,7 +455,7 @@ class OllamaAiChatClient(api: OllamaAiApi, options: OllamaAiChatClientOptions, i
       client.stream(prompt, attrs, originalBody)
     } else {
       val obody = originalBody.asObject - "messages" - "provider"
-      val mergedOptions = (if (options.allowConfigOverride) options.jsonForCall.deepMerge(obody) else options.jsonForCall)
+      val mergedOptions = (ClientTools.merged(options.jsonForCall, obody, options.allowConfigOverride, attrs))
       val finalModel: String = mergedOptions.select("model").asOptString.orElse(computeModel(mergedOptions)).getOrElse("--")
       val mergedOptionsWithoutModel = mergedOptions - "model"
       api.stream("POST", "/api/chat", Some(Json.obj(
@@ -530,7 +530,7 @@ class OllamaAiChatClient(api: OllamaAiApi, options: OllamaAiChatClientOptions, i
 
   override def completion(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     val body = originalBody.asObject - "messages" - "provider" - "prompt"
-    val mergedOptions = if (options.allowConfigOverride) options.jsonForCall.deepMerge(body) else options.jsonForCall
+    val mergedOptions = ClientTools.merged(options.jsonForCall, body, options.allowConfigOverride, attrs)
     val finalModel: String = mergedOptions.select("model").asOptString.getOrElse(options.model)
     val headMessage = prompt.messages.head
     val images = headMessage.images

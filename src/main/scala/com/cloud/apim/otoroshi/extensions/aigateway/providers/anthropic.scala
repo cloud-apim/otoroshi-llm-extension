@@ -636,7 +636,7 @@ class AnthropicChatClient(api: AnthropicApi, options: AnthropicChatClientOptions
   // `/v1/messages/count_tokens` of Anthropic: the body of the call, without what only matters to an answer
   override def countTokens(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Option[Either[JsValue, Long]]] = {
     val obody = originalBody.asObject - "messages" - "provider"
-    val mergedOptions = (if (options.allowConfigOverride) options.jsonForCall.deepMerge(obody) else options.jsonForCall).applyOn(transformOpenAIInputBodyToProviderInputBody)
+    val mergedOptions = (ClientTools.merged(options.jsonForCall, obody, options.allowConfigOverride, attrs)).applyOn(transformOpenAIInputBodyToProviderInputBody)
     val (system, otherMessages) = prompt.messages.partition(_.isSystem)
     val messages = JsArray(transformOpenAiMessagesToAnthropic(prompt.copy(messages = otherMessages).jsonWithFlavor(ChatMessageContentFlavor.Anthropic, ReasoningInput.AnthropicBlocks).as[Seq[JsObject]]))
     val systemMessages = JsArray(system.map(_.json(ChatMessageContentFlavor.Anthropic)))
@@ -654,7 +654,7 @@ class AnthropicChatClient(api: AnthropicApi, options: AnthropicChatClientOptions
 
   override def call(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     val obody = originalBody.asObject - "messages" - "provider"
-    val mergedOptions = (if (options.allowConfigOverride) options.jsonForCall.deepMerge(obody) else options.jsonForCall).applyOn(transformOpenAIInputBodyToProviderInputBody).applyOn(cleanupDeprecatedSamplingParams).applyOn(AnthropicModels.cleanupSamplingParamsWhenThinking)
+    val mergedOptions = (ClientTools.merged(options.jsonForCall, obody, options.allowConfigOverride, attrs)).applyOn(transformOpenAIInputBodyToProviderInputBody).applyOn(cleanupDeprecatedSamplingParams).applyOn(AnthropicModels.cleanupSamplingParamsWhenThinking)
     val finalModel = mergedOptions.select("model").asOptString.orElse(computeModel(mergedOptions)).getOrElse("--")
     val (system, otherMessages) = prompt.messages.partition(_.isSystem)
     val messages = JsArray(transformOpenAiMessagesToAnthropic(prompt.copy(messages = otherMessages).jsonWithFlavor(ChatMessageContentFlavor.Anthropic, ReasoningInput.AnthropicBlocks).as[Seq[JsObject]]))
@@ -752,7 +752,7 @@ class AnthropicChatClient(api: AnthropicApi, options: AnthropicChatClientOptions
 
   override def stream(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
     val body = originalBody.asObject - "messages" - "provider"
-    val mergedOptions = (if (options.allowConfigOverride) options.jsonForCall.deepMerge(body) else options.jsonForCall).applyOn(transformOpenAIInputBodyToProviderInputBody).applyOn(cleanupDeprecatedSamplingParams).applyOn(AnthropicModels.cleanupSamplingParamsWhenThinking)
+    val mergedOptions = (ClientTools.merged(options.jsonForCall, body, options.allowConfigOverride, attrs)).applyOn(transformOpenAIInputBodyToProviderInputBody).applyOn(cleanupDeprecatedSamplingParams).applyOn(AnthropicModels.cleanupSamplingParamsWhenThinking)
     val finalModel = mergedOptions.select("model").asOptString.orElse(computeModel(mergedOptions)).getOrElse("--")
     val (system, otherMessages) = prompt.messages.partition(_.isSystem)
     val messages = JsArray(transformOpenAiMessagesToAnthropic(prompt.copy(messages = otherMessages).jsonWithFlavor(ChatMessageContentFlavor.Anthropic, ReasoningInput.AnthropicBlocks).as[Seq[JsObject]]))
