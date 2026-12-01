@@ -18,8 +18,9 @@ workspace, you:
 - **secure it** with API keys, OAuth2 through your own identity provider (Keycloak, Auth0, Entra ID…),
   or open it to everyone, tool by tool, with the Threat Studio on its route;
 - **test it** tool by tool in a playground, or in a chat with a model that uses its tools;
-- **watch it**: activity, tools, clients and end users, upstreams, the audit trail of every call,
-  uptime of what it relies on, alerts on Slack, Teams or Discord, and a printable report;
+- **watch it**: activity, tools, clients and end users, upstreams, the audit trail of every call —
+  sealed, and anchored with a timestamp authority and a locked bucket to prove it untouched —, uptime
+  of what it relies on, alerts on Slack, Teams or Discord, and a printable report;
 - **publish it in ChatGPT**, with every check of the app directory done on the server as it is, its
   submission sheet ready to import, and new versions reviewed while the published one keeps serving.
 
@@ -43,6 +44,8 @@ MCP Studio is **experimental**: its screens and behavior may change in future re
 - **The Threat Studio** (optional): when the WAF extension is installed, a server can be covered by it
   from its security tab.
 - **An LLM provider** of the extension, for the test chat.
+- **A timestamp authority and an S3 bucket** (optional), to anchor the seals of the audit trail with
+  third parties (see [a sealed audit trail](#a-sealed-audit-trail)).
 
 ## Opening MCP Studio
 
