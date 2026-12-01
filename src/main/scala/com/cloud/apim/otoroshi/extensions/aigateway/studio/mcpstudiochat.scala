@@ -236,7 +236,123 @@ trait McpStudioChatApi extends McpStudioApps {
 
   private val Email = "^[^@\\s]+@[^@\\s]+$".r
 
-  protected def chatRoutes: Seq[AdminExtensionAdminApiRoute] = Seq(
+  /////////////////////////////////////////////////////////////////////////////////////////////////
+  // test profiles: a model, its settings, a system prompt, who the tools are called as and the approval policy,
+  // kept in the workspace (`settings.chat_profiles`) for every tester of the workspace to reuse
+  /////////////////////////////////////////////////////////////////////////////////////////////////
+
+  private val Policies = Set("ask_unless_readonly", "ask", "auto")
+  private val Efforts = Set("", "low", "medium", "high")
+  private val MaxProfiles = 50
+
+  protected def profilesOf(ws: Workspace): Seq[JsObject] = ws.settings.select("chat_profiles").asOpt[Seq[JsObject]].getOrElse(Seq.empty)
+  private def defaultProfileOf(ws: Workspace): Option[String] = ws.settings.select("default_chat_profile").asOptString.filter(_.nonEmpty)
+
+  private def profileJson(ws: Workspace, p: JsObject): JsObject = p ++ Json.obj("default" -> defaultProfileOf(ws).contains(p.select("id").asOptString.getOrElse("")))
+
+  private def nullable(form: JsObject, prev: JsObject, key: String)(f: JsValue => JsValue): JsValue =
+    if (has(form, key)) form.select(key).asOpt[JsValue].filter(_ != JsNull).map(f).getOrElse(JsNull) else prev.select(key).asOpt[JsValue].getOrElse(JsNull)
+
+  /** a profile as the form gives it: what it leaves out is kept */
+  private def profileFrom(ws: Workspace, form: JsObject, prev: JsObject)(using call: AiStudioApiRequest): Future[JsObject] = {
+    val name = (if (has(form, "name")) string(form, "name") else prev.select("name").asOptString).map(_.trim).filter(_.nonEmpty)
+      .getOrElse(throw badRequest("'name' is required"))
+    if (name.length > 80) throw badRequest("'name' is 80 characters at most")
+    def num(key: String, min: Double, max: Double): JsValue = nullable(form, prev, key) {
+      case JsNumber(n) if n >= min && n <= max => JsNumber(n)
+      case _ => throw badRequest(s"'$key' must be a number from $min to $max")
+    }
+    val policy = (if (has(form, "policy")) string(form, "policy") else prev.select("policy").asOptString).getOrElse("ask_unless_readonly")
+    if (!Policies.contains(policy)) throw badRequest(s"'policy' must be one of ${Policies.mkString(", ")}")
+    val effort = (if (has(form, "reasoning_effort")) string(form, "reasoning_effort") else prev.select("reasoning_effort").asOptString).getOrElse("")
+    if (!Efforts.contains(effort)) throw badRequest("'reasoning_effort' must be low, medium or high (or empty)")
+    val provider = (if (has(form, "provider")) string(form, "provider") else prev.select("provider").asOptString).map(_.trim).filter(_.nonEmpty)
+    val as = (if (has(form, "as")) string(form, "as") else prev.select("as").asOptString).map(_.trim).filter(_.nonEmpty)
+    val server = (if (has(form, "server")) string(form, "server") else prev.select("server").asOptString).map(_.trim).filter(_.nonEmpty)
+    for {
+      _ <- provider match {
+        case None => ().vfuture
+        // a provider the caller can use, like the chat itself
+        case Some(pid) => Providers.get(pid).map(p => if (p.isEmpty) throw badRequest(s"the provider '$pid' can not be used"))
+      }
+      _ <- as match {
+        case None => ().vfuture
+        case Some(clientId) => Apikeys.list(ws.id).map(keys => if (!keys.exists(_.select("clientId").asOptString.contains(clientId))) throw badRequest(s"the api key '$clientId' does not belong to this workspace"))
+      }
+      _ <- server match {
+        case None => ().vfuture
+        case Some(sid) => serversOf(ws.id).map(servers => if (!servers.exists(s => McpVirtualServers.idOf(s) == sid)) throw badRequest(s"the server '$sid' does not belong to this workspace"))
+      }
+    } yield Json.obj(
+      "id" -> prev.select("id").asOptString.getOrElse(s"chat-profile_${randomId(12)}"),
+      "name" -> name,
+      "description" -> (if (has(form, "description")) string(form, "description").getOrElse("") else prev.select("description").asOptString.getOrElse("")).take(500),
+      "provider" -> provider.map(JsString.apply).getOrElse(JsNull).as[JsValue],
+      "model" -> nullable(form, prev, "model") { case JsString(m) if m.trim.nonEmpty => JsString(m.trim.take(200)); case _ => JsNull },
+      "server" -> server.map(JsString.apply).getOrElse(JsNull).as[JsValue],
+      // null: the prompt of the studio
+      "system" -> nullable(form, prev, "system") { case JsString(v) => JsString(v.take(20000)); case _ => throw badRequest("'system' must be a text, or null for the prompt of the studio") },
+      "temperature" -> num("temperature", 0, 2),
+      "max_tokens" -> num("max_tokens", 1, 1000000),
+      "reasoning_effort" -> effort,
+      "policy" -> policy,
+      "max_steps" -> (if (has(form, "max_steps")) num("max_steps", 1, 50) else prev.select("max_steps").asOpt[JsValue].getOrElse(JsNumber(10))),
+      "as" -> as.map(JsString.apply).getOrElse(JsNull).as[JsValue],
+      "client_hints" -> boolean(form, "client_hints").orElse(prev.select("client_hints").asOptBoolean).getOrElse(true),
+      "disabled_tools" -> (if (has(form, "disabled_tools")) strings(form, "disabled_tools").getOrElse(Seq.empty) else stringsOf(prev.select("disabled_tools"))).map(_.trim).filter(_.nonEmpty).distinct,
+      "updated_at" -> System.currentTimeMillis(),
+    )
+  }
+
+  private def saveProfiles(ws: Workspace, profiles: Seq[JsObject], default: Option[String])(using call: AiStudioApiRequest): Future[Workspace] =
+    Workspaces.update(ws.entity ++ Json.obj("settings" -> ((ws.settings - "default_chat_profile") ++ Json.obj("chat_profiles" -> profiles) ++
+      default.map(d => Json.obj("default_chat_profile" -> d)).getOrElse(Json.obj())))).map(e => Workspace(ws.id, e))
+
+  // the profile used for the new conversations: the one asked, the one it was, or none
+  private def defaultAfter(ws: Workspace, form: JsObject, id: String): Option[String] = boolean(form, "default") match {
+    case Some(true) => Some(id)
+    case Some(false) => defaultProfileOf(ws).filterNot(_ == id)
+    case None => defaultProfileOf(ws)
+  }
+
+  protected def chatProfileRoutes: Seq[AdminExtensionAdminApiRoute] = Seq(
+    route("GET", "/workspaces/:id/chat/profiles") {
+      withWorkspace(ws => ok(JsArray(profilesOf(ws).map(profileJson(ws, _)))).vfuture)
+    },
+    route("POST", "/workspaces/:id/chat/profiles", wantsBody = true) {
+      withWorkspace { ws =>
+        writable(ws)
+        if (profilesOf(ws).size >= MaxProfiles) throw badRequest(s"a workspace has $MaxProfiles profiles at most")
+        for {
+          profile <- profileFrom(ws, call.form, Json.obj())
+          id = profile.select("id").asString
+          saved <- saveProfiles(ws, profilesOf(ws) :+ profile, defaultAfter(ws, call.form, id))
+        } yield play.api.mvc.Results.Created(profileJson(saved, profile))
+      }
+    },
+    route("PUT", "/workspaces/:id/chat/profiles/:pid", wantsBody = true) {
+      withWorkspace { ws =>
+        writable(ws)
+        val pid = call.param("pid")
+        val prev = profilesOf(ws).find(_.select("id").asOptString.contains(pid)).getOrElse(throw notFound("profile not found"))
+        for {
+          profile <- profileFrom(ws, call.form, prev)
+          saved <- saveProfiles(ws, profilesOf(ws).map(p => if (p.select("id").asOptString.contains(pid)) profile else p), defaultAfter(ws, call.form, pid))
+        } yield ok(profileJson(saved, profile))
+      }
+    },
+    route("DELETE", "/workspaces/:id/chat/profiles/:pid") {
+      withWorkspace { ws =>
+        writable(ws)
+        val pid = call.param("pid")
+        if (!profilesOf(ws).exists(_.select("id").asOptString.contains(pid))) throw notFound("profile not found")
+        saveProfiles(ws, profilesOf(ws).filterNot(_.select("id").asOptString.contains(pid)), defaultProfileOf(ws).filterNot(_ == pid))
+          .map(_ => play.api.mvc.Results.NoContent)
+      }
+    },
+  )
+
+  protected def chatRoutes: Seq[AdminExtensionAdminApiRoute] = chatProfileRoutes ++ Seq(
     // the models the chat can pick on a provider, as the backoffice route lists them
     route("GET", "/workspaces/:id/chat/models/:pid", wantsBody = false) {
       withWorkspace { _ =>

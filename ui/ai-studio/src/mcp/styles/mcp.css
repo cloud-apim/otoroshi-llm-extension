@@ -169,3 +169,13 @@ td.mono .badge, .check .badge { margin-left: 6px; vertical-align: middle; }
 .integrity { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 14px; background: var(--surface); }
 .integrity.ok { border-color: var(--positive-text); }
 .integrity.ko { border-color: var(--negative-text); }
+
+/* the test profiles of the chat */
+.mcp-chat .chat-head .profile-picker { width: 190px; max-width: 190px; }
+.profile-part { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; }
+
+/* raw events */
+.table.events td { vertical-align: middle; }
+.ip-cell { display: inline-flex; align-items: baseline; gap: 6px; max-width: 320px; min-width: 0; }
+.ip-cell .flag { font-size: 15px; line-height: 1; }
+.ip-cell .truncate { max-width: 180px; }

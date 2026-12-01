@@ -1395,5 +1395,145 @@ object AiGatewayQueries {
     lazy val all: Seq[AnalyticsQuery] = Seq(Failures, Availability, Status, LatencyTs, AvailabilityTs, Incidents)
   }
 
-  lazy val all: Seq[AnalyticsQuery] = Llm.all ++ Budgets.all ++ Alerts.all ++ Mcp.all ++ Probes.all
+  // =================================================================================================
+  // The gateway requests of the MCP servers, one by one: what the reference MCP backoffice shows as its raw events
+  // =================================================================================================
+
+  object McpGateway {
+
+    // the table of the gateway events of the core exporter
+    private def t(s: UserAnalyticsExporterSettings): String = otoroshi.next.analytics.exporter.AnalyticsSchema.fullTable(s)
+
+    private val RouteIdPattern = "^[A-Za-z0-9_.:-]{1,128}$".r
+    private val IpPattern = "^[0-9A-Fa-f:.]{2,64}$".r
+    private val RouteIdsParam = QueryParam("route_ids", "array", JsNull, "Only the requests of these routes (the servers of an MCP Studio workspace). None: every route")
+    private val Raw = "(CASE WHEN jsonb_typeof(raw) = 'string' THEN (raw #>> '{}')::jsonb ELSE raw END)"
+    private val Path = s"$Raw->'to'->>'uri'"
+
+    private def routes(ctx: QueryContext): Option[String] = (ctx.params \ "route_ids").asOpt[Seq[String]].map { ids =>
+      val safe = ids.map(_.trim).filter(RouteIdPattern.matches)
+      if (safe.isEmpty) "1 = 0" else s"route_id IN (${safe.map(i => s"'$i'").mkString(", ")})"
+    }
+
+    private final class Binder(start: Int) {
+      val clauses = scala.collection.mutable.ListBuffer[String]()
+      val values  = scala.collection.mutable.ListBuffer[AnyRef]()
+      private var idx = start
+      def bind(clause: String, vs: AnyRef*): Unit = {
+        var c = clause
+        vs.foreach { v =>
+          c = c.replaceFirst("\\?", s"\\$$$idx")
+          values += v
+          idx += 1
+        }
+        clauses += c
+      }
+      def raw(clause: String): Unit = clauses += clause
+      def sql: String = clauses.mkString(" AND ")
+    }
+
+    private def param(ctx: QueryContext, name: String): Option[String] = (ctx.params \ name).asOpt[String].map(_.trim).filter(_.nonEmpty)
+
+    private def rowJson(row: io.vertx.sqlclient.Row): JsObject = JsObject((0 until row.size()).map { i =>
+      row.getColumnName(i) -> (row.getValue(i) match {
+        case null                             => JsNull
+        case v: java.time.OffsetDateTime      => QueryHelpers.jsTs(v)
+        case v: java.lang.Boolean             => JsBoolean(v)
+        case v: java.lang.Number              => JsNumber(BigDecimal(v.toString))
+        case v: io.vertx.core.json.JsonObject => Json.parse(v.encode())
+        case v: String if row.getColumnName(i) == "raw" => scala.util.Try(Json.parse(v)).getOrElse(JsString(v))
+        case v                                => JsString(v.toString)
+      })
+    })
+
+    private val LogColumns = Seq(
+      "id", "ts", "route_id", "route_name", "method", "domain", s"$Path AS path", "status", "err", "duration_ms", "overhead_ms",
+      "backend_ms", "data_in", "data_out", "from_ip", "country", "user_agent", "apikey_id", "user_email", "protocol"
+    )
+
+    val RequestsLog = q("cloudapim_mcp_gateway_requests_log", "Gateway requests log", "The requests the gateway served on the routes of the MCP servers, newest first: method, path, status, durations, client address and agent. Page with `before` and `before_id`.", AnalyticsShape.Table, "table", params = Seq(
+      QueryParam("limit", "int", JsNumber(50), "Number of requests (max 500)"),
+      QueryParam("before", "int", JsNull, "Only the requests older than this instant (epoch millis), for the next page"),
+      QueryParam("before_id", "string", JsNull, "The id of the last row of the page, with `before`"),
+      QueryParam("status", "string", JsNull, "2xx, 3xx, 4xx, 5xx or errors"),
+      QueryParam("ip", "string", JsNull, "Only the requests of this client address"),
+      QueryParam("search", "string", JsNull, "Text searched in the path, the host, the agent, the key and the user"),
+      RouteIdsParam
+    )) { ctx =>
+      given ExecutionContext = ctx.ec
+      val (where, vals) = FilterSql.whereClause(ctx.filters)
+      val b = new Binder(vals.size + 1)
+      routes(ctx).foreach(b.raw)
+      (ctx.params \ "before").asOpt[Long].foreach { millis =>
+        val ts = java.time.OffsetDateTime.ofInstant(java.time.Instant.ofEpochMilli(millis), java.time.ZoneOffset.UTC)
+        param(ctx, "before_id") match {
+          case Some(id) => b.bind("(ts < ? OR (ts = ? AND id < ?))", ts, ts, id)
+          case None     => b.bind("ts < ?", ts)
+        }
+      }
+      param(ctx, "status").collect {
+        case "2xx"    => b.raw("status >= 200 AND status < 300")
+        case "3xx"    => b.raw("status >= 300 AND status < 400")
+        case "4xx"    => b.raw("status >= 400 AND status < 500")
+        case "5xx"    => b.raw("status >= 500")
+        case "errors" => b.raw("(err = true OR status >= 400)")
+      }
+      param(ctx, "ip").filter(IpPattern.matches).foreach(v => b.bind("from_ip = ?", v))
+      param(ctx, "search").foreach(v => b.bind(s"($Path ILIKE ? OR domain ILIKE ? OR user_agent ILIKE ? OR apikey_id ILIKE ? OR user_email ILIKE ?)", Seq.fill(5)(s"%$v%")*))
+      val limit = (ctx.params \ "limit").asOpt[Int].getOrElse(50).max(1).min(500)
+      val sql = s"SELECT ${LogColumns.mkString(", ")} FROM ${t(ctx.settings)}${and(where, b.sql)} ORDER BY ts DESC, id DESC LIMIT $limit"
+      QueryHelpers.runSelect(ctx.pool, sql, vals ++ b.values).map { rows =>
+        val items = rows.map(rowJson)
+        val done = rows.size < limit
+        QueryResult(AnalyticsShape.Table, Json.obj(
+          "items" -> JsArray(items),
+          "next_before" -> (if (done) JsNull else items.lastOption.flatMap(i => (i \ "ts").asOpt[JsValue]).getOrElse(JsNull)),
+          "next_before_id" -> (if (done) JsNull else items.lastOption.flatMap(i => (i \ "id").asOpt[JsValue]).getOrElse(JsNull)),
+        ), JsArray(items))
+      }
+    }
+
+    val TopIps = q("cloudapim_mcp_gateway_top_ips", "Client addresses", "The client addresses of the period by request count: their errors, the servers they called, when they were seen last, and their agent.", AnalyticsShape.Table, "table", params = Seq(
+      QueryParam("top_n", "int", JsNumber(20), "Number of addresses (max 200)"),
+      RouteIdsParam
+    )) { ctx =>
+      given ExecutionContext = ctx.ec
+      val (where, vals) = FilterSql.whereClause(ctx.filters)
+      val limit = (ctx.params \ "top_n").asOpt[Int].getOrElse(20).max(1).min(200)
+      val extra = (routes(ctx).toSeq :+ "from_ip IS NOT NULL").mkString(" AND ")
+      val sql =
+        s"""SELECT from_ip, COUNT(*) AS requests, COUNT(*) FILTER (WHERE err = true OR status >= 400) AS errors,
+           |  COUNT(DISTINCT route_id) AS servers, MAX(ts) AS last_seen, MAX(country) AS country,
+           |  (array_agg(user_agent ORDER BY ts DESC))[1] AS user_agent
+           |FROM ${t(ctx.settings)}${and(where, extra)} GROUP BY from_ip ORDER BY requests DESC LIMIT $limit""".stripMargin
+      QueryHelpers.runSelect(ctx.pool, sql, vals).map { rows =>
+        val items = rows.map(rowJson)
+        QueryResult(AnalyticsShape.Table, Json.obj("items" -> JsArray(items)), JsArray(items))
+      }
+    }
+
+    val RequestDetail = q("cloudapim_mcp_gateway_request_detail", "Gateway request", "One request of the gateway as the gateway recorded it, the raw event.", AnalyticsShape.Table, "table", params = Seq(
+      QueryParam("id", "string", JsNull, "The request"),
+      RouteIdsParam
+    )) { ctx =>
+      given ExecutionContext = ctx.ec
+      param(ctx, "id") match {
+        case None => Future.successful(QueryResult(AnalyticsShape.Table, Json.obj("items" -> Json.arr()), Json.arr()))
+        case Some(id) =>
+          val (where, vals) = FilterSql.whereClause(ctx.filters)
+          val b = new Binder(vals.size + 1)
+          b.bind("id = ?", id)
+          routes(ctx).foreach(b.raw)
+          val sql = s"SELECT id, ts, raw FROM ${t(ctx.settings)}${and(where, b.sql)} LIMIT 1"
+          QueryHelpers.runSelect(ctx.pool, sql, vals ++ b.values).map { rows =>
+            val items = rows.map(rowJson)
+            QueryResult(AnalyticsShape.Table, Json.obj("items" -> JsArray(items)), JsArray(items))
+          }
+      }
+    }
+
+    lazy val all: Seq[AnalyticsQuery] = Seq(RequestsLog, TopIps, RequestDetail)
+  }
+
+  lazy val all: Seq[AnalyticsQuery] = Llm.all ++ Budgets.all ++ Alerts.all ++ Mcp.all ++ Probes.all ++ McpGateway.all
 }

@@ -942,5 +942,52 @@ class McpStudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     expect(mcpStudio("DELETE", s"/workspaces/$wsId"), 204)
   }
 
+  test("test profiles of the chat: a model, its settings, a prompt, who the tools are called as, kept in the workspace") {
+    val wsId = expect(mcpStudio("POST", "/workspaces", Json.obj("name" -> "Profiles")), 201).select("id").asString
+    val kid = expect(mcpStudio("POST", s"/workspaces/$wsId/apikeys", Json.obj("name" -> "reviewer")), 201).select("client_id").asString
+    val base = s"/workspaces/$wsId/chat/profiles"
+    assertEquals(expect(mcpStudio("GET", base), 200).as[Seq[JsObject]], Seq.empty[JsObject])
+    // what is checked: a name, the values the chat knows, a key and a provider the caller can use
+    expect(mcpStudio("POST", base, Json.obj()), 400)
+    expect(mcpStudio("POST", base, Json.obj("name" -> "x", "policy" -> "whatever")), 400)
+    expect(mcpStudio("POST", base, Json.obj("name" -> "x", "temperature" -> 3)), 400)
+    expect(mcpStudio("POST", base, Json.obj("name" -> "x", "as" -> "someone-else")), 400)
+    expect(mcpStudio("POST", base, Json.obj("name" -> "x", "provider" -> "provider_nope")), 400)
+    val reviewer = expect(mcpStudio("POST", base, Json.obj(
+      "name" -> "OpenAI reviewer", "model" -> "gpt-4.1-mini", "system" -> "You review the app as OpenAI does.", "temperature" -> 0.2,
+      "policy" -> "auto", "max_steps" -> 6, "as" -> kid, "client_hints" -> true, "disabled_tools" -> Json.arr("cancel_booking"), "default" -> true,
+    )), 201)
+    val pid = reviewer.select("id").asString
+    assertEquals(reviewer.select("default").as[Boolean], true)
+    assertEquals(reviewer.select("as").asOptString, Some(kid))
+    assertEquals(reviewer.select("disabled_tools").as[Seq[String]], Seq("cancel_booking"))
+    val careful = expect(mcpStudio("POST", base, Json.obj("name" -> "Careful", "policy" -> "ask", "default" -> true)), 201)
+    // one default at most: the last one asked
+    val listed = expect(mcpStudio("GET", base), 200).as[Seq[JsObject]]
+    assertEquals(listed.map(p => p.select("name").asString -> p.select("default").as[Boolean]), Seq("OpenAI reviewer" -> false, "Careful" -> true))
+    assertEquals(listed.head.select("system").asOptString, Some("You review the app as OpenAI does."))
+    assertEquals(careful.select("system").asOpt[String], None)
+    // a part given changes, the rest stays
+    val updated = expect(mcpStudio("PUT", s"$base/$pid", Json.obj("temperature" -> play.api.libs.json.JsNull, "system" -> play.api.libs.json.JsNull)), 200)
+    assertEquals(updated.select("temperature").asOpt[Double], None)
+    assertEquals(updated.select("system").asOpt[String], None)
+    assertEquals(updated.select("model").asOptString, Some("gpt-4.1-mini"))
+    assertEquals(updated.select("max_steps").as[Int], 6)
+    // kept apart from the settings of the workspace, which can not overwrite them
+    val ws = expect(mcpStudio("GET", s"/workspaces/$wsId"), 200)
+    assertEquals(ws.select("settings").select("chat_profiles").asOpt[JsValue], None)
+    expect(mcpStudio("PATCH", s"/workspaces/$wsId", Json.obj("settings" -> Json.obj("chat_profiles" -> Json.arr(), "chat_provider" -> play.api.libs.json.JsNull))), 200)
+    assertEquals(expect(mcpStudio("GET", base), 200).as[Seq[JsObject]].size, 2)
+    expect(mcpStudio("DELETE", s"$base/${careful.select("id").asString}"), 204)
+    assertEquals(expect(mcpStudio("GET", base), 200).as[Seq[JsObject]].map(_.select("default").as[Boolean]), Seq(false))
+    expect(mcpStudio("DELETE", s"$base/nope"), 404)
+    // a reader sees them, and changes nothing
+    val reader = adminApikey("mcp-profile-reader", Json.arr(Json.obj("tenant" -> "default:r", "teams" -> Json.arr(s"team_mcp_studio_$wsId:r"))))
+    eventually("the reader key") { mcpStudioAs(reader, "GET", "/workspaces").status == 200 }
+    assertEquals(mcpStudioAs(reader, "GET", base).status, 200)
+    assertEquals(mcpStudioAs(reader, "POST", base, Json.obj("name" -> "mine")).status, 403)
+    expect(mcpStudio("DELETE", s"/workspaces/$wsId"), 204)
+  }
+
   def aiEntityOf(group: String, plural: String, id: String): Option[JsObject] = entity(group, plural, id)
 }

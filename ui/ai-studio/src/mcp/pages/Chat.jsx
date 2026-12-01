@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useCan, useWorkspace } from '../App';
-import { Badge, Checks, Drawer, Empty, ErrorAlert, Field, Loading, NumberInput, Select, TextArea, Toggle, useAsync, useConfirm, useToast } from '../../components/ui';
+import { Badge, Checks, Drawer, Empty, ErrorAlert, Field, Loading, Modal, NumberInput, Select, TextArea, TextInput, Toggle, useAsync, useConfirm, useToast } from '../../components/ui';
 import { Markdown } from '../../components/Markdown';
 import { Icon } from '../../components/icons';
 import { backend } from '../../lib/backend';
@@ -22,6 +22,8 @@ import {
   needsApproval,
   newId,
   POLICIES,
+  profileDiffers,
+  profileOf,
   rememberChoice,
   resultForModel,
   streamCompletion,
@@ -29,6 +31,7 @@ import {
   titleOf,
   toMarkdown,
   totalsOf,
+  withProfile,
 } from '../lib/chat';
 
 const EFFORTS = [
@@ -259,13 +262,128 @@ function AnswerMeta({ meta, provider }) {
   );
 }
 
-function SettingsDrawer({ open, onClose, conv, onChange, tools, workspace, server }) {
+/**
+ * The test profiles of the workspace from a conversation: the one it uses, saved again with what changed, a new one
+ * made of the conversation, the one new conversations start with.
+ */
+function ProfilePart({ workspace, conv, profiles, onProfiles, onChange }) {
+  const can = useCan();
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [saving, setSaving] = useState(null);
+  const current = profiles.find((p) => p.id === conv.profile) || null;
+  const write = can('config:write');
+  const changed = current && profileDiffers(conv, current);
+  const run = (op, input, message) =>
+    backend
+      .run(op, workspace.id, input)
+      .then((saved) => {
+        toast.success(message);
+        onProfiles();
+        return saved;
+      })
+      .catch((e) => {
+        toast.error(e);
+        throw e;
+      });
+  return (
+    <div className="stack tight profile-part">
+      <div className="row between">
+        <span className="label-small">Test profile</span>
+        {current ? (
+          <span className="row" style={{ gap: 6 }}>
+            <strong className="small">{current.name}</strong>
+            {current.default && <Badge kind="info">for new conversations</Badge>}
+            {changed && <Badge kind="warning">changed here</Badge>}
+          </span>
+        ) : (
+          <span className="faint small">none: the settings of this conversation only</span>
+        )}
+      </div>
+      {write && (
+        <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+          {current && changed && (
+            <button className="btn sm" onClick={() => run('chat.profiles.update', { pid: current.id, body: profileOf(conv) }, `${current.name} saved`).catch(() => {})}>
+              Save into {current.name}
+            </button>
+          )}
+          <button className="btn sm" onClick={() => setSaving({ name: '', description: '', default: profiles.length === 0 })}>
+            <Icon name="plus" />
+            Save as a profile
+          </button>
+          {current && (
+            <button className="btn sm ghost" onClick={() => run('chat.profiles.update', { pid: current.id, body: { default: !current.default } }, current.default ? 'New conversations start without a profile' : `New conversations start with ${current.name}`).catch(() => {})}>
+              {current.default ? 'Not for new conversations' : 'Use for new conversations'}
+            </button>
+          )}
+          {current && (
+            <button
+              className="btn sm ghost"
+              onClick={() =>
+                confirm({ title: `Delete the profile ${current.name}?`, message: 'The conversations made with it keep their settings.', danger: true, confirmLabel: 'Delete' }).then(
+                  (ok) => ok && run('chat.profiles.delete', { pid: current.id }, 'Profile deleted').then(() => onChange({ ...conv, profile: null })).catch(() => {})
+                )
+              }
+            >
+              <Icon name="trash" />
+            </button>
+          )}
+        </div>
+      )}
+      {saving && (
+        <Modal
+          open
+          onClose={() => setSaving(null)}
+          title="A new test profile"
+          footer={
+            <>
+              <button className="btn" onClick={() => setSaving(null)}>
+                Cancel
+              </button>
+              <button
+                className="btn primary"
+                disabled={!saving.name.trim()}
+                onClick={() =>
+                  run('chat.profiles.create', { body: { ...profileOf(conv), name: saving.name.trim(), description: saving.description, default: saving.default } }, 'Profile saved')
+                    .then((p) => {
+                      setSaving(null);
+                      onChange({ ...conv, profile: p.id });
+                    })
+                    .catch(() => {})
+                }
+              >
+                Save
+              </button>
+            </>
+          }
+        >
+          <div className="stack">
+            <div className="faint small">The model, the settings, the system prompt, who the tools are called as and how they are approved: what this conversation has now, for every tester of the workspace.</div>
+            <Field label="Name">
+              <TextInput value={saving.name} onChange={(name) => setSaving({ ...saving, name })} placeholder="OpenAI reviewer" autoFocus />
+            </Field>
+            <Field label="Description">
+              <TextInput value={saving.description} onChange={(description) => setSaving({ ...saving, description })} placeholder="What it tests" />
+            </Field>
+            <label className="check">
+              <Toggle value={!!saving.default} onChange={(v) => setSaving({ ...saving, default: v })} />
+              New conversations start with it
+            </label>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+function SettingsDrawer({ open, onClose, conv, onChange, tools, workspace, server, profiles, onProfiles }) {
   const s = conv.settings;
   const set = (patch) => onChange({ ...conv, settings: { ...s, ...patch } });
   const enabled = tools.map((t) => t.name).filter((n) => !(s.disabled_tools || []).includes(n));
   return (
     <Drawer title="Conversation settings" open={open} onClose={onClose}>
       <div className="stack">
+        <ProfilePart workspace={workspace} conv={conv} profiles={profiles} onProfiles={onProfiles} onChange={onChange} />
         <Field label="System prompt" hint="{server_name}, {server_description}, {instructions}, {date} and {user} are filled in.">
           <TextArea className="mono" rows={14} value={s.system === null ? DEFAULT_SYSTEM_PROMPT : s.system} onChange={(system) => set({ system })} />
         </Field>
@@ -364,6 +482,7 @@ export function ChatPage() {
   const servers = useAsync(() => backend.run('servers.list', workspace.id), [workspace.id]);
   const providers = useAsync(() => chatApi.models(workspace.id), [workspace.id]);
   const list = useAsync(() => chatApi.list(workspace.id), [workspace.id]);
+  const profiles = useAsync(() => backend.run('chat.profiles.list', workspace.id).catch(() => []), [workspace.id]);
   const [conv, setConv] = useState(null);
   const convRef = useRef(null);
   const [temporary, setTemporary] = useState(false);
@@ -382,6 +501,10 @@ export function ChatPage() {
 
   const serverList = servers.data || [];
   const providerList = providers.data || [];
+  const profileList = profiles.data || [];
+  // a profile is only applied with a provider the user can use
+  const usable = (p) => p && (!p.provider || providerList.some((x) => x.id === p.provider));
+  const defaultProfile = profileList.find((p) => p.default && usable(p)) || null;
   const server = conv ? serverList.find((s) => s.id === conv.server) : null;
   const provider = conv ? providerList.find((p) => p.id === conv.provider) : null;
   const preview = useAsync(
@@ -393,7 +516,7 @@ export function ChatPage() {
 
   // a first conversation, on the default model of the workspace and the first server
   useEffect(() => {
-    if (conv || !servers.data || !providers.data) return;
+    if (conv || !servers.data || !providers.data || !profiles.data) return;
     // the provider and the model last used here, else the model of the workspace, else the first one
     const last = lastChoice(workspace.id);
     const preferred = (workspace.settings && workspace.settings.chat_provider) || null;
@@ -401,9 +524,12 @@ export function ChatPage() {
     const p = fromLast || providerList.find((x) => x.id === preferred) || providerList[0];
     // a server and a prompt given by the page that opened the chat (a test case of a submission)
     const asked = query.server && serverList.find((x) => x.id === query.server);
-    commit(newConversation((asked || serverList[0] || {}).id, p && p.id, fromLast ? last.model : null), false);
+    const fresh0 = newConversation((asked || serverList[0] || {}).id, p && p.id, fromLast ? last.model : null);
+    // the profile new conversations start with, if the workspace has one
+    const started = defaultProfile ? withProfile(fresh0, defaultProfile) : fresh0;
+    commit(asked ? { ...started, server: asked.id } : started, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [servers.data, providers.data]);
+  }, [servers.data, providers.data, profiles.data]);
 
   useEffect(() => {
     if (bottom.current) bottom.current.scrollIntoView({ block: 'end' });
@@ -595,7 +721,10 @@ export function ChatPage() {
 
   const fresh = () => {
     if (busy) return;
-    commit(newConversation(conv && conv.server, conv && conv.provider, conv && conv.model), false);
+    const next = newConversation(conv && conv.server, conv && conv.provider, conv && conv.model);
+    // the profile of the conversation left, else the one of the workspace
+    const p = (conv && profileList.find((x) => x.id === conv.profile && usable(x))) || defaultProfile;
+    commit(p ? { ...withProfile(next, p), server: next.server || p.server } : next, false);
   };
 
   const remove = (c) =>
@@ -682,6 +811,23 @@ export function ChatPage() {
       <ConversationList list={list.data} current={conv.id} onOpen={open} onNew={fresh} onDelete={remove} onRename={rename} />
       <div className="chat-main">
         <div className="chat-head">
+          {profileList.length > 0 && (
+            <Select
+              className="profile-picker"
+              value={conv.profile || ''}
+              onChange={(pid) => {
+                const p = profileList.find((x) => x.id === pid);
+                if (!p) return patch((c) => ({ ...c, profile: null }), messages.length > 0);
+                if (!usable(p)) return toast.error(new Error(`The provider of ${p.name} can not be used here`));
+                if (p.provider) rememberChoice(workspace.id, p.provider, p.model || null);
+                patch((c) => withProfile(c, p), messages.length > 0);
+              }}
+              options={profileList.map((p) => ({ value: p.id, label: profileDiffers(conv, p) && p.id === conv.profile ? `${p.name} (changed)` : p.name }))}
+              placeholder="No profile"
+              disabled={busy}
+              title="A test profile of the workspace: its model, its settings, its prompt, who the tools are called as"
+            />
+          )}
           <Select value={conv.server || ''} onChange={(sid) => patch((c) => ({ ...c, server: sid }), messages.length > 0)} options={serverList.map((s) => ({ value: s.id, label: s.name }))} disabled={busy} />
           <Select
             value={conv.provider || ''}
@@ -887,7 +1033,17 @@ export function ChatPage() {
           <div className="disclaimer">The calls of the chat are real calls of the server, audited as the chat of MCP Studio. Its answers are billed to you.</div>
         </div>
       </div>
-      <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} conv={conv} onChange={(c) => commit(c, c.messages.length > 0)} tools={allTools} workspace={workspace} server={server} />
+      <SettingsDrawer
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        conv={conv}
+        onChange={(c) => commit(c, c.messages.length > 0)}
+        tools={allTools}
+        workspace={workspace}
+        server={server}
+        profiles={profileList}
+        onProfiles={profiles.reload}
+      />
       <DebugDrawer open={debugOpen} onClose={() => setDebugOpen(false)} conv={conv} />
     </div>
   );

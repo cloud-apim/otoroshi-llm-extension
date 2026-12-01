@@ -229,12 +229,19 @@ host:
   request and response;
 - delete a question or an answer (with the results of its tool calls) to replay a test from where it
   went wrong, edit and send a question again, or regenerate the last answer;
-- conversations are kept, can be renamed, exported in Markdown or JSON, or not kept at all (temporary).
+- conversations are kept, can be renamed, exported in Markdown or JSON, or not kept at all (temporary);
+- **test profiles** keep a way of testing for the whole workspace: a model and its settings, a system
+  prompt, the API key the tools are called as, the tools offered and how their calls are approved. Pick
+  one at the top of the chat, save the settings of a conversation as a new one or into the one it uses,
+  and choose the profile new conversations start with — the reviewer of an app store, a customer on the
+  website, a tester trying everything without being asked.
 
 The completions go through the provider with its whole chain: guardrails, budgets, costs, audit, for
 you as the user.
 
 ![The test chat: the model calls a tool of the server, its app shows in the conversation](/img/mcp-studio-chat.png)
+
+![The settings of a conversation and its test profile, used for the new conversations](/img/mcp-studio-chat-profile.png)
 
 ## Observe
 
@@ -244,6 +251,14 @@ you as the user.
   clients, users, API keys, and the conversations and end users ChatGPT names), **Upstreams**,
   **Gateway** (statuses, latency, overhead and traffic of every server together, or of one) and
   **Security** (Threat Studio, zero trust).
+- **Raw events**: on the Gateway page, every request of the servers as the gateway recorded it —
+  method, path, status, durations, client address — with the client addresses by request count, and on
+  the Security page, each decision of the Threat Studio (what fired, what it did, against whom) and the
+  requests its WAF rules inspected. A row opens the event as it was stored; an address shows the
+  requests it made.
+- **Where calls come from**: with the Threat Studio, the client addresses are located — country,
+  network (the cloud an assistant calls from, a hosting provider, an ISP) — from its geolocation and
+  network databases.
 - **Audit trail**: every call, one by one — server, method, tool, client, user, end user,
   conversation, IP, status, duration — filterable by tool, client, status, conversation and request,
   with the upstream calls made for it, and its arguments and result when the server keeps them
@@ -252,6 +267,10 @@ you as the user.
 - **Alerts**: failure rate, failures, p95 latency, no traffic, failing probes, blocked calls, posted to
   Slack, Microsoft Teams, Discord or any webhook, checked every minute.
 - **Report**: a printable summary of the period.
+
+![The client addresses of the servers, located, and their requests one by one](/img/mcp-studio-gateway-requests.png)
+
+![The decisions of the Threat Studio on the requests of the servers, with the network of each source](/img/mcp-studio-security-decisions.png)
 
 ### A sealed audit trail
 

@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useCan, useWorkspace } from '../App';
 import { Card, Empty, PageHeader, useAsync } from '../../components/ui';
 import { AreaChart, StackedBars } from '../../components/charts';
@@ -7,6 +8,7 @@ import { fmtDate, fmtInt, fmtMs, fmtNumber, fmtPercent } from '../../lib/format'
 import { useRouter } from '../../lib/router';
 import { barsOf, DataTable, Donut, HBars, mcpQuery, ObserveBar, QueryState, useObserve } from '../components/observe';
 import { ThreatStudioLink } from '../components/threatstudio';
+import { ClientAddresses, GatewayRequests, SecurityDecisions, WafTrail } from '../components/events';
 
 const fmtRate = (v) => fmtPercent(v);
 const bucketOf = (res) => res && res.meta && res.meta.bucket;
@@ -267,6 +269,8 @@ export function UpstreamsPage() {
 export function GatewayPage() {
   const { workspace } = useWorkspace();
   const observe = useObserve('gateway');
+  // the requests of one address, picked in the addresses or in the requests
+  const [ip, setIp] = useState(null);
   const state = useQueries(
     workspace,
     observe,
@@ -317,6 +321,10 @@ export function GatewayPage() {
           )}
         </QueryState>
       )}
+      <div className="stack" style={{ marginTop: 16 }}>
+        <ClientAddresses observe={observe} onIp={setIp} />
+        <GatewayRequests observe={observe} ip={ip} onIp={setIp} />
+      </div>
     </div>
   );
 }
@@ -370,6 +378,8 @@ export function SecurityPage() {
                     <HBars items={barsOf(f[5])} empty="No WAF rule matched" />
                   </Card>
                 </div>
+                <SecurityDecisions observe={observe} />
+                <WafTrail observe={observe} />
               </>
             )}
             {!threatStudio && (

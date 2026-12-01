@@ -125,7 +125,8 @@ abstract class McpStudioApiCore(env: Env, ext: AiExtension) extends StudioApiBas
       "servers" -> servers.size,
       "server_names" -> servers.flatMap(_.select("name").asOptString).sorted,
       // the channels of the alerts carry credentials: they are only read and written through their own routes
-      "settings" -> (objOf(entity.select("settings")) - "alert_channels"),
+      // the channels and the test profiles have routes of their own
+      "settings" -> (objOf(entity.select("settings")) - "alert_channels" - "chat_profiles" - "default_chat_profile"),
       "permissions" -> permissionsOn(entity),
     )
   }
@@ -196,7 +197,7 @@ abstract class McpStudioApiCore(env: Env, ext: AiExtension) extends StudioApiBas
       name = string(form, "name").getOrElse(ws.name).trim
       _ = if (name.isEmpty) throw badRequest("'name' cannot be empty")
       description = if (has(form, "description")) string(form, "description").getOrElse("") else ws.entity.select("description").asOptString.getOrElse("")
-      settings = obj(form, "settings").map(s => ws.settings ++ (s - "alert_channels")).getOrElse(ws.settings)
+      settings = obj(form, "settings").map(s => ws.settings ++ (s - "alert_channels" - "chat_profiles" - "default_chat_profile")).getOrElse(ws.settings)
       saved <- Workspaces.update(ws.entity ++ Json.obj("name" -> name, "description" -> description, "settings" -> settings))
       team <- Teams.get(teamIdOf(wsId)).recover { case _ => None }
       _ <- team match {

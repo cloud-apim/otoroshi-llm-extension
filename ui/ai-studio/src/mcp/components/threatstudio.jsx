@@ -11,6 +11,12 @@ export const threatStudioRuleOf = (workspace) => `mcp_studio_${workspace.id}`;
 
 // one workspace of the Threat Studio per workspace of MCP Studio: it follows its name, and goes with it
 export const threatStudio = {
+  // where addresses are, from the geolocation and network databases of the Threat Studio (null: not covered)
+  geo: (workspace, ips) =>
+    request('POST', `${THREAT_STUDIO_API}/workspaces/${encodeURIComponent(threatStudioRuleOf(workspace))}/reputation/_geo`, { ips }).catch((e) => {
+      if (e.status === 404 || e.status === 403) return null;
+      throw e;
+    }),
   rename: (workspace, name) => request('PATCH', `${THREAT_STUDIO_API}/workspaces/${encodeURIComponent(threatStudioRuleOf(workspace))}`, { name: `MCP Studio - ${name}` }).catch(() => null),
   remove: (workspace) => request('DELETE', `${THREAT_STUDIO_API}/workspaces/${encodeURIComponent(threatStudioRuleOf(workspace))}`).catch(() => null),
 };

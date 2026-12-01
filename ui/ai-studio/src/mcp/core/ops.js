@@ -103,6 +103,11 @@ export const ops = defineOps({
   // the test chat: a completion of a model given the tools of a server, streamed, on behalf of the user the
   // AI-Studio-User-Email header names (the backoffice studio uses its own route, for the signed-in user)
   'chat.completions': { access: 'chat:use', method: 'POST', path: '/chat/completions' },
+  // the test profiles of the workspace: a model, its settings, a prompt, who the tools are called as
+  'chat.profiles.list': { access: 'chat:use', method: 'GET', path: '/chat/profiles' },
+  'chat.profiles.create': { access: 'config:write', method: 'POST', path: '/chat/profiles', audit: true },
+  'chat.profiles.update': { access: 'config:write', method: 'PUT', path: '/chat/profiles/:pid', audit: true },
+  'chat.profiles.delete': { access: 'config:write', method: 'DELETE', path: '/chat/profiles/:pid', audit: true },
   // the models the chat can pick on a provider (the backoffice studio uses its own route too)
   'chat.models': { access: 'chat:use', method: 'GET', path: '/chat/models/:pid' },
 

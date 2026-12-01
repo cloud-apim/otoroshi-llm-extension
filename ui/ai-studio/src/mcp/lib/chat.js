@@ -235,6 +235,45 @@ export function rememberChoice(wsId, provider, model) {
   } catch (e) {}
 }
 
+// what a test profile sets on a conversation, and the settings it is compared with
+export const PROFILE_SETTINGS = ['system', 'temperature', 'max_tokens', 'reasoning_effort', 'policy', 'max_steps', 'as', 'client_hints', 'disabled_tools'];
+
+/** a conversation as a profile sets it: its model, its settings, its server when the profile names one */
+export function withProfile(conv, profile) {
+  const settings = { ...DEFAULT_CHAT_SETTINGS };
+  PROFILE_SETTINGS.forEach((k) => {
+    if (profile[k] !== undefined) settings[k] = profile[k];
+  });
+  if (settings.reasoning_effort === null) settings.reasoning_effort = '';
+  if (!Array.isArray(settings.disabled_tools)) settings.disabled_tools = [];
+  return {
+    ...conv,
+    profile: profile.id,
+    provider: profile.provider || conv.provider,
+    model: profile.model || null,
+    server: profile.server || conv.server,
+    settings: { ...conv.settings, ...settings },
+  };
+}
+
+/** the profile a conversation started from, and whether it was changed since */
+export function profileDiffers(conv, profile) {
+  if (!profile) return false;
+  const norm = (v) => (v === undefined || v === '' ? null : v);
+  if (profile.provider && profile.provider !== conv.provider) return true;
+  if (norm(profile.model) !== norm(conv.model)) return true;
+  return PROFILE_SETTINGS.some((k) => JSON.stringify(norm(profile[k] ?? DEFAULT_CHAT_SETTINGS[k])) !== JSON.stringify(norm(conv.settings[k])));
+}
+
+/** the profile of a conversation, made of what it is now */
+export function profileOf(conv) {
+  const out = { provider: conv.provider || null, model: conv.model || null };
+  PROFILE_SETTINGS.forEach((k) => {
+    out[k] = conv.settings[k] === undefined ? DEFAULT_CHAT_SETTINGS[k] : conv.settings[k];
+  });
+  return out;
+}
+
 export const chatApi = {
   models: (wsId) => request('GET', `/workspaces/${encodeURIComponent(wsId)}/chat/models`),
   providerModels: (wsId, pid) => request('GET', `/workspaces/${encodeURIComponent(wsId)}/chat/models/${encodeURIComponent(pid)}`),

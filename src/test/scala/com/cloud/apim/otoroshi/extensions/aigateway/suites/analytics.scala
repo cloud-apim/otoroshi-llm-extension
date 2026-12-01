@@ -872,4 +872,39 @@ class AnalyticsQueriesSuite extends munit.FunSuite {
     assertEquals(recent.size, 6)
     assertEquals(recent.count(r => (r \ "owner").as[String] == "john@acme.io"), 1)
   }
+
+  test("the gateway requests of the MCP servers one by one, their client addresses, and one of them as recorded") {
+    exec(otoroshi.next.analytics.exporter.AnalyticsSchema.createTableSql(settings))
+    val table = otoroshi.next.analytics.exporter.AnalyticsSchema.fullTable(settings)
+    val raw = Json.obj("to" -> Json.obj("scheme" -> "https", "host" -> "travel.example.com", "uri" -> "/mcp"), "headers" -> Json.obj("user-agent" -> "openai-mcp/1.0")).toString
+    def row(id: String, ip: String, status: Int, route: String, secondsAgo: Int) =
+      exec(s"""INSERT INTO $table (id, ts, tenant, route_id, route_name, method, domain, status, err, duration_ms, from_ip, country, user_agent, raw)
+              |VALUES ('$id', now() - interval '$secondsAgo seconds', 'default', '$route', 'travel', 'POST', 'travel.example.com', $status, ${status >= 500}, 12, '$ip', 'PT', 'openai-mcp/1.0', '$raw'::jsonb)
+              |ON CONFLICT DO NOTHING""".stripMargin)
+    row("gw_1", "23.102.140.10", 200, "route_travel", 30)
+    row("gw_2", "23.102.140.10", 401, "route_travel", 20)
+    row("gw_3", "81.2.69.160", 200, "route_travel", 10)
+    row("gw_4", "81.2.69.160", 200, "route_other", 5)
+    val mine = Json.obj("route_ids" -> Json.arr("route_travel"))
+    val log = run("cloudapim_mcp_gateway_requests_log", params = mine)
+    val items = (log.data \ "items").as[Seq[JsObject]]
+    assertEquals(items.map(i => (i \ "id").as[String]), Seq("gw_3", "gw_2", "gw_1"))
+    assertEquals((items.head \ "path").asOpt[String], Some("/mcp"))
+    assertEquals((items.head \ "from_ip").asOpt[String], Some("81.2.69.160"))
+    assertEquals((run("cloudapim_mcp_gateway_requests_log", params = mine ++ Json.obj("status" -> "4xx")).data \ "items").as[Seq[JsObject]].map(i => (i \ "id").as[String]), Seq("gw_2"))
+    assertEquals((run("cloudapim_mcp_gateway_requests_log", params = mine ++ Json.obj("ip" -> "23.102.140.10")).data \ "items").as[Seq[JsObject]].size, 2)
+    // a page, then the next one from the last row
+    val page = run("cloudapim_mcp_gateway_requests_log", params = mine ++ Json.obj("limit" -> 2))
+    val next = run("cloudapim_mcp_gateway_requests_log", params = mine ++ Json.obj("limit" -> 2, "before" -> (page.data \ "next_before").as[Long], "before_id" -> (page.data \ "next_before_id").as[String]))
+    assertEquals((next.data \ "items").as[Seq[JsObject]].map(i => (i \ "id").as[String]), Seq("gw_1"))
+    // the routes of another workspace stay out, an empty list shows nothing
+    assertEquals((run("cloudapim_mcp_gateway_requests_log", params = Json.obj("route_ids" -> Json.arr())).data \ "items").as[Seq[JsObject]].size, 0)
+    val ips = (run("cloudapim_mcp_gateway_top_ips", params = mine).data \ "items").as[Seq[JsObject]]
+    assertEquals(ips.map(i => (i \ "from_ip").as[String] -> (i \ "requests").as[Long]), Seq("23.102.140.10" -> 2L, "81.2.69.160" -> 1L))
+    assertEquals((ips.head \ "errors").as[Long], 1L)
+    assertEquals((ips.head \ "country").asOpt[String], Some("PT"))
+    val detail = (run("cloudapim_mcp_gateway_request_detail", params = mine ++ Json.obj("id" -> "gw_2")).data \ "items").as[Seq[JsObject]]
+    assertEquals((detail.head \ "raw" \ "to" \ "uri").asOpt[String], Some("/mcp"))
+    assertEquals((run("cloudapim_mcp_gateway_request_detail", params = mine ++ Json.obj("id" -> "gw_4")).data \ "items").as[Seq[JsObject]].size, 0)
+  }
 }
