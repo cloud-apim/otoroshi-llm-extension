@@ -8,10 +8,13 @@ import { appOf, ServerPlayground } from '../components/playground';
 import { connectSnippets } from '../lib/snippets';
 import { ThreatStudioCard } from '../components/threatstudio';
 import { PublishTab } from '../components/publish';
+import { PromptsTab, ResourcesTab } from '../components/servercontent';
 
 const TABS = [
   { value: 'connect', label: 'Connect' },
   { value: 'tools', label: 'Tools' },
+  { value: 'prompts', label: 'Prompts' },
+  { value: 'resources', label: 'Resources' },
   { value: 'security', label: 'Security' },
   { value: 'playground', label: 'Playground' },
   { value: 'publish', label: 'Publish' },
@@ -799,6 +802,8 @@ export function ServerPage({ sub }) {
       <div style={{ marginTop: 18 }}>
         {tab === 'connect' && <ConnectTab server={current} />}
         {tab === 'tools' && <ToolsTab server={current} onSaved={setCurrent} />}
+        {tab === 'prompts' && <PromptsTab key={current.id} server={current} onSaved={setCurrent} />}
+        {tab === 'resources' && <ResourcesTab key={current.id} server={current} onSaved={setCurrent} />}
         {tab === 'security' && <SecurityTab key={current.id} server={current} onSaved={setCurrent} />}
         {tab === 'playground' && <ServerPlayground workspace={workspace} server={current} />}
         {tab === 'publish' && <PublishTab server={current} onSaved={setCurrent} />}

@@ -39,6 +39,9 @@ abstract class McpStudioApiCore(env: Env, ext: AiExtension) extends StudioApiBas
 
   protected val Workspaces = new Entities(AiGroup, "mcp-studio-workspaces")
   protected val McpApps = new Entities(AiGroup, "mcp-apps")
+  // the prompts of a workspace: a text (a prompt) or messages (a prompt template), served by its servers
+  protected val Prompts = new Entities(AiGroup, "prompts")
+  protected val PromptTemplates = new Entities(AiGroup, "prompt-templates")
   // the service group of the routes of a workspace: what the gateway dashboards count the servers together by
   protected val ServiceGroups = new Entities("organize.otoroshi.io", "service-groups")
   protected def groupIdOf(wsId: String): String = s"group_mcp_studio_$wsId"
@@ -211,7 +214,7 @@ abstract class McpStudioApiCore(env: Env, ext: AiExtension) extends StudioApiBas
    * What deleting a workspace removes, in this order, once the routes of its servers are gone: the parts add the
    * kinds of entities they create.
    */
-  protected def workspaceKinds: Seq[Entities] = Seq(McpVirtualServers, McpConnectors, Functions, Apikeys, ServiceGroups)
+  protected def workspaceKinds: Seq[Entities] = Seq(McpVirtualServers, McpConnectors, Functions, Prompts, PromptTemplates, Apikeys, ServiceGroups)
 
   /** what a part removes before the entities of the workspace (the routes of the servers, so nothing is served) */
   protected def beforeWorkspaceDeletion(ws: Workspace)(using call: AiStudioApiRequest): Future[Unit] = ().vfuture
@@ -277,5 +280,5 @@ abstract class McpStudioApiCore(env: Env, ext: AiExtension) extends StudioApiBas
  * The admin api of MCP Studio: its core and its parts.
  */
 class McpStudioApi(env: Env, ext: AiExtension) extends McpStudioApiCore(env, ext) with McpStudioReleases {
-  lazy val routes: Seq[AdminExtensionAdminApiRoute] = coreRoutes ++ serverRoutes ++ functionRoutes ++ identityRoutes ++ observeRoutes ++ opsRoutes ++ appRoutes ++ chatRoutes ++ publishRoutes ++ releaseRoutes
+  lazy val routes: Seq[AdminExtensionAdminApiRoute] = coreRoutes ++ serverRoutes ++ functionRoutes ++ promptRoutes ++ identityRoutes ++ observeRoutes ++ opsRoutes ++ appRoutes ++ chatRoutes ++ publishRoutes ++ releaseRoutes
 }

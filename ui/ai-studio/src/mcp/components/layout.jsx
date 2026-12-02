@@ -19,6 +19,7 @@ export const MENU = [
       { id: 'servers', label: 'Servers', icon: 'server', permission: 'config:read' },
       { id: 'sources', label: 'Sources', icon: 'database', permission: 'config:read' },
       { id: 'functions', label: 'Functions', icon: 'code', permission: 'config:read' },
+      { id: 'prompts', label: 'Prompts', icon: 'message', permission: 'config:read' },
       { id: 'apps', label: 'Apps', icon: 'layout', permission: 'config:read' },
       { id: 'keys', label: 'API keys', icon: 'key', permission: 'config:read' },
       { id: 'identity', label: 'Identity', icon: 'lock', permission: 'config:read' },
@@ -34,12 +35,8 @@ export const MENU = [
   {
     label: 'Observe',
     pages: [
+      // its tabs: overview, tools, clients & users, upstreams, gateway, security
       { id: 'activity', label: 'Activity', icon: 'chart', permission: 'activity:read' },
-      { id: 'tool-stats', label: 'Tools', icon: 'wrench', permission: 'activity:read' },
-      { id: 'consumers', label: 'Clients & users', icon: 'users', permission: 'activity:read' },
-      { id: 'upstreams', label: 'Upstreams', icon: 'layers', permission: 'activity:read' },
-      { id: 'gateway', label: 'Gateway', icon: 'route', permission: 'activity:read' },
-      { id: 'security', label: 'Security', icon: 'shield', permission: 'activity:read' },
       { id: 'audit', label: 'Audit trail', icon: 'list', permission: 'audit:read' },
       { id: 'uptime', label: 'Uptime', icon: 'activity', permission: 'activity:read' },
       { id: 'alerts', label: 'Alerts', icon: 'bell', permission: 'activity:read' },

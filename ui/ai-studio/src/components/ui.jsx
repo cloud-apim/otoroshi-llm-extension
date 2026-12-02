@@ -238,6 +238,7 @@ export function NumberInput({ value, onChange, className = '', allowEmpty = true
         if (v === '' && allowEmpty) onChange(null);
         else onChange(Number(v));
       }}
+      {...NOT_A_LOGIN}
       {...props}
     />
   );

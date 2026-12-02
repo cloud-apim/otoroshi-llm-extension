@@ -229,7 +229,7 @@ class McpStudioChat(env: Env, ext: AiExtension, apiPath: String) {
  * (AI Studio Enterprise, tests): served like the backoffice route, with that user as the request user. Naming
  * someone is attributing calls to them, so only who can write the workspace can, as for AI Studio.
  */
-trait McpStudioChatApi extends McpStudioApps {
+trait McpStudioChatApi extends McpStudioPrompts {
 
   import AiStudioApiError.*
   import StudioForm.*

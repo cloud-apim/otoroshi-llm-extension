@@ -457,6 +457,16 @@ trait McpStudioReleases extends McpStudioPublish {
         acc.flatMap(m => copyEntity(Functions, f, "tool-function", marker, app.map(a => Json.obj("metadata" -> (objOf(f.select("metadata")) ++ Json.obj(MetaCopyFor -> marker, MetaCopyOf -> Functions.idOf(f), MetaFunctionApp -> a)))).getOrElse(Json.obj()))
           .map(c => m + (Functions.idOf(f) -> Functions.idOf(c))))
       }
+      // the prompts it serves too: a prompt changed for the next version never changes the live one
+      prompts   <- Prompts.list(ws.id)
+      templates <- PromptTemplates.list(ws.id)
+      served     = liveView.select("prompts").asOpt[Seq[JsObject]].getOrElse(Seq.empty)
+      promptCopies <- prompts.filter(p => served.exists(_.select("prompt_ref").asOptString.contains(Prompts.idOf(p)))).foldLeft(Future.successful(Map.empty[String, String])) { (acc, p) =>
+        acc.flatMap(m => copyEntity(Prompts, p, "prompt", marker, Json.obj()).map(c => m + (Prompts.idOf(p) -> Prompts.idOf(c))))
+      }
+      templateCopies <- templates.filter(t => served.exists(_.select("template_ref").asOptString.contains(PromptTemplates.idOf(t)))).foldLeft(Future.successful(Map.empty[String, String])) { (acc, t) =>
+        acc.flatMap(m => copyEntity(PromptTemplates, t, "prompt-template", marker, Json.obj()).map(c => m + (PromptTemplates.idOf(t) -> PromptTemplates.idOf(c))))
+      }
       srcCopies <- if (!copySources) Future.successful(Map.empty[String, String]) else sources.filter(s => sourceIds.contains(McpConnectors.idOf(s))).foldLeft(Future.successful(Map.empty[String, String])) { (acc, s) =>
         acc.flatMap(m => copyEntity(McpConnectors, s, "mcp-connector", marker, Json.obj("name" -> versionedName(s.select("name").asOptString.getOrElse(""), version))).map(c => m + (McpConnectors.idOf(s) -> McpConnectors.idOf(c))))
       }
@@ -481,7 +491,13 @@ trait McpStudioReleases extends McpStudioPublish {
         "app_bindings" -> JsArray(liveView.select("app_bindings").asOpt[Seq[JsObject]].getOrElse(Seq.empty).map(b => b ++ Json.obj("app_ref" -> appCopies.getOrElse(b.select("app_ref").asString, b.select("app_ref").asString)))),
         "domains" -> Json.arr(),
         "openai_challenge" -> liveView.select("openai_challenge").asOpt[JsValue].getOrElse(JsNull).as[JsValue],
-      ) ++ JsObject(Seq("expose_as_meta", "meta_semantic_search", "structured_results", "resources_passthrough", "tool_scopes", "tool_rate_limits", "tool_cache_ttls", "zero_trust", "resources", "prompts", "overlays", "capture_payloads", "chatgpt_compat", "allowed_ip_addresses", "blocked_ip_addresses", "protection")
+        "prompts" -> JsArray(served.map { p =>
+          p ++ JsObject(Seq(
+            p.select("prompt_ref").asOptString.flatMap(promptCopies.get).map(r => "prompt_ref" -> JsString(r)),
+            p.select("template_ref").asOptString.flatMap(templateCopies.get).map(r => "template_ref" -> JsString(r)),
+          ).flatten)
+        }),
+      ) ++ JsObject(Seq("expose_as_meta", "meta_semantic_search", "structured_results", "resources_passthrough", "tool_scopes", "tool_rate_limits", "tool_cache_ttls", "zero_trust", "resources", "resource_fetch_allowed_hosts", "overlays", "capture_payloads", "chatgpt_compat", "allowed_ip_addresses", "blocked_ip_addresses", "protection")
         .flatMap(k => liveView.select(k).asOpt[JsValue].map(k -> _)))
       created  <- saveServer(ws, candidateForm, None)
       cid       = created.select("id").asString
@@ -489,7 +505,7 @@ trait McpStudioReleases extends McpStudioPublish {
       _        <- authorizeLikeLive(ws, liveView.select("route_id").asString, created.select("route_id").asString)
       fresh    <- Publications.get(Publications.idOf(pub)).map(_.getOrElse(pub))
       _        <- Publications.update(withHistory(fresh ++ Json.obj("candidate" -> cid), entry("candidate", "server" -> JsString(cid), "version" -> JsNumber(version),
-        "copies" -> Json.obj("functions" -> fnCopies.size, "apps" -> appCopies.size, "sources" -> srcCopies.size))))
+        "copies" -> Json.obj("functions" -> fnCopies.size, "apps" -> appCopies.size, "sources" -> srcCopies.size, "prompts" -> (promptCopies.size + templateCopies.size)))))
       view     <- viewFrom(ws, sid)
     } yield view
   }
@@ -516,10 +532,17 @@ trait McpStudioReleases extends McpStudioPublish {
       fns        = functions.filter(f => metaOf(f, MetaCopyFor).contains(marker) && !usedFns.contains(Functions.idOf(f)))
       appsGone   = apps.filter(a => metaOf(a, MetaCopyFor).contains(marker) && !usedApps.contains(McpApps.idOf(a)) && !functions.filterNot(fns.contains).exists(f => metaOf(f, MetaFunctionApp).contains(McpApps.idOf(a))))
       srcs       = sources.filter(s => metaOf(s, MetaCopyFor).contains(marker) && !usedSrcs.contains(McpConnectors.idOf(s)))
+      prompts   <- Prompts.list(ws.id)
+      templates <- PromptTemplates.list(ws.id)
+      served     = configs.flatMap(c => c.select("prompts").asOpt[Seq[JsObject]].getOrElse(Seq.empty))
+      promptsGone = prompts.filter(p => metaOf(p, MetaCopyFor).contains(marker) && !served.exists(_.select("prompt_ref").asOptString.contains(Prompts.idOf(p))))
+      templatesGone = templates.filter(t => metaOf(t, MetaCopyFor).contains(marker) && !served.exists(_.select("template_ref").asOptString.contains(PromptTemplates.idOf(t))))
       _         <- sequentially(fns)(f => Functions.delete(Functions.idOf(f)))
       _         <- sequentially(appsGone)(a => McpApps.delete(McpApps.idOf(a)))
       _         <- sequentially(srcs)(s => McpConnectors.delete(McpConnectors.idOf(s)))
-    } yield fns.size + appsGone.size + srcs.size
+      _         <- sequentially(promptsGone)(p => Prompts.delete(Prompts.idOf(p)))
+      _         <- sequentially(templatesGone)(t => PromptTemplates.delete(PromptTemplates.idOf(t)))
+    } yield fns.size + appsGone.size + srcs.size + promptsGone.size + templatesGone.size
 
   protected def discardCandidate(ws: Workspace, sid: String)(using call: AiStudioApiRequest): Future[JsObject] =
     for {

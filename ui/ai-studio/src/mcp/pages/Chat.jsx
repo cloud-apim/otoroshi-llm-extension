@@ -489,6 +489,7 @@ export function ChatPage() {
   const temporaryRef = useRef(false);
   const { query } = useRouter();
   const [input, setInput] = useState(query.prompt || '');
+  const [pickedPrompt, setPickedPrompt] = useState(null);
   const [busy, setBusy] = useState(false);
   const [streaming, setStreaming] = useState(null);
   const [approval, setApproval] = useState(null);
@@ -661,6 +662,30 @@ export function ChatPage() {
       setBusy(false);
     }
   }
+
+  // the prompts of the server: a user picks one with `/`, gives its arguments, and gets its messages
+  const serverPrompts = (preview.data && preview.data.prompts) || [];
+  const slash = /^\/([A-Za-z0-9_.-]*)$/.exec(input);
+  const promptMatches =
+    slash && !pickedPrompt ? serverPrompts.filter((p) => `${p.name} ${p.title || ''}`.toLowerCase().includes(slash[1].toLowerCase())).slice(0, 8) : [];
+  const usePrompt = async (prompt, values) => {
+    const envelope = await rpc('prompts/get', { name: prompt.name, arguments: values });
+    if (envelope.error) throw new Error(envelope.error.message || 'the prompt could not be read');
+    const msgs = ((envelope.result && envelope.result.messages) || []).map((m) => ({
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      text: m.content && m.content.type === 'text' ? m.content.text : JSON.stringify(m.content),
+    }));
+    // the last user message is the one to send, the ones before it start the conversation
+    const last = msgs.length && msgs[msgs.length - 1].role === 'user' ? msgs.pop() : null;
+    if (msgs.length) patch((c) => ({ ...c, messages: [...c.messages, ...msgs.map((m) => ({ id: newId('msg'), role: m.role, content: m.text, at: Date.now(), prompt: prompt.name }))] }));
+    setInput(last ? last.text : '');
+    setPickedPrompt(null);
+  };
+  const choosePrompt = (p) => {
+    setInput('');
+    if ((p.arguments || []).length === 0) usePrompt(p, {}).catch(toast.error);
+    else setPickedPrompt({ prompt: p, values: {} });
+  };
 
   const send = (text) => {
     const content = (text || '').trim();
@@ -999,17 +1024,65 @@ export function ChatPage() {
         </div>
         <div className="chat-input">
           <div className="box">
+            {promptMatches.length > 0 && (
+              <div className="prompt-menu">
+                {promptMatches.map((p) => (
+                  <button key={p.name} className="prompt-menu-item" onClick={() => choosePrompt(p)}>
+                    <span className="mono">/{p.name}</span>
+                    <span className="faint small truncate">{p.title || p.description}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+            {pickedPrompt && (
+              <div className="prompt-args stack tight">
+                <div className="row between">
+                  <span className="small">
+                    <span className="mono">/{pickedPrompt.prompt.name}</span> {pickedPrompt.prompt.title && <span className="faint">{pickedPrompt.prompt.title}</span>}
+                  </span>
+                  <button className="btn sm ghost" onClick={() => setPickedPrompt(null)} title="Cancel">
+                    <Icon name="x" />
+                  </button>
+                </div>
+                <div className="grid cols-2">
+                  {pickedPrompt.prompt.arguments.map((a, i) => (
+                    <Field key={a.name} label={`${a.name}${a.required ? '' : ' (optional)'}`} hint={a.description}>
+                      <TextInput
+                        value={pickedPrompt.values[a.name] || ''}
+                        autoFocus={i === 0}
+                        onChange={(v) => setPickedPrompt({ ...pickedPrompt, values: { ...pickedPrompt.values, [a.name]: v } })}
+                      />
+                    </Field>
+                  ))}
+                </div>
+                <div className="row end">
+                  <button
+                    className="btn sm primary"
+                    disabled={pickedPrompt.prompt.arguments.some((a) => a.required && !(pickedPrompt.values[a.name] || '').trim())}
+                    onClick={() => usePrompt(pickedPrompt.prompt, pickedPrompt.values).catch(toast.error)}
+                  >
+                    Use the prompt
+                  </button>
+                </div>
+              </div>
+            )}
             <TextArea
               rows={2}
               value={input}
-              placeholder={can('chat:use') ? `Message ${provider ? provider.name : 'the model'}…` : 'You can not use the chat of this workspace'}
+              placeholder={
+                can('chat:use')
+                  ? `Message ${provider ? provider.name : 'the model'}…${serverPrompts.length ? ' (/ for the prompts of the server)' : ''}`
+                  : 'You can not use the chat of this workspace'
+              }
               disabled={!can('chat:use')}
               onChange={setInput}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
-                  send(input);
+                  if (promptMatches.length > 0) choosePrompt(promptMatches[0]);
+                  else send(input);
                 }
+                if (e.key === 'Escape' && pickedPrompt) setPickedPrompt(null);
               }}
             />
             <div className="row between">

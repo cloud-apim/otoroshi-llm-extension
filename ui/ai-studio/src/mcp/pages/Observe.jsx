@@ -1,11 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useCan, useWorkspace } from '../App';
-import { Card, Empty, PageHeader, useAsync } from '../../components/ui';
+import { Card, Empty, PageHeader, Tabs, useAsync } from '../../components/ui';
 import { AreaChart, StackedBars } from '../../components/charts';
 import { Kpi } from '../../components/usage';
 import { compareOf, itemsOf, scalarOf, seriesOf, totalPoints } from '../../lib/analytics';
 import { fmtDate, fmtInt, fmtMs, fmtNumber, fmtPercent } from '../../lib/format';
-import { useRouter } from '../../lib/router';
+import { useQueryState, useRouter } from '../../lib/router';
 import { barsOf, DataTable, Donut, HBars, mcpQuery, ObserveBar, QueryState, useObserve } from '../components/observe';
 import { ThreatStudioLink } from '../components/threatstudio';
 import { ClientAddresses, GatewayRequests, SecurityDecisions, WafTrail } from '../components/events';
@@ -24,18 +24,63 @@ function useQueries(workspace, observe, queries, { needsServer = false } = {}) {
   }, [workspace.id, observe.period, observe.server]);
 }
 
-function Header({ title, description, observe, state, serverRequired }) {
+// the dashboards of the activity, as tabs of one page: the server and the period picked stay from one to the other
+export const ACTIVITY_TABS = [
+  { value: 'overview', label: 'Overview' },
+  { value: 'tools', label: 'Tools' },
+  { value: 'consumers', label: 'Clients & users' },
+  { value: 'upstreams', label: 'Upstreams' },
+  { value: 'gateway', label: 'Gateway' },
+  { value: 'security', label: 'Security' },
+];
+
+function Header({ tab, description, observe, state, serverRequired }) {
   const { workspace } = useWorkspace();
   return (
-    <PageHeader title={title} description={description}>
-      <ObserveBar workspace={workspace} observe={observe} loading={state.loading} loadedAt={state.loadedAt} onRefresh={state.reload} serverRequired={serverRequired} />
-    </PageHeader>
+    <>
+      <PageHeader title="Activity" description={description}>
+        <ObserveBar workspace={workspace} observe={observe} loading={state.loading} loadedAt={state.loadedAt} onRefresh={state.reload} serverRequired={serverRequired} />
+      </PageHeader>
+      <div className="observe-tabs">
+        <Tabs tabs={ACTIVITY_TABS} value={tab} onChange={(t) => observe.setQuery({ tab: t === 'overview' ? null : t })} />
+      </div>
+    </>
   );
+}
+
+const TAB_PAGES = {
+  overview: () => ActivityOverview,
+  tools: () => ToolStatsPage,
+  consumers: () => ConsumersPage,
+  upstreams: () => UpstreamsPage,
+  gateway: () => GatewayPage,
+  security: () => SecurityPage,
+};
+
+export function ActivityPage() {
+  const [query] = useQueryState();
+  const tab = TAB_PAGES[query.tab] ? query.tab : 'overview';
+  const Page = TAB_PAGES[tab]();
+  return <Page key={tab} />;
+}
+
+// the dashboards had pages of their own: their addresses open their tab
+export function activityTab(tab) {
+  return function ActivityTabRedirect() {
+    const { workspace } = useWorkspace();
+    const { navigate } = useRouter();
+    useEffect(() => {
+      const qs = new URLSearchParams(window.location.search);
+      qs.set('tab', tab);
+      navigate(`/workspaces/${workspace.id}/activity?${qs.toString()}`, { replace: true });
+    }, [workspace.id, navigate]);
+    return null;
+  };
 }
 
 const SERVED = { side: 'server' };
 
-export function ActivityPage() {
+function ActivityOverview() {
   const { workspace } = useWorkspace();
   const observe = useObserve('activity');
   const state = useQueries(workspace, observe, {
@@ -58,7 +103,7 @@ export function ActivityPage() {
   const served = d ? scalarOf(d.calls) : 0;
   return (
     <div className="content wide">
-      <Header title="Activity" description="What the servers of the workspace served, to whom, and how well." observe={observe} state={state} />
+      <Header tab="overview" description="What the servers of the workspace served, to whom, and how well." observe={observe} state={state} />
       <QueryState state={state} empty={d && served === 0 ? <Empty title="No call in this period">Connect a client to one of the servers, or call its tools from the playground: every call shows up here.</Empty> : null}>
         {d && (
           <div className="stack">
@@ -117,7 +162,7 @@ export function ToolStatsPage() {
   const d = state.data;
   return (
     <div className="content wide">
-      <Header title="Tools" description="Calls, failures and latency of each tool: what to fix first." observe={observe} state={state} />
+      <Header tab="tools" description="Calls, failures and latency of each tool: what to fix first." observe={observe} state={state} />
       <QueryState state={state}>
         {d && (
           <div className="stack">
@@ -176,7 +221,7 @@ export function ConsumersPage() {
   ];
   return (
     <div className="content wide">
-      <Header title="Clients & users" description="Who calls the servers: the assistants, the people behind them, the API keys." observe={observe} state={state} />
+      <Header tab="consumers" description="Who calls the servers: the assistants, the people behind them, the API keys." observe={observe} state={state} />
       <QueryState state={state}>
         {d && (
           <div className="stack">
@@ -229,7 +274,7 @@ export function UpstreamsPage() {
   const d = state.data;
   return (
     <div className="content wide">
-      <Header title="Upstreams" description="The MCP servers and APIs behind the servers: how they answer." observe={observe} state={state} />
+      <Header tab="upstreams" description="The MCP servers and APIs behind the servers: how they answer." observe={observe} state={state} />
       <QueryState state={state}>
         {d && (
           <div className="stack">
@@ -288,7 +333,7 @@ export function GatewayPage() {
   const d = state.data;
   return (
     <div className="content wide">
-      <Header title="Gateway" description="The HTTP side of the servers, as the gateway sees it: statuses, latency, overhead, traffic, origins. Every server together, or one of them." observe={observe} state={state} />
+      <Header tab="gateway" description="The HTTP side of the servers, as the gateway sees it: statuses, latency, overhead, traffic, origins. Every server together, or one of them." observe={observe} state={state} />
       {(
         <QueryState state={state}>
           {d && (
@@ -349,7 +394,7 @@ export function SecurityPage() {
   const f = d && d.fabric;
   return (
     <div className="content wide">
-      <Header title="Security" description="What the gateway caught: rug pulls, poisoned descriptions and results, secrets redacted, and the attacks the Threat Studio stopped." observe={observe} state={state} />
+      <Header tab="security" description="What the gateway caught: rug pulls, poisoned descriptions and results, secrets redacted, and the attacks the Threat Studio stopped." observe={observe} state={state} />
       {threatStudio && (
         <div className="row end">
           <ThreatStudioLink workspace={workspace} canWrite={can('config:write')} />

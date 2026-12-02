@@ -5,6 +5,7 @@
 //
 //   OTO_CLIENT_ID=… OTO_CLIENT_SECRET=… node documentation/scripts/mcp-studio-docs-workspace.mjs
 //   OTO_CLIENT_ID=… OTO_CLIENT_SECRET=… node documentation/scripts/mcp-studio-docs-workspace.mjs --traffic [rounds]   (more calls)
+//   OTO_CLIENT_ID=… OTO_CLIENT_SECRET=… node documentation/scripts/mcp-studio-docs-workspace.mjs --content           (its prompts and resources, once more)
 //   OTO_CLIENT_ID=… OTO_CLIENT_SECRET=… node documentation/scripts/mcp-studio-docs-workspace.mjs --clean
 //
 // OTO_API (default http://otoroshi-api.oto.tools:9999) is the admin api, the credentials an admin api key.
@@ -125,6 +126,65 @@ mcpApp.onToolResult(function (result) {
 });
 `;
 
+// the prompts of the workspace, and the prompts and resources the travel assistant offers
+const PROMPTS = [
+  {
+    kind: 'prompt',
+    name: 'Trip planner',
+    description: 'Plans a trip day by day: flights, a hotel and the weather.',
+    text: 'Plan a trip to {{city}} for {{days}} days, leaving from {{from}}. Find the flights first, then a hotel near the center, and tell me what to pack from the weather of each day.',
+    served: { name: 'plan_trip', title: 'Plan a trip', arguments: [{ name: 'city', description: 'Where to go', required: true }, { name: 'days', description: 'How many days', required: true }, { name: 'from', description: 'The city you leave from', required: false }] },
+  },
+  {
+    kind: 'template',
+    name: 'Booking review',
+    description: 'Reviews a booking against the travel policy before it is confirmed.',
+    messages: [
+      { role: 'system', content: 'You review bookings for the travel desk. Read the travel policy (docs://travel-desk/policy.md) before answering, and say what breaks it.' },
+      { role: 'user', content: 'Review the booking @{booking} for @{traveller}: is it within the policy, and is there a cheaper option?' },
+    ],
+    served: { name: 'review_booking', title: 'Review a booking', arguments: [{ name: 'booking', description: 'The booking number (BK-1031)', required: true }, { name: 'traveller', description: 'Who travels', required: true }] },
+  },
+];
+
+const POLICY = `# Travel policy
+
+- Flights: economy under 4 hours, premium economy above.
+- Hotels: 180 EUR a night at most, 250 EUR in capitals.
+- Bookings over 1,500 EUR are approved by a manager first.
+- Cancel at least 24 hours ahead: later cancellations are charged.
+`;
+
+const LOGO = 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAMAAABEpIrGAAAAOVBMVEX///8vb+0xce1vm/P///+cu/ZZjPHP3ft3ofNDfe89eO5NhPBklPKBqPSlwPeRs/YwcO3D1vo5du7AhHDpAAAAAXRSTlMAQObYZgAAAIZJREFUOMu1k0kSgCAMBAmM4L79/7FquaYg5KDm2l0FMwRjvhqKRsFcIcobRIqhCUSK8Y9gHXLCilHIwoYBLwk7BmxaODFC8pIXBsqE8MBAFQkMA3EPDB8h+RG2btquD7vg5SabR8h0Ue4OKTQ5XCEFYZzOkNJjzSAmvN9Jfe31j6N/vTezADotBL5/Ivn6AAAAAElFTkSuQmCC';
+
+function resourcesOf() {
+  return [
+    { uri: 'docs://travel-desk/policy.md', name: 'policy.md', title: 'Travel policy', description: 'The rules every booking follows: classes, budgets, approvals, cancellations.', mime_type: 'text/markdown', text: POLICY },
+    { uri: 'files://travel-desk/logo.png', name: 'logo.png', title: 'Travel desk logo', description: 'The logo, for the cards and the emails of the assistant.', mime_type: 'image/png', blob: LOGO },
+    { uri: 'status://travel-desk/booking-service', name: 'booking-service', title: 'Booking service status', description: 'Whether the booking service is up, read live.', mime_type: 'application/json', url: `${API}/health`, url_as: 'text', headers: {}, timeout: 5000 },
+  ];
+}
+
+async function content(wsId, travelId) {
+  const existing = await api('GET', `/workspaces/${wsId}/prompts`);
+  const served = [];
+  for (const p of PROMPTS) {
+    const prompt = existing.find((e) => e.name === p.name) || (await api('POST', `/workspaces/${wsId}/prompts`, { kind: p.kind, name: p.name, description: p.description, ...(p.kind === 'prompt' ? { text: p.text } : { messages: p.messages }) }));
+    served.push({ ...p.served, description: p.description, messages: [], ...(p.kind === 'prompt' ? { prompt_ref: prompt.id } : { template_ref: prompt.id }) });
+  }
+  await api('PUT', `/workspaces/${wsId}/servers/${travelId}`, { prompts: served, resources: resourcesOf(), resource_fetch_allowed_hosts: [new URL(API).hostname.replace(/\./g, '\\.')] });
+  return served.length;
+}
+
+async function addContent() {
+  const all = await api('GET', '/workspaces');
+  const ws = all.find((w) => w.name === NAME);
+  if (!ws) throw new Error(`no workspace ${NAME}: run the script without --content first`);
+  const servers = await api('GET', `/workspaces/${ws.id}/servers`);
+  const travel = servers.find((s) => s.slug === 'travel-assistant');
+  console.log(`${await content(ws.id, travel.id)} prompts offered, ${resourcesOf().length} resources`);
+}
+
 async function clean() {
   const all = await api('GET', '/workspaces');
   for (const ws of all.filter((w) => w.name === NAME)) {
@@ -209,6 +269,7 @@ async function seed() {
     functions: [fns.find_flights, fns.book_hotel, fns.cancel_booking],
     protection: { quotas: { enabled: true, throttling_quota: 50, daily_quota: 50000, monthly_quota: 1000000 }, caller_quotas: { enabled: true, by: 'expression', expression: '${req.headers.x-openai-subject}', throttling_quota: 50, daily_quota: 10000 } },
   });
+  await content(ws.id, travel.id);
   // the function app shows through the source too
   await api('PUT', `/workspaces/${ws.id}/servers/${weather.id}`, { app_bindings: [{ app_ref: app.id, tools: ['get_forecast'] }] });
   await api('PUT', `/workspaces/${ws.id}/servers/${travel.id}`, { app_bindings: [{ app_ref: app.id, tools: ['weather_get_forecast'] }] });
@@ -254,7 +315,7 @@ async function moreTraffic(rounds = 160) {
 }
 
 const arg = process.argv[2];
-(arg === '--clean' ? clean() : arg === '--traffic' ? moreTraffic(Number(process.argv[3]) || 160) : seed()).catch((e) => {
+(arg === '--clean' ? clean() : arg === '--traffic' ? moreTraffic(Number(process.argv[3]) || 160) : arg === '--content' ? addContent() : seed()).catch((e) => {
   console.error(e.message);
   process.exit(1);
 });

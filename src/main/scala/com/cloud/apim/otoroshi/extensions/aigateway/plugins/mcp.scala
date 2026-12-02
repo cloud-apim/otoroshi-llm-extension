@@ -447,6 +447,12 @@ object McpStaticPromptMessage {
 // A prompt served directly by an MCP virtual server (as opposed to one aggregated from an upstream
 // McpConnector). The message templates substitute {{argName}} placeholders with the values provided in the
 // prompts/get call, then are EL-evaluated against the request attrs.
+//
+// Its messages can instead be the ones of an entity of the extension, read at each prompts/get so a change of the
+// entity reaches every server serving it: a prompt (`prompt_ref`, its text as one message of `role`, `user` by
+// default) or a prompt template (`template_ref`, its messages). Their text is EL-evaluated first, then the arguments
+// fill their `{{argName}}`, `@{argName}` and `@{arguments.argName}` placeholders (an argument is never evaluated).
+// MCP has no system role: what is not `assistant` is a `user` message. A prompt whose entity is gone is not served.
 case class McpStaticPrompt(
   name: String,
   title: Option[String] = None,
@@ -454,8 +460,17 @@ case class McpStaticPrompt(
   arguments: Seq[McpStaticPromptArgument] = Seq.empty,
   messages: Seq[McpStaticPromptMessage] = Seq.empty,
   meta: Option[JsObject] = None, // MCP `_meta`
+  promptRef: Option[String] = None,
+  templateRef: Option[String] = None,
+  role: Option[String] = None,
 ) {
   def json: JsValue = McpStaticPrompt.format.writes(this)
+
+  private def states(using env: Env) = env.adminExtensions.extension[AiExtension].map(_.states)
+
+  // a prompt of an entity is served while its entity exists
+  def available(using env: Env): Boolean =
+    promptRef.forall(id => states.flatMap(_.prompt(id)).isDefined) && templateRef.forall(id => states.flatMap(_.template(id)).isDefined)
 
   // entry returned by prompts/list
   def listJson: JsObject = Json.obj("name" -> name) ++
@@ -464,23 +479,59 @@ case class McpStaticPrompt(
     Json.obj("arguments" -> JsArray(arguments.map(_.json))) ++
     meta.map(m => Json.obj("_meta" -> m)).getOrElse(Json.obj())
 
+  // the messages of the entity it serves, as (role, text), not rendered yet
+  private def entityMessages(using env: Env): Option[Seq[(String, String)]] = {
+    def roleOf(r: String): String = if (r == "assistant") "assistant" else "user"
+    promptRef.map { id =>
+      states.flatMap(_.prompt(id)).map(p => Seq(roleOf(role.getOrElse("user")) -> p.prompt)).getOrElse(Seq.empty)
+    }.orElse(templateRef.map { id =>
+      states.flatMap(_.template(id)).map { t =>
+        Try(Json.parse(t.template)).toOption.flatMap(_.asOpt[Seq[JsObject]]).getOrElse(Seq.empty).map { m =>
+          val text = m.select("content").asOpt[JsValue] match {
+            case Some(JsString(c)) => c
+            case Some(JsArray(parts)) => parts.flatMap(_.select("text").asOpt[String]).mkString("\n")
+            case _ => ""
+          }
+          roleOf(m.select("role").asOpt[String].getOrElse("user")) -> text
+        }
+      }.getOrElse(Seq.empty)
+    })
+  }
+
+  // the placeholders of a text of an entity, filled with the arguments once the text was evaluated
+  def fillArguments(text: String, args: Map[String, String]): String = {
+    val known = arguments.map(_.name).toSet ++ args.keySet
+    val braces = args.foldLeft(text) { case (acc, (k, v)) => acc.replace("{{" + k + "}}", v) }
+    McpStaticPrompt.Placeholder.replaceAllIn(braces, m => {
+      val key = m.group(1)
+      if (known.contains(key)) java.util.regex.Matcher.quoteReplacement(args.getOrElse(key, "")) else java.util.regex.Matcher.quoteReplacement(m.matched)
+    })
+  }
+
   // prompts/get response payload (description + rendered messages)
   def getJson(args: Map[String, String], attrs: TypedMap)(using env: Env): JsObject = {
     def render(t: String): String = {
       val withArgs = args.foldLeft(t) { case (acc, (k, v)) => acc.replace("{{" + k + "}}", v) }
       withArgs.evaluateEl(attrs)
     }
+    val rendered: Seq[(String, String)] = entityMessages match {
+      case Some(fromEntity) => fromEntity.map { case (r, text) => r -> fillArguments(text.evaluateEl(attrs), args) }
+      case None             => messages.map(m => m.role -> render(m.text))
+    }
     Json.obj(
       "description" -> description.getOrElse("").json,
-      "messages" -> JsArray(messages.map(m => Json.obj(
-        "role" -> m.role,
-        "content" -> Json.obj("type" -> "text", "text" -> render(m.text)),
-      ))),
+      "messages" -> JsArray(rendered.map { case (r, text) => Json.obj(
+        "role" -> r,
+        "content" -> Json.obj("type" -> "text", "text" -> text),
+      ) }),
     ) ++ meta.map(m => Json.obj("_meta" -> m)).getOrElse(Json.obj())
   }
 }
 
 object McpStaticPrompt {
+  // `@{name}` or `@{arguments.name}`
+  val Placeholder = "@\\{\\s*(?:arguments\\.)?([A-Za-z0-9_.-]+)\\s*\\}".r
+
   val format = new Format[McpStaticPrompt] {
     override def writes(o: McpStaticPrompt): JsValue = Json.obj(
       "name" -> o.name,
@@ -489,7 +540,12 @@ object McpStaticPrompt {
       "arguments" -> JsArray(o.arguments.map(_.json)),
       "messages" -> JsArray(o.messages.map(_.json)),
       "meta" -> o.meta.getOrElse[JsValue](JsNull),
-    )
+    ) ++ JsObject(Seq(
+      // written only when set: the json of the prompts written in a server stays as it was
+      o.promptRef.map(r => "prompt_ref" -> JsString(r)),
+      o.templateRef.map(r => "template_ref" -> JsString(r)),
+      o.role.map(r => "role" -> JsString(r)),
+    ).flatten)
     override def reads(json: JsValue): JsResult[McpStaticPrompt] = Try {
       McpStaticPrompt(
         name = (json \ "name").as[String],
@@ -498,6 +554,9 @@ object McpStaticPrompt {
         arguments = (json \ "arguments").asOpt[Seq[JsValue]].getOrElse(Seq.empty).flatMap(v => McpStaticPromptArgument.format.reads(v).asOpt),
         messages = (json \ "messages").asOpt[Seq[JsValue]].getOrElse(Seq.empty).flatMap(v => McpStaticPromptMessage.format.reads(v).asOpt),
         meta = (json \ "meta").asOpt[JsObject].orElse((json \ "_meta").asOpt[JsObject]),
+        promptRef = (json \ "prompt_ref").asOpt[String].map(_.trim).filter(_.nonEmpty),
+        templateRef = (json \ "template_ref").asOpt[String].map(_.trim).filter(_.nonEmpty),
+        role = (json \ "role").asOpt[String].map(_.trim).filter(_.nonEmpty),
       )
     } match {
       case Failure(ex) => JsError(ex.getMessage)
@@ -2136,7 +2195,7 @@ object McpProxyLogic {
   def promptsList(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsValue]] = {
     val ext = env.adminExtensions.extension[AiExtension].get
     val mcpConnectors = config.mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(config.applyFiltersTo)
-    val staticJson: Seq[JsValue] = config.prompts.filter(p => config.matchesPrompt(p.name)).map(_.listJson)
+    val staticJson: Seq[JsValue] = config.prompts.filter(p => config.matchesPrompt(p.name) && p.available).map(_.listJson)
     // recover per connector: a connector that doesn't support prompts/list (-32601) must not break the aggregate
     Future.sequence(mcpConnectors.map(c => c.listPrompts(attrs).recover { case _ => Nil })).map(perConnector => (staticJson ++ perConnector.flatten.map(McpSupport.promptToJson)).map {
       case o: JsObject => config.overlays.applyPrompt(o)
@@ -2147,7 +2206,7 @@ object McpProxyLogic {
   // Resolves a prompts/get. Managed (static) prompts take precedence; otherwise it falls back to the upstream
   // connectors. Returns the `{ description, messages }` payload.
   def getPrompt(config: McpProxyEndpointConfig, name: String, arguments: Map[String, Object], attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[JsObject] = {
-    config.prompts.find(_.name == name) match {
+    config.prompts.find(p => p.name == name && p.available) match {
       case Some(prompt) => Future.successful(prompt.getJson(arguments.view.mapValues(_.toString).toMap, attrs))
       case None =>
         val ext = env.adminExtensions.extension[AiExtension].get

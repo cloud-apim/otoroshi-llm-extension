@@ -71,6 +71,14 @@ export const ops = defineOps({
   'sources.probe': { access: 'config:write', method: 'POST', path: '/sources/_probe' },
 
   // functions: the tools a workspace defines itself (http, JavaScript, workflow, route of the gateway)
+  // the prompts of the workspace (a text or messages), offered by its servers under names of their own
+  'prompts.list': { access: 'config:read', method: 'GET', path: '/prompts' },
+  'prompts.get': { access: 'config:read', method: 'GET', path: '/prompts/:pid' },
+  'prompts.create': { access: 'config:write', method: 'POST', path: '/prompts', audit: true },
+  'prompts.update': { access: 'config:write', method: 'PUT', path: '/prompts/:pid', audit: true },
+  'prompts.delete': { access: 'config:write', method: 'DELETE', path: '/prompts/:pid', audit: true },
+  // a prompt as a client gets it with some arguments, saved or still a draft
+  'prompts.render': { access: 'config:read', method: 'POST', path: '/prompts/_render' },
   'functions.list': { access: 'config:read', method: 'GET', path: '/functions' },
   'functions.get': { access: 'config:read', method: 'GET', path: '/functions/:fid' },
   'functions.create': { access: 'config:write', method: 'POST', path: '/functions', audit: true },

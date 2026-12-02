@@ -990,4 +990,94 @@ class McpStudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
   }
 
   def aiEntityOf(group: String, plural: String, id: String): Option[JsObject] = entity(group, plural, id)
+
+  test("prompts of the workspace are offered by its servers, and resources of their own") {
+    val wsId = expect(mcpStudio("POST", "/workspaces", Json.obj("name" -> "Trips")), 201).select("id").asString
+    // a text and messages, their placeholders read as their arguments
+    val text = expect(mcpStudio("POST", s"/workspaces/$wsId/prompts", Json.obj("kind" -> "prompt", "name" -> "Trip planner", "description" -> "Plans a trip",
+      "text" -> "Plan a trip to {{city}} for @{days} days.")), 201)
+    val pid = text.select("id").asString
+    assertEquals(text.select("arguments").as[Seq[String]], Seq("city", "days"))
+    assertEquals(aiEntity("prompts", pid).get.select("prompt").asString, "Plan a trip to {{city}} for @{days} days.")
+    val tpl = expect(mcpStudio("POST", s"/workspaces/$wsId/prompts", Json.obj("kind" -> "template", "name" -> "Booking review", "messages" -> Json.arr(
+      Json.obj("role" -> "system", "content" -> "You review bookings."),
+      Json.obj("role" -> "user", "content" -> "Review the booking @{arguments.booking}."),
+    ))), 201)
+    val tid = tpl.select("id").asString
+    assertEquals(tpl.select("arguments").as[Seq[String]], Seq("booking"))
+    assert(aiEntity("prompt-templates", tid).isDefined)
+    expect(mcpStudio("POST", s"/workspaces/$wsId/prompts", Json.obj("kind" -> "prompt", "name" -> "Empty", "text" -> " ")), 400)
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/prompts/$pid", Json.obj("kind" -> "template")), 400)
+    // a draft renders as a client gets it
+    val rendered = expect(mcpStudio("POST", s"/workspaces/$wsId/prompts/_render", Json.obj("id" -> tid, "arguments" -> Json.obj("booking" -> "B-42"))), 200)
+    assertEquals((rendered \ "messages").as[Seq[JsObject]].map(m => ((m \ "role").as[String], (m \ "content" \ "text").as[String])),
+      Seq("user" -> "You review bookings.", "user" -> "Review the booking B-42."))
+
+    val sid = expect(mcpStudio("POST", s"/workspaces/$wsId/servers", Json.obj("name" -> "Trips")), 201).select("id").asString
+    def rpc(method: String, params: JsObject = Json.obj()): JsValue =
+      expect(mcpStudio("POST", s"/workspaces/$wsId/servers/$sid/_rpc", Json.obj("method" -> method, "params" -> params)), 200)
+    // a server without prompts or resources says none
+    assert((rpc("initialize") \ "result" \ "capabilities" \ "prompts").asOpt[JsValue].isEmpty)
+
+    val served = Json.arr(
+      Json.obj("name" -> "plan_trip", "title" -> "Plan a trip", "prompt_ref" -> pid, "arguments" -> Json.arr(Json.obj("name" -> "city", "required" -> true), Json.obj("name" -> "days"))),
+      Json.obj("name" -> "review_booking", "template_ref" -> tid, "arguments" -> Json.arr(Json.obj("name" -> "booking", "required" -> true))),
+      // written in the server itself, as before: served as before
+      Json.obj("name" -> "hello", "arguments" -> Json.arr(Json.obj("name" -> "who")), "messages" -> Json.arr(Json.obj("role" -> "user", "text" -> "Hello {{who}}"))),
+    )
+    // only prompts of the workspace, one name each
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("prompts" -> Json.arr(Json.obj("name" -> "x", "prompt_ref" -> "prompt_elsewhere")))), 400)
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("prompts" -> Json.arr(served.value(0), served.value(0)))), 400)
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("prompts" -> Json.arr(Json.obj("name" -> "bad name", "prompt_ref" -> pid)))), 400)
+    val withPrompts = expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("prompts" -> served)), 200)
+    assertEquals(withPrompts.select("prompts").as[Seq[JsObject]].flatMap(_.select("prompt_ref").asOpt[String]), Seq(pid))
+    assert((rpc("initialize") \ "result" \ "capabilities" \ "prompts").asOpt[JsObject].isDefined)
+    // the prompts just written reach the state of the gateway within a second or so
+    eventually("the server offers its prompts") {
+      (rpc("prompts/list") \ "result" \ "prompts").as[Seq[JsObject]].map(_.select("name").asString) == Seq("plan_trip", "review_booking", "hello")
+    }
+    val got = rpc("prompts/get", Json.obj("name" -> "plan_trip", "arguments" -> Json.obj("city" -> "Lisbon", "days" -> "3")))
+    assertEquals((got \ "result" \ "messages" \ 0 \ "content" \ "text").as[String], "Plan a trip to Lisbon for 3 days.")
+    assertEquals((rpc("prompts/get", Json.obj("name" -> "hello", "arguments" -> Json.obj("who" -> "world"))) \ "result" \ "messages" \ 0 \ "content" \ "text").as[String], "Hello world")
+    // an argument is never evaluated
+    val sneaky = rpc("prompts/get", Json.obj("name" -> "plan_trip", "arguments" -> Json.obj("city" -> "${req.host}", "days" -> "1")))
+    assertEquals((sneaky \ "result" \ "messages" \ 0 \ "content" \ "text").as[String], "Plan a trip to ${req.host} for 1 days.")
+    val review = rpc("prompts/get", Json.obj("name" -> "review_booking", "arguments" -> Json.obj("booking" -> "B-7")))
+    assertEquals((review \ "result" \ "messages").as[Seq[JsObject]].map(m => (m \ "role").as[String]), Seq("user", "user"))
+    // the prompt changed is changed on the server
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/prompts/$pid", Json.obj("text" -> "A trip to {{city}}, {{days}} days, by train.")), 200)
+    eventually("the server serves the prompt changed") {
+      (rpc("prompts/get", Json.obj("name" -> "plan_trip", "arguments" -> Json.obj("city" -> "Porto", "days" -> "2"))) \ "result" \ "messages" \ 0 \ "content" \ "text").asOpt[String]
+        .contains("A trip to Porto, 2 days, by train.")
+    }
+    assertEquals(expect(mcpStudio("GET", s"/workspaces/$wsId/prompts/$pid"), 200).select("used_by").as[Seq[JsObject]].map(_.select("name").asString), Seq("plan_trip"))
+
+    // resources of its own: a text, a file, an url, never the uri of an app
+    val app = expect(mcpStudio("POST", s"/workspaces/$wsId/apps", Json.obj("name" -> "Card")), 201).select("uri").asString
+    val logo = java.util.Base64.getEncoder.encodeToString(Array[Byte](1, 2, 3, 4))
+    val resources = Json.arr(
+      Json.obj("uri" -> "docs://trips/policy.md", "name" -> "policy.md", "title" -> "Travel policy", "mime_type" -> "text/markdown", "text" -> "# Policy"),
+      Json.obj("uri" -> "files://trips/logo.png", "name" -> "logo.png", "mime_type" -> "image/png", "blob" -> logo),
+      Json.obj("uri" -> "https://trips.example/flights", "name" -> "flights", "url" -> s"http://localhost:$apiPort/flight", "url_as" -> "text"),
+    )
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("resources" -> Json.arr(Json.obj("uri" -> app, "text" -> "x")))), 400)
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("resources" -> Json.arr(Json.obj("uri" -> "no uri", "text" -> "x")))), 400)
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("resources" -> Json.arr(Json.obj("uri" -> "docs://a", "url" -> "ftp://a")))), 400)
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("resources" -> Json.arr(Json.obj("uri" -> "docs://a", "blob" -> "not base64!")))), 400)
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("resources" -> Json.arr(resources.value(0), resources.value(0)))), 400)
+    val withResources = expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("resources" -> resources, "resource_fetch_allowed_hosts" -> Json.arr("localhost"))), 200)
+    assertEquals(withResources.select("resource_fetch_allowed_hosts").as[Seq[String]], Seq("localhost"))
+    // the prompts were left as they were
+    assertEquals(withResources.select("prompts").as[Seq[JsObject]].size, 3)
+    assertEquals((rpc("resources/list") \ "result" \ "resources").as[Seq[JsObject]].map(_.select("uri").asString).toSet, Set("docs://trips/policy.md", "files://trips/logo.png", "https://trips.example/flights"))
+    assertEquals((rpc("resources/read", Json.obj("uri" -> "docs://trips/policy.md")) \ "result" \ "contents" \ 0 \ "text").as[String], "# Policy")
+    assertEquals((rpc("resources/read", Json.obj("uri" -> "files://trips/logo.png")) \ "result" \ "contents" \ 0 \ "blob").as[String], logo)
+    assert((rpc("resources/read", Json.obj("uri" -> "https://trips.example/flights")) \ "result" \ "contents" \ 0 \ "text").as[String].nonEmpty)
+
+    // a prompt deleted is not offered any more
+    expect(mcpStudio("DELETE", s"/workspaces/$wsId/prompts/$tid"), 204)
+    assertEquals(aiEntity("mcp-virtual-servers", sid).get.select("config").select("prompts").as[Seq[JsObject]].map(_.select("name").asString), Seq("plan_trip", "hello"))
+    expect(mcpStudio("DELETE", s"/workspaces/$wsId"), 204)
+    assert(aiEntity("prompts", pid).isEmpty)
+  }
 }

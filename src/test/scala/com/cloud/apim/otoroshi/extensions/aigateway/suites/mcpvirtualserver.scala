@@ -125,6 +125,16 @@ class McpVirtualServerMergeSuite extends munit.FunSuite {
     assert((js \ "_meta").asOpt[JsObject].isDefined)
   }
 
+  test("McpStaticPrompt refs are written only when set, and round-trip") {
+    val written = McpStaticPrompt(name = "greet", messages = Seq(McpStaticPromptMessage(text = "hi")))
+    assert(!written.json.as[JsObject].keys.exists(k => k == "prompt_ref" || k == "template_ref" || k == "role"), written.json.toString)
+    val ref = McpStaticPrompt(name = "plan", promptRef = Some("prompt_1"), role = Some("assistant"), arguments = Seq(McpStaticPromptArgument(name = "city", required = true)))
+    assertEquals(McpStaticPrompt.format.reads(ref.json).get, ref)
+    val tpl = McpStaticPrompt(name = "review", templateRef = Some("prompt-template_1"))
+    assertEquals(McpStaticPrompt.format.reads(tpl.json).get, tpl)
+    assertEquals(McpStaticPrompt(name = "x", arguments = Seq(McpStaticPromptArgument("a"), McpStaticPromptArgument("b"))).fillArguments("{{a}} @{b} @{arguments.a} @{other}", Map("a" -> "1")), "1  1 @{other}")
+  }
+
   test("McpStaticPrompt format round-trips (arguments + messages)") {
     val p = McpStaticPrompt(name = "greet", title = Some("Greeting"),
       arguments = Seq(McpStaticPromptArgument(name = "who", description = Some("the name"), required = true)),

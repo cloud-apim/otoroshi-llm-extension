@@ -6,7 +6,7 @@ import otoroshi.next.extensions.*
 import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
 import com.cloud.apim.otoroshi.extensions.aigateway.mcp.McpProtocol
-import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{McpOAuthFilterUtils, McpProxyEndpointBackend, McpProxyEndpointConfig, McpProxyLogic}
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{McpOAuthFilterUtils, McpProxyEndpointBackend, McpProxyEndpointConfig, McpProxyLogic, McpStaticPrompt, McpStaticResource}
 import play.api.libs.json.*
 import play.api.mvc.{Result, Results}
 
@@ -265,6 +265,7 @@ trait McpStudioServers extends McpStudioApiCore {
       "tool_cache_ttls" -> objOf(c.select("tool_cache_ttls")),
       "zero_trust" -> objOf(c.select("zero_trust")),
       "resources" -> c.select("resources").asOpt[JsArray].getOrElse(Json.arr()),
+      "resource_fetch_allowed_hosts" -> stringsOf(c.select("resource_fetch_allowed_hosts")),
       "prompts" -> c.select("prompts").asOpt[JsArray].getOrElse(Json.arr()),
       "overlays" -> objOf(c.select("overlays")),
       "emit_audit_events" -> c.select("emit_audit_events").asOptBoolean.getOrElse(false),
@@ -515,6 +516,10 @@ trait McpStudioServers extends McpStudioApiCore {
       sources   <- McpConnectors.list(ws.id)
       functions <- Functions.list(ws.id)
       apps      <- McpApps.list(ws.id)
+      prompts   <- Prompts.list(ws.id)
+      templates <- PromptTemplates.list(ws.id)
+      servedPrompts = promptsFrom(form, current, prompts.map(Prompts.idOf).toSet, templates.map(PromptTemplates.idOf).toSet)
+      servedResources = resourcesFrom(form, current, apps.flatMap(_.select("uri").asOptString).toSet)
       functionRefs0 = strings(form, "functions").getOrElse(stringsOf(current.select("refs")))
       appBindings = withFunctionApps(appBindingsFrom(form, current, apps.map(McpApps.idOf)), functions.filter(f => functionRefs0.contains(Functions.idOf(f))), apps.map(McpApps.idOf))
       _ <- checkSlugFree(slug, existing.map(_ => routeIdOfServer(serverId)))
@@ -559,8 +564,9 @@ trait McpStudioServers extends McpStudioApiCore {
         "tool_rate_limits" -> mapOfNumbers(form, "tool_rate_limits", current),
         "tool_cache_ttls" -> mapOfNumbers(form, "tool_cache_ttls", current),
         "zero_trust" -> obj(form, "zero_trust").getOrElse(objOf(current.select("zero_trust"))),
-        "resources" -> form.value.get("resources").collect { case a: JsArray => a }.getOrElse(current.select("resources").asOpt[JsArray].getOrElse(Json.arr())),
-        "prompts" -> form.value.get("prompts").collect { case a: JsArray => a }.getOrElse(current.select("prompts").asOpt[JsArray].getOrElse(Json.arr())),
+        "resources" -> servedResources,
+        "resource_fetch_allowed_hosts" -> strings(form, "resource_fetch_allowed_hosts").getOrElse(stringsOf(current.select("resource_fetch_allowed_hosts"))).map(_.trim).filter(_.nonEmpty).distinct,
+        "prompts" -> servedPrompts,
         "overlays" -> obj(form, "overlays").getOrElse(objOf(current.select("overlays"))),
       ) ++ JsObject(Seq(
         Option.when(boolean(form, "chatgpt_compat").getOrElse(current.select("chatgpt_compat").asOptBoolean.getOrElse(false)))("chatgpt_compat" -> JsBoolean(true)),
@@ -626,6 +632,77 @@ trait McpStudioServers extends McpStudioApiCore {
       .foreach(t => throw badRequest(s"the tool '$t' is shown in two apps"))
     bindings
   }
+
+  // prompt and argument names are what clients ask for, like tool names
+  private val PromptName = "^[A-Za-z0-9_.-]{1,128}$".r
+
+  /**
+   * The prompts a server serves: each one a prompt or a prompt template of the workspace (`prompt_ref` /
+   * `template_ref`) under a name of its own, with the arguments it takes, or written in the server itself (its
+   * `messages`). Not in the form: the ones it had.
+   */
+  protected def promptsFrom(form: JsObject, current: JsObject, promptIds: Set[String], templateIds: Set[String]): JsArray =
+    if (!has(form, "prompts")) current.select("prompts").asOpt[JsArray].getOrElse(Json.arr())
+    else {
+      val parsed = form.select("prompts").asOpt[Seq[JsValue]].getOrElse(throw badRequest("'prompts' must be a list")).map {
+        case o: JsObject =>
+          McpStaticPrompt.format.reads(o) match {
+            case JsError(_) => throw badRequest("each prompt needs a 'name'")
+            case JsSuccess(p, _) =>
+              if (!PromptName.matches(p.name)) throw badRequest(s"the name of the prompt '${p.name}' must be 1 to 128 letters, digits, '_', '-' or '.'")
+              if (p.promptRef.isDefined && p.templateRef.isDefined) throw badRequest(s"the prompt '${p.name}' serves a prompt or a template, not both")
+              p.promptRef.filterNot(promptIds.contains).foreach(r => throw badRequest(s"the prompt '$r' does not belong to this workspace"))
+              p.templateRef.filterNot(templateIds.contains).foreach(r => throw badRequest(s"the prompt template '$r' does not belong to this workspace"))
+              if (p.promptRef.isEmpty && p.templateRef.isEmpty && p.messages.isEmpty) throw badRequest(s"the prompt '${p.name}' has nothing to say: a 'prompt_ref', a 'template_ref' or 'messages'")
+              p.role.filterNot(r => r == "user" || r == "assistant").foreach(_ => throw badRequest(s"the role of the prompt '${p.name}' must be 'user' or 'assistant'"))
+              p.arguments.find(a => !PromptName.matches(a.name)).foreach(a => throw badRequest(s"'${a.name}' is not an argument name (letters, digits, '_', '-' or '.')"))
+              p.arguments.groupBy(_.name).collect { case (n, all) if all.size > 1 => n }.headOption
+                .foreach(n => throw badRequest(s"the prompt '${p.name}' takes the argument '$n' twice"))
+              p
+          }
+        case _ => throw badRequest("'prompts' must be a list of objects")
+      }
+      parsed.groupBy(_.name).collect { case (n, all) if all.size > 1 => n }.headOption.foreach(n => throw badRequest(s"two prompts are named '$n'"))
+      JsArray(parsed.map(_.json))
+    }
+
+  // the content a resource holds in the server itself, at most (base64 grows it by a third)
+  private val MaxResourceBytes = 1024 * 1024
+  private val ResourceUri = "^[A-Za-z][A-Za-z0-9+.-]*:[^\\s]+$".r
+
+  /**
+   * The resources a server serves itself, apart from its apps: a text, a file (base64), or an url read when a client
+   * reads it. An uri is one resource's, and never the one of an app. Not in the form: the ones it had.
+   */
+  protected def resourcesFrom(form: JsObject, current: JsObject, appUris: Set[String]): JsArray =
+    if (!has(form, "resources")) current.select("resources").asOpt[JsArray].getOrElse(Json.arr())
+    else {
+      val parsed = form.select("resources").asOpt[Seq[JsValue]].getOrElse(throw badRequest("'resources' must be a list")).map {
+        case o: JsObject =>
+          McpStaticResource.format.reads(o) match {
+            case JsError(_) => throw badRequest("each resource needs an 'uri'")
+            case JsSuccess(r, _) =>
+              val uri = r.uri.trim
+              if (!ResourceUri.matches(uri)) throw badRequest(s"'$uri' is not an uri (docs://guide.md, https://example.com/terms)")
+              if (appUris.contains(uri)) throw badRequest(s"'$uri' is the uri of an app")
+              r.url.foreach { u =>
+                if (!u.startsWith("http://") && !u.startsWith("https://") && !u.startsWith("${")) throw badRequest(s"the url of the resource '$uri' must be an http(s) url")
+              }
+              if (r.urlAs != "text" && r.urlAs != "blob") throw badRequest(s"'url_as' of the resource '$uri' must be 'text' or 'blob'")
+              r.blob.foreach { b =>
+                val bytes = Try(java.util.Base64.getDecoder.decode(b.trim)).getOrElse(throw badRequest(s"the file of the resource '$uri' is not base64"))
+                if (bytes.length > MaxResourceBytes) throw badRequest(s"the file of the resource '$uri' is over 1 MB: serve it from an url")
+              }
+              r.text.foreach(t => if (t.getBytes("UTF-8").length > MaxResourceBytes) throw badRequest(s"the text of the resource '$uri' is over 1 MB: serve it from an url"))
+              if (r.url.isEmpty && r.blob.isEmpty && r.text.isEmpty) throw badRequest(s"the resource '$uri' has no content: a 'text', a file ('blob') or an 'url'")
+              if (r.timeout.toMillis < 100 || r.timeout.toMillis > 120000) throw badRequest(s"the timeout of the resource '$uri' must be between 100 and 120000 ms")
+              r.copy(uri = uri)
+          }
+        case _ => throw badRequest("'resources' must be a list of objects")
+      }
+      parsed.groupBy(_.uri).collect { case (u, all) if all.size > 1 => u }.headOption.foreach(u => throw badRequest(s"two resources have the uri '$u'"))
+      JsArray(parsed.map(_.json))
+    }
 
   /** a part (identity) checks that an identity provider can protect a server of the workspace */
   protected def checkIdentityProvider(ws: Workspace, ref: String)(using call: AiStudioApiRequest): Future[Unit] = ().vfuture

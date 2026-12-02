@@ -13,11 +13,12 @@ import { ServerPage } from './pages/Server';
 import { SourcesPage } from './pages/Sources';
 import { KeysPage } from './pages/Keys';
 import { FunctionsPage } from './pages/Functions';
+import { PromptsPage } from './pages/Prompts';
 import { AppsPage } from './pages/Apps';
 import { ChatPage } from './pages/Chat';
 import { PlaygroundPage } from './pages/Playground';
 import { IdentityPage } from './pages/Identity';
-import { ActivityPage, ConsumersPage, GatewayPage, SecurityPage, ToolStatsPage, UpstreamsPage } from './pages/Observe';
+import { ActivityPage, activityTab } from './pages/Observe';
 import { AuditPage } from './pages/Audit';
 import { ReportPage } from './pages/Report';
 import { AlertsPage } from './pages/Alerts';
@@ -52,16 +53,18 @@ export const PAGES = {
   sources: SourcesPage,
   keys: KeysPage,
   functions: FunctionsPage,
+  prompts: PromptsPage,
   apps: AppsPage,
   chat: ChatPage,
   playground: PlaygroundPage,
   identity: IdentityPage,
   activity: ActivityPage,
-  'tool-stats': ToolStatsPage,
-  consumers: ConsumersPage,
-  upstreams: UpstreamsPage,
-  gateway: GatewayPage,
-  security: SecurityPage,
+  // the dashboards are tabs of the activity now: their former pages open their tab
+  'tool-stats': activityTab('tools'),
+  consumers: activityTab('consumers'),
+  upstreams: activityTab('upstreams'),
+  gateway: activityTab('gateway'),
+  security: activityTab('security'),
   audit: AuditPage,
   report: ReportPage,
   alerts: AlertsPage,
@@ -74,6 +77,7 @@ const ITEM_PAGES = {
   servers: ServerPage,
   apps: AppsPage,
   functions: FunctionsPage,
+  prompts: PromptsPage,
 };
 
 function WorkspaceShell({ wsId, page, sub }) {

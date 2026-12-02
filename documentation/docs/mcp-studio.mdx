@@ -12,7 +12,8 @@ workspace, you:
 
 - **build a server** from what you already have: proxy an MCP server you run, assemble several of them
   into one, turn an OpenAPI spec or a route of the gateway into tools, write tools as forms or in
-  JavaScript, or mix all of these;
+  JavaScript, or mix all of these — and give it prompts your users pick and resources their clients
+  read;
 - **give your tools an interface** with MCP Apps: a card, a table, a chart, a form, shown right in the
   conversation, written and previewed in the studio;
 - **secure it** with API keys, OAuth2 through your own identity provider (Keycloak, Auth0, Entra ID…),
@@ -97,6 +98,25 @@ requires them. Declare an **output schema** for a tool answering structured cont
 
 ![A JavaScript function: its parameters, its code, and a call made from the page](/img/mcp-studio-function.png)
 
+## Prompts
+
+Prompts are what your users would otherwise type again and again — plan a trip, review a booking —
+written once and offered by your servers: users pick them in their client (a slash command in Claude,
+a prompt in VS Code), give their arguments, and get the messages to start from.
+
+- **Text**: one message.
+- **Messages**: a conversation to start from — a system prompt, the request of the user, an answer of
+  the assistant to build on. MCP has no system role: a system message reaches clients as a user
+  message.
+
+`{{name}}` or `@{name}` in the text is an **argument** the user gives. **Try it** shows what a client
+gets with the arguments you type, saved or not, and the page lists the servers offering the prompt and
+under which name. A prompt is the same entity as the prompts and prompt templates of the LLM
+extension, and the servers read it each time it is asked for: a prompt changed is changed on every
+server offering it.
+
+![A prompt made of messages, its arguments, and what a client gets with them](/img/mcp-studio-prompt.png)
+
 ## Servers
 
 A server is the endpoint your assistants connect to: an MCP virtual server and its own route, at
@@ -114,6 +134,26 @@ version of the server are marked with that version (**v2**). The **instructions*
 clients give their model about using it.
 
 ![The tools of a server: a source unfolded with its prefix, and the functions it serves](/img/mcp-studio-server-tools.png)
+
+### Prompts and resources
+
+**Prompts**: pick the prompts of the workspace the server offers, each under a name of its own
+(`plan_trip`), with the title and the description users see, and its arguments — found in the prompt,
+each with what the user reads and whether it is required. A prompt sent as one text is a user
+message, or an assistant message to build on. The prompts of its sources are offered too.
+
+**Resources**: what the server gives clients to read besides its apps — a policy, a guide, a price
+list, a logo:
+
+- a **text**, written in the studio;
+- a **file** (1 MB at most);
+- an **URL** read each time a client reads the resource, with its headers and, when asked, the token
+  the client called with; the hosts these URLs may reach can be listed.
+
+Each has an URI (`docs://travel/policy.md`), a name, a title, a description and a MIME type. Both tabs
+show what a client sees once saved, the prompts and resources of the sources included.
+
+![The resources of a server: a text, a file and a document read from its URL](/img/mcp-studio-server-resources.png)
 
 ### Authentication
 
@@ -143,7 +183,8 @@ coverage by the Threat Studio.
 - **HTTPS only**: a call in plain http is redirected to https.
 
 Bans, attacks, bots and IP reputation are the job of the Threat Studio: cover the workspace once, and
-open its own workspace in the Threat Studio from the security tab of a server or from the Security page,
+open its own workspace in the Threat Studio from the security tab of a server or from the Security tab
+of the activity,
 for the incidents, the bans and the rules.
 
 ![The quotas of a server, and its coverage by the Threat Studio](/img/mcp-studio-quotas.png)
@@ -232,6 +273,8 @@ host:
   request and response;
 - delete a question or an answer (with the results of its tool calls) to replay a test from where it
   went wrong, edit and send a question again, or regenerate the last answer;
+- type `/` to use a prompt of the server, as a user would in their client: give its arguments, and its
+  messages start the conversation, the last one ready to send;
 - conversations are kept, can be renamed, exported in Markdown or JSON, or not kept at all (temporary);
 - **test profiles** keep a way of testing for the whole workspace: a model and its settings, a system
   prompt, the API key the tools are called as, the tools offered and how their calls are approved. Pick
@@ -250,13 +293,13 @@ you as the user.
 
 - **Overview**: the servers and the sources at a glance, the alerts of the last hour, requests, tool
   calls, failures, latency and upstream calls, and what the period looked like.
-- **Activity**, **Tools** (calls, failures, latency percentiles per tool), **Clients & users** (MCP
-  clients, users, API keys, and the conversations and end users ChatGPT names), **Upstreams**,
-  **Gateway** (statuses, latency, overhead and traffic of every server together, or of one) and
-  **Security** (Threat Studio, zero trust).
-- **Raw events**: on the Gateway page, every request of the servers as the gateway recorded it —
-  method, path, status, durations, client address — with the client addresses by request count, and on
-  the Security page, each decision of the Threat Studio (what fired, what it did, against whom) and the
+- **Activity**, in tabs that keep the server and the period you picked: **Overview**, **Tools** (calls,
+  failures, latency percentiles per tool), **Clients & users** (MCP clients, users, API keys, and the
+  conversations and end users ChatGPT names), **Upstreams**, **Gateway** (statuses, latency, overhead
+  and traffic of every server together, or of one) and **Security** (Threat Studio, zero trust).
+- **Raw events**: in the Gateway tab, every request of the servers as the gateway recorded it —
+  method, path, status, durations, client address — with the client addresses by request count, and in
+  the Security tab, each decision of the Threat Studio (what fired, what it did, against whom) and the
   requests its WAF rules inspected. A row opens the event as it was stored; an address shows the
   requests it made.
 - **Where calls come from**: with the Threat Studio, the client addresses are located — country,
