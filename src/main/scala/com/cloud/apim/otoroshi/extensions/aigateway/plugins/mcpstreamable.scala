@@ -73,7 +73,8 @@ case class McpProxyEndpointBackend(config: McpProxyEndpointConfig) extends McpSt
     McpAuditHelper.markMetrics(method, durationMs, isError = error.isDefined)
     McpAuditHelper.record(attrs, response)
     if (config.emitAuditEvents) {
-      McpAuditHelper.emit(method, id, message, durationMs, "http", error, attrs, response, Some(protocolVersion), McpAuditHelper.identityOf(message, attrs) ++ McpAuditHelper.clientIpOf(attrs))
+      McpAuditHelper.emit(method, id, message, durationMs, "http", error, attrs, response, Some(protocolVersion),
+        McpAuditHelper.identityOf(message, attrs) ++ McpAuditHelper.clientIpOf(attrs) ++ (if (config.auditHttpRequest) McpAuditHelper.httpRequestOf(attrs) else Json.obj()))
       if (config.capturePayloads) McpAuditHelper.emitPayload(method, message, response, durationMs, error, config, attrs)
     }
   }

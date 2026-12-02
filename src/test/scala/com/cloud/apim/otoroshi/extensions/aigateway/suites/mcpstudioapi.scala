@@ -1014,6 +1014,12 @@ class McpStudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
       Seq("user" -> "You review bookings.", "user" -> "Review the booking B-42."))
 
     val sid = expect(mcpStudio("POST", s"/workspaces/$wsId/servers", Json.obj("name" -> "Trips")), 201).select("id").asString
+    // a new server of the studio keeps the http request of each call in its audit trail, and can stop
+    assertEquals(aiEntity("mcp-virtual-servers", sid).get.select("config").select("audit_http_request").asOpt[Boolean], Some(true))
+    assertEquals(expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("audit_http_request" -> false)), 200).select("audit_http_request").as[Boolean], false)
+    assertEquals(aiEntity("mcp-virtual-servers", sid).get.select("config").select("audit_http_request").asOpt[Boolean], None)
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$sid", Json.obj("name" -> "Trips")), 200)
+    assertEquals(aiEntity("mcp-virtual-servers", sid).get.select("config").select("audit_http_request").asOpt[Boolean], None)
     def rpc(method: String, params: JsObject = Json.obj()): JsValue =
       expect(mcpStudio("POST", s"/workspaces/$wsId/servers/$sid/_rpc", Json.obj("method" -> method, "params" -> params)), 200)
     // a server without prompts or resources says none

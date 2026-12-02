@@ -52,9 +52,10 @@ class McpServerOptionsSuite extends munit.FunSuite {
       appBindings = Seq(McpAppBinding("mcp-app_1", Seq("get_forecast"))),
       chatgptCompat = true,
       publicTools = Seq("get_open_times"),
+      auditHttpRequest = true,
     )
     val json = config.json.as[JsObject]
-    assertEquals(json.keys.toSet, historicalKeys ++ Set("instructions", "connector_options", "structured_results", "resources_passthrough", "capture_payloads", "app_bindings", "chatgpt_compat", "public_tools"))
+    assertEquals(json.keys.toSet, historicalKeys ++ Set("instructions", "connector_options", "structured_results", "resources_passthrough", "capture_payloads", "app_bindings", "chatgpt_compat", "public_tools", "audit_http_request"))
     assertEquals(McpProxyEndpointConfig.format.reads(json).get, config)
   }
 
@@ -212,6 +213,51 @@ class McpServerOptionsSuite extends munit.FunSuite {
     assertEquals(exposure.upstreamOf("gh__create_issue", upstreams), None)
     assertEquals(exposure.upstreamOf("gh__delete_repo", upstreams), None)
     assertEquals(McpConnectorExposure().expose(tools), tools)
+  }
+
+  test("the http request of a call: what reached the gateway, the values holding a credential masked") {
+    import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.McpAuditHelper
+    import com.cloud.apim.otoroshi.extensions.aigateway.analytics.McpCallsProjection
+    val request = play.api.mvc.request.RequestFactory.plain.createRequestHeader(
+      play.api.mvc.request.RemoteConnection("10.0.0.1", secure = true, None),
+      "POST",
+      play.api.mvc.request.RequestTarget("/mcp?debug=1&access_token=abc", "/mcp", Map("debug" -> Seq("1"), "access_token" -> Seq("abc"))),
+      "HTTP/1.1",
+      play.api.mvc.Headers(
+        "Host" -> "travel.example.com",
+        "Authorization" -> "Bearer eyJ.secret",
+        "Otoroshi-Client-Secret" -> "s3cr3t",
+        "X-Api-Key" -> "k-123",
+        "X-Custom-Token" -> "t-456",
+        "Cookie" -> "session=1",
+        "User-Agent" -> "openai-mcp/1.0.0",
+        "Mcp-Session-Id" -> "sess-1",
+        "X-OpenAI-Session" -> "v1/conv-1",
+        // added by the http server of the gateway
+        "Raw-Request-URI" -> "/mcp?debug=1&access_token=abc",
+        "Remote-Address" -> "10.0.0.1:51234",
+        "Tls-Session-Info" -> "Session(1|SSL_NULL_WITH_NULL_NULL)",
+      ),
+      play.api.libs.typedmap.TypedMap.empty
+    )
+    val http = McpAuditHelper.httpRequestJson(request, Set("authorization", "otoroshi-client-secret", "cookie"))
+    assertEquals(http.select("method").asString, "POST")
+    assertEquals(http.select("scheme").asString, "https")
+    assertEquals(http.select("host").asString, "travel.example.com")
+    assertEquals(http.select("path").asString, "/mcp")
+    assertEquals(http.select("query").as[JsObject], Json.obj("debug" -> Json.arr("1"), "access_token" -> Json.arr("********")))
+    val headers = http.select("headers").as[Seq[JsObject]].map(h => h.select("name").asString -> h.select("value").asString).toMap
+    Seq("Authorization", "Otoroshi-Client-Secret", "X-Api-Key", "X-Custom-Token", "Cookie").foreach(h => assertEquals(headers(h), "********", h))
+    assertEquals(headers("User-Agent"), "openai-mcp/1.0.0")
+    assertEquals(headers("Mcp-Session-Id"), "sess-1")
+    assertEquals(headers("X-OpenAI-Session"), "v1/conv-1")
+    assert(!http.stringify.contains("s3cr3t") && !http.stringify.contains("eyJ.secret") && !http.stringify.contains("k-123") && !http.stringify.contains("abc"), http.toString)
+    assert(!headers.contains("Raw-Request-URI") && !headers.contains("Remote-Address") && !headers.contains("Tls-Session-Info"), headers.toString)
+    // a call that was not an http request has none
+    assertEquals(McpAuditHelper.httpRequestOf(TypedMap.empty)(using null), Json.obj())
+    // the calls table keeps it in the stored event, which the seals hash
+    val stored = McpCallsProjection.strip(Json.obj("@type" -> "AuditEvent", "audit" -> "McpAudit", "mcp_method" -> "tools/list", "http" -> http))
+    assertEquals(stored.select("http").as[JsObject], http)
   }
 
   test("the identity of a caller: its clientInfo, else its user agent, the subject and the client of its token") {

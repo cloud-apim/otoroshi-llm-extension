@@ -699,6 +699,7 @@ function SettingsTab({ server, onSaved }) {
     expose_as_meta: server.expose_as_meta,
     meta_semantic_search: server.meta_semantic_search,
     capture_payloads: server.capture_payloads,
+    audit_http_request: server.audit_http_request,
     domains: server.domains || [],
   }));
   const [saving, setSaving] = useState(false);
@@ -765,6 +766,9 @@ function SettingsTab({ server, onSaved }) {
       <Card title="Audit trail" description="Every call of the server is audited: who called which tool, with which client, how long it took and how it ended.">
         <Field label="Keep the arguments and the results" hint="For the audit trail of the server. Arguments are redacted when the zero-trust redaction of the server is on; mind the personal data your tools handle.">
           <Toggle value={!!form.capture_payloads} onChange={(capture_payloads) => set({ capture_payloads })} />
+        </Field>
+        <Field label="Keep the HTTP request" hint="Method, address, query and headers of each call, as they reached the gateway. The values holding a credential (authorization, cookies, keys, tokens) are masked.">
+          <Toggle value={!!form.audit_http_request} onChange={(audit_http_request) => set({ audit_http_request })} />
         </Field>
       </Card>
       {write && (

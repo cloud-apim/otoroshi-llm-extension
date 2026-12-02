@@ -188,3 +188,4 @@ td.mono .badge, .check .badge { margin-left: 6px; vertical-align: middle; }
 .prompt-menu-item:hover, .prompt-menu-item:first-child { background: var(--surface-hover, rgba(127, 127, 127, 0.1)); }
 .prompt-args { border-bottom: 1px solid var(--border); padding-bottom: 8px; margin-bottom: 6px; }
 .observe-tabs { margin-bottom: 18px; }
+.http-headers td:last-child { word-break: break-all; }

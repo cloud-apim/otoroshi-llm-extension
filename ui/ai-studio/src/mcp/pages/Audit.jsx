@@ -71,6 +71,58 @@ function statusOf(r) {
   return <Badge kind="positive">ok</Badge>;
 }
 
+// the http request of a call, kept in its event when the server keeps it (`audit_http_request`)
+const MASKED = '********';
+function httpOf(call) {
+  if (!call || !call.raw) return null;
+  try {
+    const raw = typeof call.raw === 'string' ? JSON.parse(call.raw) : call.raw;
+    return (raw && raw.http) || null;
+  } catch (e) {
+    return null;
+  }
+}
+const queryOf = (query) => {
+  const parts = Object.entries(query || {}).flatMap(([k, vs]) => (vs || []).map((v) => `${encodeURIComponent(k)}=${v === MASKED ? MASKED : encodeURIComponent(v)}`));
+  return parts.length ? `?${parts.join('&')}` : '';
+};
+
+function HttpRequest({ http, row }) {
+  if (!http) {
+    const studio = (row.client_name || '').startsWith('mcp-studio');
+    return (
+      <div className="faint small">
+        {studio
+          ? 'Called from the studio (the chat or the playground), in process: there was no HTTP request.'
+          : 'Not kept for this server: turn on « Keep the HTTP request » in its settings to see the next ones.'}
+      </div>
+    );
+  }
+  const url = `${http.scheme}://${http.host}${http.path}${queryOf(http.query)}`;
+  return (
+    <div className="stack tight">
+      <div className="row" style={{ gap: 8, minWidth: 0 }}>
+        <Badge>{http.method}</Badge>
+        <span className="mono small truncate" title={url}>
+          {url}
+        </span>
+        <CopyButton text={url} />
+        {http.protocol && <span className="faint small nowrap">{http.protocol}</span>}
+      </div>
+      <table className="table compact http-headers">
+        <tbody>
+          {(http.headers || []).map((h, i) => (
+            <tr key={`${h.name}-${i}`}>
+              <td className="mono small nowrap">{h.name}</td>
+              <td className={`mono small ${h.value === MASKED ? 'faint' : ''}`}>{h.value === MASKED ? 'masked' : h.value}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 // everything audited for one request: the call, the upstream calls made for it, its payload when the server keeps it
 function CallDetail({ workspace, row, server }) {
   const detail = useAsync(async () => {
@@ -80,6 +132,7 @@ function CallDetail({ workspace, row, server }) {
     ]);
     return { calls: itemsOf(calls), payload: itemsOf(payload)[0] };
   }, [workspace.id, row.request_id]);
+  const served = detail.data ? detail.data.calls.find((c) => c.id === row.id) || detail.data.calls.find((c) => c.side === 'server') : null;
   if (detail.loading) return <Loading />;
   if (detail.error) return <div className="alert error">{detail.error.message}</div>;
   const d = detail.data;
@@ -148,6 +201,9 @@ function CallDetail({ workspace, row, server }) {
             </tbody>
           </table>
         )}
+      </Card>
+      <Card title="HTTP request" description="As it reached the gateway. The values holding a credential are masked." className="span-2">
+        <HttpRequest http={httpOf(served)} row={row} />
       </Card>
       {payload ? (
         <>

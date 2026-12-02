@@ -497,7 +497,7 @@ trait McpStudioReleases extends McpStudioPublish {
             p.select("template_ref").asOptString.flatMap(templateCopies.get).map(r => "template_ref" -> JsString(r)),
           ).flatten)
         }),
-      ) ++ JsObject(Seq("expose_as_meta", "meta_semantic_search", "structured_results", "resources_passthrough", "tool_scopes", "tool_rate_limits", "tool_cache_ttls", "zero_trust", "resources", "resource_fetch_allowed_hosts", "overlays", "capture_payloads", "chatgpt_compat", "allowed_ip_addresses", "blocked_ip_addresses", "protection")
+      ) ++ JsObject(Seq("expose_as_meta", "meta_semantic_search", "structured_results", "resources_passthrough", "tool_scopes", "tool_rate_limits", "tool_cache_ttls", "zero_trust", "resources", "resource_fetch_allowed_hosts", "overlays", "capture_payloads", "audit_http_request", "chatgpt_compat", "allowed_ip_addresses", "blocked_ip_addresses", "protection")
         .flatMap(k => liveView.select(k).asOpt[JsValue].map(k -> _)))
       created  <- saveServer(ws, candidateForm, None)
       cid       = created.select("id").asString

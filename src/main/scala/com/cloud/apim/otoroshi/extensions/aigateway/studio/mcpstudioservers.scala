@@ -270,6 +270,7 @@ trait McpStudioServers extends McpStudioApiCore {
       "overlays" -> objOf(c.select("overlays")),
       "emit_audit_events" -> c.select("emit_audit_events").asOptBoolean.getOrElse(false),
       "capture_payloads" -> c.select("capture_payloads").asOptBoolean.getOrElse(false),
+      "audit_http_request" -> c.select("audit_http_request").asOptBoolean.getOrElse(false),
       "app_bindings" -> c.select("app_bindings").asOpt[JsArray].getOrElse(Json.arr()),
       // the other addresses of the server, and every url it answers on, its main one first
       "domains" -> otherHostsOf(route, exposureOf(slug, config)),
@@ -541,7 +542,7 @@ trait McpStudioServers extends McpStudioApiCore {
       allowed = strings(form, "allowed_ip_addresses").getOrElse(ipAddressesOf(route, IpAllowPlugin)).map(_.trim).filter(_.nonEmpty)
       blocked = strings(form, "blocked_ip_addresses").getOrElse(ipAddressesOf(route, IpBlockPlugin)).map(_.trim).filter(_.nonEmpty)
       base = existing.getOrElse(McpVirtualServers.template())
-      newConfig = (objOf(base.select("config")) - "connector_options" - "instructions" - "protocol_version" - "app_bindings" - "chatgpt_compat" - "public_tools") ++ Json.obj(
+      newConfig = (objOf(base.select("config")) - "connector_options" - "instructions" - "protocol_version" - "app_bindings" - "chatgpt_compat" - "public_tools" - "audit_http_request") ++ Json.obj(
         "name" -> slug,
         "version" -> current.select("version").asOptString.getOrElse("1.0.0").json,
         "refs" -> functionRefs,
@@ -570,6 +571,8 @@ trait McpStudioServers extends McpStudioApiCore {
         "overlays" -> obj(form, "overlays").getOrElse(objOf(current.select("overlays"))),
       ) ++ JsObject(Seq(
         Option.when(boolean(form, "chatgpt_compat").getOrElse(current.select("chatgpt_compat").asOptBoolean.getOrElse(false)))("chatgpt_compat" -> JsBoolean(true)),
+        // the http request of each call in the audit trail: on for the new servers of the studio, as it was for the others
+        Option.when(boolean(form, "audit_http_request").getOrElse(current.select("audit_http_request").asOptBoolean.getOrElse(existing.isEmpty)))("audit_http_request" -> JsBoolean(true)),
         // hybrid: on a server protected by OAuth2, the tools anyone can call without signing in
         Some(strings(auth, "public_tools").orElse(strings(form, "public_tools")).getOrElse(stringsOf(current.select("public_tools"))).map(_.trim).filter(_.nonEmpty).distinct)
           .filter(t => oauth && t.nonEmpty).map(t => "public_tools" -> JsArray(t.map(JsString.apply))),

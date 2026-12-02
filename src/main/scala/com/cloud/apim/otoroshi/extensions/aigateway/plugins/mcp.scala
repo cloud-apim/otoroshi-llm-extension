@@ -881,6 +881,9 @@ case class McpProxyEndpointConfig(
   // the arguments and the result of each call are kept for the audit trail (an `McpPayloadAudit` event, redacted
   // like the call when the zero-trust redaction is on). Off: only what the call was, as before.
   capturePayloads: Boolean = false,
+  // the http request of each call is kept in its `McpAudit` event (`http`: method, host, path, query, headers, the
+  // values holding a credential masked), so the audit trail shows what reached the gateway. Off: as before.
+  auditHttpRequest: Boolean = false,
   // the MCP Apps the server serves, and the tools bound to them. Empty: no app, as before.
   appBindings: Seq[McpAppBinding] = Seq.empty,
   // what ChatGPT reads to publish the server in its app directory: each tool says how it is authenticated
@@ -945,6 +948,7 @@ case class McpProxyEndpointConfig(
     structuredResults = structuredResults || o.structuredResults,
     resourcesPassthrough = resourcesPassthrough || o.resourcesPassthrough,
     capturePayloads = capturePayloads || o.capturePayloads,
+    auditHttpRequest = auditHttpRequest || o.auditHttpRequest,
     appBindings = if (o.appBindings.nonEmpty) o.appBindings else appBindings,
     chatgptCompat = chatgptCompat || o.chatgptCompat,
     publicTools = if (o.publicTools.nonEmpty) o.publicTools else publicTools,
@@ -1416,6 +1420,7 @@ object McpProxyEndpointConfig {
       Option.when(o.structuredResults)("structured_results" -> JsBoolean(true)),
       Option.when(o.resourcesPassthrough)("resources_passthrough" -> JsBoolean(true)),
       Option.when(o.capturePayloads)("capture_payloads" -> JsBoolean(true)),
+      Option.when(o.auditHttpRequest)("audit_http_request" -> JsBoolean(true)),
       Option.when(o.appBindings.nonEmpty)("app_bindings" -> JsArray(o.appBindings.map(_.json))),
       Option.when(o.chatgptCompat)("chatgpt_compat" -> JsBoolean(true)),
       Option.when(o.publicTools.nonEmpty)("public_tools" -> JsArray(o.publicTools.map(JsString.apply))),
@@ -1470,6 +1475,7 @@ object McpProxyEndpointConfig {
         structuredResults = json.select("structured_results").asOptBoolean.getOrElse(false),
         resourcesPassthrough = json.select("resources_passthrough").asOptBoolean.getOrElse(false),
         capturePayloads = json.select("capture_payloads").asOptBoolean.getOrElse(false),
+        auditHttpRequest = json.select("audit_http_request").asOptBoolean.getOrElse(false),
         appBindings = json.select("app_bindings").asOpt[Seq[JsValue]].getOrElse(Seq.empty).flatMap(v => McpAppBinding.format.reads(v).asOpt),
         chatgptCompat = json.select("chatgpt_compat").asOptBoolean.getOrElse(false),
         publicTools = json.select("public_tools").asOpt[Seq[String]].getOrElse(Seq.empty).map(_.trim).filter(_.nonEmpty),
@@ -1543,6 +1549,40 @@ object McpAuditHelper {
   // the address of the client, as the gateway reads it (its trusted proxies and X-Forwarded-For)
   def clientIpOf(attrs: TypedMap)(using env: Env): JsObject =
     attrs.get(otoroshi.plugins.Keys.RequestKey).map(r => Json.obj("client_ip" -> r.theIpAddress)).getOrElse(Json.obj())
+
+  // a header or a query parameter whose name says it holds a credential, whatever the list of Otoroshi
+  private val SensitiveName = "(?i).*(auth|token|secret|passw|api[-_.]?key|cookie|credential|signature).*".r
+  private val MaxHeaders = 100
+  private val MaxValue = 1024
+  // the headers the http server of the gateway adds itself: the raw uri would give the query unmasked
+  private val ServerHeaders = Set("raw-request-uri", "remote-address", "tls-session-info", "timeout-access")
+
+  /**
+   * The http request of a call (`audit_http_request`), as it reached the gateway: method, scheme, host, path, query,
+   * protocol and headers. The values of the headers holding a credential are masked, the ones Otoroshi masks in its
+   * own events and any whose name says it holds one, and so are such query parameters; the headers the http server
+   * adds itself (the raw uri, the remote address, the tls session) are left out. Nothing for a call that was
+   * not an http request (the playground and the chat of the studio call the server in process).
+   */
+  def httpRequestOf(attrs: TypedMap)(using env: Env): JsObject =
+    attrs.get(otoroshi.plugins.Keys.RequestKey)
+      .map(r => Json.obj("http" -> httpRequestJson(r, otoroshi.events.GatewayEvent.credentialHeaders(env))))
+      .getOrElse(Json.obj())
+
+  def httpRequestJson(r: play.api.mvc.RequestHeader, credentials: Set[String]): JsObject = {
+    val creds = credentials.map(_.toLowerCase)
+    def sensitive(name: String): Boolean = creds.contains(name.toLowerCase) || SensitiveName.matches(name)
+    def value(name: String, v: String): String = if (sensitive(name)) otoroshi.events.GatewayEvent.masked else v.take(MaxValue)
+    Json.obj(
+      "method" -> r.method,
+      "scheme" -> (if (r.secure) "https" else "http"),
+      "host" -> r.host,
+      "path" -> r.path,
+      "query" -> JsObject(r.queryString.toSeq.map { case (k, vs) => k -> JsArray(vs.map(v => JsString(value(k, v)))) }),
+      "protocol" -> r.version,
+      "headers" -> JsArray(r.headers.headers.filterNot { case (k, _) => ServerHeaders.contains(k.toLowerCase) }.take(MaxHeaders).map { case (k, v) => Json.obj("name" -> k, "value" -> value(k, v)) }),
+    )
+  }
 
   /**
    * The arguments and the result of a call, for the audit trail of a server that keeps them (`capture_payloads`): an
@@ -2518,13 +2558,15 @@ class McpSseEndpoint extends NgBackendCall with NgAccessValidator {
                       val dur = System.currentTimeMillis() - start
                       McpAuditHelper.markMetrics(method, dur, isError = !r.toOption.exists(_.isRight))
                       if (config.emitAuditEvents) {
+                        // the request posting the message, when the server keeps it
+                        val http = if (config.auditHttpRequest) McpAuditHelper.httpRequestOf(ctx.attrs) else Json.obj()
                         r match {
                           case Success(Right(_)) =>
-                            McpAuditHelper.emit(method, JsNumber(id), json, dur, "sse", None, ctx.attrs, McpAuditHelper.recorded(ctx.attrs))
+                            McpAuditHelper.emit(method, JsNumber(id), json, dur, "sse", None, ctx.attrs, McpAuditHelper.recorded(ctx.attrs), extra = http)
                           case Success(Left(_)) =>
-                            McpAuditHelper.emit(method, JsNumber(id), json, dur, "sse", Some("proxy_engine_error"), ctx.attrs, McpAuditHelper.recorded(ctx.attrs))
+                            McpAuditHelper.emit(method, JsNumber(id), json, dur, "sse", Some("proxy_engine_error"), ctx.attrs, McpAuditHelper.recorded(ctx.attrs), extra = http)
                           case Failure(ex) =>
-                            McpAuditHelper.emit(method, JsNumber(id), json, dur, "sse", Some(ex.getMessage), ctx.attrs)
+                            McpAuditHelper.emit(method, JsNumber(id), json, dur, "sse", Some(ex.getMessage), ctx.attrs, extra = http)
                         }
                       }
                     }

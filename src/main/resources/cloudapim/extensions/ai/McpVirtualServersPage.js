@@ -230,6 +230,14 @@ class McpVirtualServersPage extends Component {
       type: 'bool',
       props: { label: 'Emit audit events' },
     },
+    'config.capture_payloads': {
+      type: 'bool',
+      props: { label: 'Keep the payloads', help: 'The arguments and the result of each call, in an McpPayloadAudit event of their own' },
+    },
+    'config.audit_http_request': {
+      type: 'bool',
+      props: { label: 'Keep the HTTP request', help: 'The HTTP request of each call in its McpAudit event: method, host, path, query, headers, the values holding a credential masked' },
+    },
     'config.include_functions': {
       type: 'array',
       props: { label: 'Include functions' },
@@ -447,7 +455,7 @@ class McpVirtualServersPage extends Component {
     '---',
     'config.name', 'config.version',
     'config.protocol_version', 'config.cache_ttl_ms',
-    'config.expose_as_meta', 'config.meta_semantic_search', 'config.emit_audit_events',
+    'config.expose_as_meta', 'config.meta_semantic_search', 'config.emit_audit_events', 'config.capture_payloads', 'config.audit_http_request',
     '<<< Tool sources',
     'config.refs', 'config.mcp_refs',
     '>>> Tools Cache & Rate limit',

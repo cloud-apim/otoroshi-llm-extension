@@ -308,8 +308,10 @@ you as the user.
   network databases.
 - **Audit trail**: every call, one by one — server, method, tool, client, user, end user,
   conversation, IP, status, duration — filterable by tool, client, status, conversation and request,
-  with the upstream calls made for it, and its arguments and result when the server keeps them
-  (*capture payloads*, in its settings).
+  with the upstream calls made for it, its HTTP request as it reached the gateway (method, address,
+  query, headers, the values holding a credential masked; *keep the HTTP request*, on for new servers),
+  and its arguments and result when the server keeps them (*capture payloads*, in its settings). Both
+  are in the events the seals hold.
 - **Uptime**: the sources are asked for their tools every minute; availability, latency and incidents.
 - **Alerts**: failure rate, failures, p95 latency, no traffic, failing probes, blocked calls, posted to
   Slack, Microsoft Teams, Discord or any webhook, checked every minute.
