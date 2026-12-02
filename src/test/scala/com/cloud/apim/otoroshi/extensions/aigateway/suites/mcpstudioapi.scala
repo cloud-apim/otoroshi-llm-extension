@@ -1039,6 +1039,8 @@ class McpStudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     val got = rpc("prompts/get", Json.obj("name" -> "plan_trip", "arguments" -> Json.obj("city" -> "Lisbon", "days" -> "3")))
     assertEquals((got \ "result" \ "messages" \ 0 \ "content" \ "text").as[String], "Plan a trip to Lisbon for 3 days.")
     assertEquals((rpc("prompts/get", Json.obj("name" -> "hello", "arguments" -> Json.obj("who" -> "world"))) \ "result" \ "messages" \ 0 \ "content" \ "text").as[String], "Hello world")
+    // written in the server or not, an argument is never evaluated
+    assertEquals((rpc("prompts/get", Json.obj("name" -> "hello", "arguments" -> Json.obj("who" -> "${req.host}"))) \ "result" \ "messages" \ 0 \ "content" \ "text").as[String], "Hello ${req.host}")
     // an argument is never evaluated
     val sneaky = rpc("prompts/get", Json.obj("name" -> "plan_trip", "arguments" -> Json.obj("city" -> "${req.host}", "days" -> "1")))
     assertEquals((sneaky \ "result" \ "messages" \ 0 \ "content" \ "text").as[String], "Plan a trip to ${req.host} for 1 days.")

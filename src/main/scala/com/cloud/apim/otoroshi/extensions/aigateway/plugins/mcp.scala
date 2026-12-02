@@ -445,8 +445,8 @@ object McpStaticPromptMessage {
 }
 
 // A prompt served directly by an MCP virtual server (as opposed to one aggregated from an upstream
-// McpConnector). The message templates substitute {{argName}} placeholders with the values provided in the
-// prompts/get call, then are EL-evaluated against the request attrs.
+// McpConnector). The message templates are EL-evaluated against the request attrs, then their {{argName}}
+// placeholders are substituted with the values provided in the prompts/get call (the values are never evaluated).
 //
 // Its messages can instead be the ones of an entity of the extension, read at each prompts/get so a change of the
 // entity reaches every server serving it: a prompt (`prompt_ref`, its text as one message of `role`, `user` by
@@ -510,10 +510,8 @@ case class McpStaticPrompt(
 
   // prompts/get response payload (description + rendered messages)
   def getJson(args: Map[String, String], attrs: TypedMap)(using env: Env): JsObject = {
-    def render(t: String): String = {
-      val withArgs = args.foldLeft(t) { case (acc, (k, v)) => acc.replace("{{" + k + "}}", v) }
-      withArgs.evaluateEl(attrs)
-    }
+    // the text is evaluated first, then the arguments fill it: what a client sends is never evaluated
+    def render(t: String): String = args.foldLeft(t.evaluateEl(attrs)) { case (acc, (k, v)) => acc.replace("{{" + k + "}}", v) }
     val rendered: Seq[(String, String)] = entityMessages match {
       case Some(fromEntity) => fromEntity.map { case (r, text) => r -> fillArguments(text.evaluateEl(attrs), args) }
       case None             => messages.map(m => m.role -> render(m.text))
