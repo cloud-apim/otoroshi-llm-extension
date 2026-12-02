@@ -46,8 +46,8 @@ case class CostsTrackingSettings(configuration: Configuration) {
   val exchangeRates: Map[String, BigDecimal] = Map("eur" -> BigDecimal("1.17")) ++
     mapOf("exchange-rates").flatMap { case (currency, rate) => scala.util.Try(BigDecimal(rate)).toOption.filter(_ > 0).map(currency -> _) }
   // the currency of the price table prices of a provider (custom prices included), when not dollars. The
-  // price tables copy the euro prices of Scaleway and OVHcloud as they are
-  val priceCurrencies: Map[String, String] = Map("scaleway" -> "eur", "ovhcloud" -> "eur") ++ mapOf("price-currencies")
+  // price tables copy the euro prices of Scaleway, OVHcloud and Hetzner as they are
+  val priceCurrencies: Map[String, String] = Map("scaleway" -> "eur", "ovhcloud" -> "eur", "hetzner" -> "eur") ++ mapOf("price-currencies")
   // the same for the models.dev catalog, keyed by its provider ids: its OVHcloud prices are already in dollars
   val catalogPriceCurrencies: Map[String, String] = Map("scaleway" -> "eur") ++ mapOf("models-catalog.price-currencies")
 }

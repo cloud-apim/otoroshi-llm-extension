@@ -175,6 +175,18 @@ Uses OpenAI-compatible API.
 
 ---
 
+## Hetzner 🇩🇪 🇪🇺
+
+- **Base URL:** `https://inference.hetzner.com/v1`
+- **Model:** `BAAI/bge-m3`
+- **API endpoint:** `POST /embeddings`
+
+Uses OpenAI-compatible API. `BAAI/bge-m3` is a multilingual model producing 1024 dimensions vectors, for texts of
+up to 8,192 tokens, served from Hetzner's own data centers in the EU with zero data retention. Its price, published
+in euros, is converted to dollars for your [budgets](/docs/cost-optimizations/cost-tracking#prices-in-euros).
+
+---
+
 ## Nebius AI Studio
 
 - **Base URL:** `https://api.studio.nebius.ai/v1`
@@ -261,6 +273,7 @@ Token usage is not tracked for this model.
 | Scaleway | OpenAI | `qwen3-embedding-8b` | varies | — |
 | Cloud Temple | OpenAI | `embeddinggemma:300m` | varies | — |
 | Huggingface | OpenAI | `Qwen/Qwen3-Embedding-8B` | varies | — |
+| Hetzner | OpenAI | `BAAI/bge-m3` | 1024 | Multilingual, hosted in the EU 🇩🇪 🇪🇺 |
 | Nebius | OpenAI | — | varies | — |
 | SambaNova | OpenAI | — | varies | — |
 | OpenRouter | OpenAI | — | varies | Multi-provider |

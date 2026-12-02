@@ -72,6 +72,8 @@ object OpenAiLikeProviders {
     OpenAiLikeProviderDef("fireworks-ai",  "Fireworks AI",     "https://api.fireworks.ai/inference/v1", mct,                apiKeyEnv = Some("FIREWORKS_API_KEY"), supportsEmbeddings = true),
     OpenAiLikeProviderDef("friendliai",    "Friendli AI",      "https://api.friendli.ai/serverless/v1",                     apiKeyEnv = Some("FRIENDLIAI_API_KEY"), supportsSpeechToText = true),
     OpenAiLikeProviderDef("galadriel",     "Galadriel",        "https://api.galadriel.com/v1",                              apiKeyEnv = Some("GALADRIEL_API_KEY")),
+    // documents `max_tokens` only and ignores the fields it does not know; its prices are in euros (`price-currencies`)
+    OpenAiLikeProviderDef("hetzner",       "Hetzner",          "https://inference.hetzner.com/v1",      mct,                apiKeyEnv = Some("HETZNER_INFERENCE_TOKEN"), supportsEmbeddings = true),
     OpenAiLikeProviderDef("hyperbolic",    "Hyperbolic",       "https://api.hyperbolic.xyz/v1",                             apiKeyEnv = Some("HYPERBOLIC_API_KEY")),
     OpenAiLikeProviderDef("lambda-ai",     "Lambda AI",        "https://api.lambda.ai/v1",                                  apiKeyEnv = Some("LAMBDA_API_KEY")),
     OpenAiLikeProviderDef("meta-llama",    "Meta Llama API",   "https://api.llama.com/compat/v1",                           apiKeyEnv = Some("LLAMA_API_KEY")),

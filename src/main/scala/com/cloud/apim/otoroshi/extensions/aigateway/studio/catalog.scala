@@ -101,6 +101,7 @@ object AiStudioCatalog {
     "featherless-ai" -> Map("embedding" -> "Qwen/Qwen3-Embedding-8B", "audio_tts" -> "hexgrad/Kokoro-82M"),
     "fireworks-ai" -> Map("embedding" -> "nomic-ai/nomic-embed-text-v1.5"),
     "friendliai" -> Map("audio_stt" -> "openai/whisper-large-v3"),
+    "hetzner" -> Map("embedding" -> "BAAI/bge-m3"),
     "nebius" -> Map("embedding" -> "BAAI/bge-en-icl"),
     "nscale" -> Map("embedding" -> "Qwen3-Embedding-8B", "image" -> "black-forest-labs/FLUX.1-schnell"),
     "nvidia-nim" -> Map("embedding" -> "nvidia/nemotron-3-embed-1b"),

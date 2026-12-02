@@ -54,5 +54,81 @@
     "litellm_provider": "telnyx",
     "mode": "evaluation",
     "source": "https://telnyx.com/pricing/inference-api"
+  },
+  "hetzner/zai-org/GLM-5.3-Flash": {
+    "input_cost_per_token": 1e-7,
+    "cache_read_input_token_cost": 2.5e-8,
+    "output_cost_per_token": 4e-7,
+    "litellm_provider": "hetzner",
+    "max_input_tokens": 1048576,
+    "mode": "chat",
+    "supports_function_calling": true,
+    "supports_vision": true,
+    "supports_prompt_caching": true,
+    "supports_response_schema": true,
+    "supports_reasoning": true,
+    "source": "https://www.hetzner.com/ai/inference-api"
+  },
+  "hetzner/z-ai/glm-5.3-flash": {
+    "input_cost_per_token": 1e-7,
+    "cache_read_input_token_cost": 2.5e-8,
+    "output_cost_per_token": 4e-7,
+    "litellm_provider": "hetzner",
+    "max_input_tokens": 1048576,
+    "mode": "chat",
+    "supports_function_calling": true,
+    "supports_vision": true,
+    "supports_prompt_caching": true,
+    "supports_response_schema": true,
+    "supports_reasoning": true,
+    "source": "https://www.hetzner.com/ai/inference-api"
+  },
+  "hetzner/zai-org/GLM-5.3": {
+    "input_cost_per_token": 6.3e-7,
+    "cache_read_input_token_cost": 1.58e-7,
+    "output_cost_per_token": 2.52e-6,
+    "litellm_provider": "hetzner",
+    "max_input_tokens": 1048576,
+    "mode": "chat",
+    "supports_function_calling": true,
+    "supports_prompt_caching": true,
+    "supports_response_schema": true,
+    "supports_reasoning": true,
+    "source": "https://www.hetzner.com/ai/inference-api"
+  },
+  "hetzner/z-ai/glm-5.3": {
+    "input_cost_per_token": 6.3e-7,
+    "cache_read_input_token_cost": 1.58e-7,
+    "output_cost_per_token": 2.52e-6,
+    "litellm_provider": "hetzner",
+    "max_input_tokens": 1048576,
+    "mode": "chat",
+    "supports_function_calling": true,
+    "supports_prompt_caching": true,
+    "supports_response_schema": true,
+    "supports_reasoning": true,
+    "source": "https://www.hetzner.com/ai/inference-api"
+  },
+  "hetzner/Aleph-Alpha/Kolibri-1": {
+    "input_cost_per_token": 7e-8,
+    "cache_read_input_token_cost": 1.8e-8,
+    "output_cost_per_token": 2.8e-7,
+    "litellm_provider": "hetzner",
+    "max_input_tokens": 262144,
+    "mode": "chat",
+    "supports_function_calling": true,
+    "supports_prompt_caching": true,
+    "supports_response_schema": true,
+    "supports_reasoning": true,
+    "source": "https://www.hetzner.com/ai/inference-api"
+  },
+  "hetzner/BAAI/bge-m3": {
+    "input_cost_per_token": 1e-8,
+    "output_cost_per_token": 0,
+    "litellm_provider": "hetzner",
+    "max_input_tokens": 8192,
+    "output_vector_size": 1024,
+    "mode": "embedding",
+    "source": "https://www.hetzner.com/ai/inference-api"
   }
 }
