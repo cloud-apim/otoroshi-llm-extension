@@ -315,7 +315,13 @@ class OpenAiApi(
     }
   }
 
+  // reads the usage the chunks of one round trip of a stream report: OpenAI reports it once, in its last chunk, and
+  // every usage is added up. An api reporting it another way reads it its own way (see `GeminiOpenAiApi`)
+  protected def streamUsageReader(acc: UsageAccumulator): Option[OpenAiChatResponseChunkUsage] => Unit =
+    usage => acc.updateOpenaiChunk(usage)
+
   override def stream(method: String, path: String, body: Option[JsValue], acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, (Source[OpenAiChatResponseChunk, ?], WSResponse)]] = {
+    val readUsage = streamUsageReader(acc)
     val url = s"${baseUrl}${path}"
     val uri = Uri(url)
     ProviderHelpers.logStream(providerName, method, url, body)(using env)
@@ -347,7 +353,7 @@ class OpenAiApi(
           .map(str => Json.parse(str))
           .map(json => OpenAiChatResponseChunk(json))
           .map { c =>
-            acc.updateOpenaiChunk(c.usage)
+            readUsage(c.usage)
             c
           }
         , resp)

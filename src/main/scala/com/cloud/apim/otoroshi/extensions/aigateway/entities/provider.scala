@@ -437,7 +437,7 @@ object AiProvider {
         //val opts = GeminiChatClientOptions.fromJson(options)
         //new GeminiChatClient(api, opts, id).some
         //-------
-        val api = new OpenAiApi(baseUrl.getOrElse(GeminiApi.baseUrl), token, timeout.getOrElse(3.minutes), providerName = "gemini", env = env, providerId = id.some)
+        val api = new GeminiOpenAiApi(baseUrl.getOrElse(GeminiApi.baseUrl), token, timeout.getOrElse(3.minutes), env = env, providerId = id.some)
         val opts = OpenAiChatClientOptions.fromJson(options)
         new OpenAiChatClient(api, opts, id, "gemini", "/models", completion = false, accumulateStreamConsumptions = false).some
       },

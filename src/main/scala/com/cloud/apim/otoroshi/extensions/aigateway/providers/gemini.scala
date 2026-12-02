@@ -1,5 +1,20 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.providers
 
+import otoroshi.env.Env
+
+import scala.concurrent.duration.FiniteDuration
+
+// The OpenAI compatible api of Gemini, which the `gemini` provider talks to. Its streams put a running usage on
+// every chunk, the same prompt tokens on each one and a growing completion, where OpenAI reports it once: each
+// round trip of a stream counts for the last usage it reported, not for their sum (issue #254)
+class GeminiOpenAiApi(_baseUrl: String, token: String, timeout: FiniteDuration, env: Env, providerId: Option[String] = None)
+  extends OpenAiApi(_baseUrl, token, timeout, providerName = "gemini", env = env, providerId = providerId) {
+
+  override protected def streamUsageReader(acc: UsageAccumulator): Option[OpenAiChatResponseChunkUsage] => Unit = {
+    val round = acc.streamRound()
+    usage => round.updateOpenaiChunk(usage)
+  }
+}
 
 object GeminiApi {
   def baseUrl: String = "https://generativelanguage.googleapis.com/v1beta/openai"

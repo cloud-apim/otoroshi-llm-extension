@@ -13,6 +13,7 @@ import play.api.libs.ws.WSResponse
 
 import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import scala.collection.concurrent.TrieMap
+import scala.jdk.CollectionConverters.*
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.Try
 
@@ -164,7 +165,51 @@ object ProviderHelpers {
   }
 }
 
+object UsageAccumulator {
+
+  // what a usage counts for, as the accumulator adds it up
+  final case class Counts(prompt: Long, generation: Long, reasoning: Long, cached: Long, written: Long, costs: Option[CostsOutput])
+
+  object Counts {
+    // an OpenAI shaped usage: the completion includes the reasoning, unless the total says it does not. The prompt
+    // includes the tokens read from the cache of the provider
+    def openaiLike(prompt: Long, completion: Long, reasoning: Long, total: Option[Long], raw: JsValue, costs: Option[CostsOutput]): Counts = Counts(
+      prompt = prompt,
+      generation = ChatResponseMetadataUsage.outputWithReasoning(prompt, completion, reasoning, total),
+      reasoning = reasoning,
+      cached = ChatResponseMetadataUsage.openaiCachedTokens(raw).max(0L),
+      written = ChatResponseMetadataUsage.openaiCacheWriteTokens(raw).max(0L),
+      costs = costs,
+    )
+  }
+
+  /**
+   * One round trip of a stream of Gemini with its provider. OpenAI reports the usage of a stream once, in its last
+   * chunk, and the gateway adds up every usage a stream reports; Gemini puts a running usage on every chunk, the
+   * same prompt tokens on each one and a growing completion, which adding up counts several times (issue #254). The
+   * usage a round trip reports replaces the one it reported before, so that it counts once. Each round trip of a tool
+   * loop is a round of its own: they add up.
+   */
+  final class StreamRound {
+    private val ref = new AtomicReference[Option[Counts]](None)
+
+    def counts: Option[Counts] = ref.get()
+
+    // a cost reported earlier in the round trip stays when the last usage does not repeat it
+    private def replace(next: Counts): Unit = {
+      ref.updateAndGet(previous => next.copy(costs = next.costs.orElse(previous.flatMap(_.costs))).some)
+      ()
+    }
+
+    def updateOpenaiChunk(usageOpt: Option[OpenAiChatResponseChunkUsage]): Unit = usageOpt.foreach { usage =>
+      replace(Counts.openaiLike(usage.prompt_tokens.getOrElse(0L), usage.completion_tokens.getOrElse(0L), usage.reasoningTokens.getOrElse(0L), usage.total_tokens, usage.raw, CostsOutput.fromOpenAiLikeUsage(usage.raw)))
+    }
+  }
+}
+
 class UsageAccumulator(initialPromptTokens: Long = 0L, initialGenerationTokens: Long = 0L, initialReasoningTokens: Long = 0L) {
+  // the round trips of the streams of the call, each one counted for the last usage it reported
+  private val streamRounds = new java.util.concurrent.ConcurrentLinkedQueue[UsageAccumulator.StreamRound]()
   private val promptTokensCounter: AtomicLong = new AtomicLong(initialPromptTokens)
   private val generationTokensCounter: AtomicLong = new AtomicLong(initialGenerationTokens)
   private val reasoningTokensCounter: AtomicLong = new AtomicLong(initialReasoningTokens)
@@ -251,6 +296,14 @@ class UsageAccumulator(initialPromptTokens: Long = 0L, initialGenerationTokens: 
     }
   }
 
+  // a stream whose every chunk carries the running usage of its round trip (Gemini) is read round trip by round
+  // trip, see `UsageAccumulator.StreamRound`: one to open for each request of the stream, which its chunks update
+  def streamRound(): UsageAccumulator.StreamRound = {
+    val round = new UsageAccumulator.StreamRound()
+    streamRounds.add(round)
+    round
+  }
+
   // Anthropic counts the tokens read from its cache and the ones written to it apart from `input_tokens`: they are
   // prompt tokens all the same
   private def updateAnthropicLike(usage: JsValue): Unit = {
@@ -277,13 +330,14 @@ class UsageAccumulator(initialPromptTokens: Long = 0L, initialGenerationTokens: 
   }
 
   def usage(): ChatResponseMetadataUsage = {
+    val rounds = streamRounds.asScala.toSeq.flatMap(_.counts)
     ChatResponseMetadataUsage(
-      promptTokens = promptTokensCounter.get(),
-      generationTokens = generationTokensCounter.get(),
-      reasoningTokens = reasoningTokensCounter.get(),
-      providerCosts = providerCostsRef.get(),
-      cachedTokens = cachedTokensCounter.get(),
-      cacheWriteTokens = cacheWriteTokensCounter.get(),
+      promptTokens = promptTokensCounter.get() + rounds.map(_.prompt).sum,
+      generationTokens = generationTokensCounter.get() + rounds.map(_.generation).sum,
+      reasoningTokens = reasoningTokensCounter.get() + rounds.map(_.reasoning).sum,
+      providerCosts = (providerCostsRef.get().toSeq ++ rounds.flatMap(_.costs)).reduceOption(_.plus(_)),
+      cachedTokens = cachedTokensCounter.get() + rounds.map(_.cached).sum,
+      cacheWriteTokens = cacheWriteTokensCounter.get() + rounds.map(_.written).sum,
     )
   }
 }

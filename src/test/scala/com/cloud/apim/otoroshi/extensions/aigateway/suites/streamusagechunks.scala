@@ -2,9 +2,15 @@ package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
 import com.cloud.apim.otoroshi.extensions.aigateway.*
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
+import com.cloud.apim.otoroshi.extensions.aigateway.providers.{OpenAiChatResponseChunkUsage, UsageAccumulator}
+import org.apache.pekko.stream.scaladsl.Sink
+import otoroshi.env.Env
 import otoroshi.models.EntityLocation
 import otoroshi.next.models.*
+import otoroshi.plugins.Keys as OtoroshiKeys
+import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
+import otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension
 import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.OpenAiCompatProxy
 import play.api.libs.json.*
 import reactor.core.publisher.Flux
@@ -14,7 +20,10 @@ import scala.concurrent.duration.DurationInt
 
 // A streamed answer keeps its text whatever chunk carries the `usage`. OpenAI sends it alone, in a last chunk
 // with `choices: []`; Gemini's OpenAI compatible endpoint puts it on every chunk, its text chunks included. A
-// chunk is read for the consumption, then dropped only when the usage is all it carries.
+// chunk is read for the consumption, then dropped only when the usage is all it carries. Gemini's usage is a
+// running one, the same prompt and a growing completion on each chunk: a Gemini stream counts for the last usage
+// of each round trip, never for their sum (issue #254), and the round trips of a tool loop add up. The other apis
+// report it once, and are read as they always were.
 class StreamUsageChunksSuite extends LlmExtensionOneOtoroshiServerPerSuite {
 
   private def chunk(choices: JsArray, usage: Option[Int]): String = "data: " + Json.obj(
@@ -116,5 +125,68 @@ class StreamUsageChunksSuite extends LlmExtensionOneOtoroshiServerPerSuite {
 
   test("an OpenAI stream still streams its text, its usage only chunk read and dropped") {
     assertEquals(streamedText("openai"), "Hello world")
+  }
+
+  // what the call is billed and audited on, once its stream has been read to the end: the usage auditing reads and
+  // the analytics slug the costs are computed from
+  def streamedUsage(provider: AiProvider): (ChatResponseMetadataUsage, Seq[JsObject]) = {
+    setup
+    given env: Env = otoroshi.env
+    val attrs = TypedMap.empty
+    val source = env.adminExtensions.extension[AiExtension].get.states.provider(provider.id).flatMap(_.getChatClient()).get
+      .stream(ChatPrompt(Seq(ChatMessage.userStrInput("Say hello"))), attrs, Json.obj())(using ec, env).awaitf(30.seconds)
+    assert(source.isRight, s"the stream should start, got ${source}")
+    source.toOption.get.runWith(Sink.ignore)(using mat).awaitf(30.seconds)
+    val slugs = attrs.get(OtoroshiKeys.ExtraAnalyticsDataKey).flatMap(_.select("ai").asOpt[Seq[JsObject]]).getOrElse(Seq.empty)
+    (attrs.get(ChatClient.ApiUsageKey).map(_.usage).getOrElse(fail("no usage was recorded")), slugs)
+  }
+
+  test("a Gemini stream is counted on its last running usage, not on the sum of the usages of its chunks") {
+    val (usage, slugs) = streamedUsage(gemini)
+    assertEquals((usage.promptTokens, usage.generationTokens), (6L, 2L), "the prompt once, the completion as it ended")
+    assertEquals(slugs.size, 1, "one analytics entry for the call")
+    assertEquals(slugs.head.at("usage.prompt_tokens").asOpt[Long], Some(6L))
+    assertEquals(slugs.head.at("usage.generation_tokens").asOpt[Long], Some(2L))
+  }
+
+  test("an OpenAI stream is counted on its usage only chunk, as before") {
+    val (usage, slugs) = streamedUsage(openai)
+    assertEquals((usage.promptTokens, usage.generationTokens), (6L, 2L))
+    assertEquals(slugs.size, 1)
+    assertEquals(slugs.head.at("usage.generation_tokens").asOpt[Long], Some(2L))
+  }
+
+  private def usageOf(json: JsObject): Option[OpenAiChatResponseChunkUsage] = Some(OpenAiChatResponseChunkUsage(json))
+
+  test("each round trip of a stream counts for its last usage, and the round trips of a tool loop add up") {
+    val acc = new UsageAccumulator()
+    // the round trip asking for the tools, its usage running on every chunk
+    val tools = acc.streamRound()
+    tools.updateOpenaiChunk(usageOf(Json.obj("prompt_tokens" -> 10, "completion_tokens" -> 1, "total_tokens" -> 11)))
+    tools.updateOpenaiChunk(None)
+    tools.updateOpenaiChunk(usageOf(Json.obj("prompt_tokens" -> 10, "completion_tokens" -> 4, "total_tokens" -> 14, "prompt_tokens_details" -> Json.obj("cached_tokens" -> 8))))
+    assertEquals((acc.usage().promptTokens, acc.usage().generationTokens, acc.usage().cachedTokens), (10L, 4L, 8L))
+    // the round trip answering with what the tools gave, its usage in a last chunk
+    val answer = acc.streamRound()
+    answer.updateOpenaiChunk(None)
+    answer.updateOpenaiChunk(usageOf(Json.obj("prompt_tokens" -> 30, "completion_tokens" -> 5, "total_tokens" -> 35, "completion_tokens_details" -> Json.obj("reasoning_tokens" -> 2))))
+    val usage = acc.usage()
+    assertEquals((usage.promptTokens, usage.generationTokens, usage.reasoningTokens, usage.cachedTokens), (40L, 9L, 2L, 8L))
+  }
+
+  test("the cost a provider reports for a stream counts once per round trip, the ones of the round trips add up") {
+    val acc = new UsageAccumulator()
+    val first = acc.streamRound()
+    first.updateOpenaiChunk(usageOf(Json.obj("prompt_tokens" -> 10, "completion_tokens" -> 1, "cost" -> 0.001)))
+    first.updateOpenaiChunk(usageOf(Json.obj("prompt_tokens" -> 10, "completion_tokens" -> 2, "cost" -> 0.002)))
+    // a last usage without its cost keeps the one reported before
+    first.updateOpenaiChunk(usageOf(Json.obj("prompt_tokens" -> 10, "completion_tokens" -> 3)))
+    assertEquals(acc.usage().providerCosts.map(_.totalCost), Some(BigDecimal("0.002")))
+    val second = acc.streamRound()
+    second.updateOpenaiChunk(usageOf(Json.obj("prompt_tokens" -> 20, "completion_tokens" -> 1, "cost" -> 0.003)))
+    assertEquals(acc.usage().providerCosts.map(_.totalCost), Some(BigDecimal("0.005")))
+    // a round trip that reported nothing counts for nothing
+    acc.streamRound()
+    assertEquals((acc.usage().promptTokens, acc.usage().generationTokens), (30L, 4L))
   }
 }
