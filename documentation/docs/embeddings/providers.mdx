@@ -100,6 +100,21 @@ Any embedding model available in Ollama can be used, for example:
 
 ---
 
+## ZML LLMD (Local Models)
+
+- **Base URL:** `http://localhost:8000/v1`
+- **Model:** the one the server runs, named by `--model-name`
+- **API endpoint:** `POST /embeddings`
+
+Uses OpenAI-compatible API. Start [LLMD](https://zml.ai/llmd) with an embedding model, on your own GPUs or on Apple
+Silicon, and your vectors never leave your infrastructure. No token is needed: LLMD has no API key of its own.
+
+```bash
+llmd --model=hf://google/embeddinggemma-2 --model-name=embeddinggemma --listen=0.0.0.0:8000
+```
+
+---
+
 ## Cohere
 
 - **Base URL:** `https://api.cohere.com`
@@ -266,6 +281,7 @@ Token usage is not tracked for this model.
 | Azure AI Foundry | OpenAI | `text-embedding-3-small` | 1536 | — |
 | Mistral | OpenAI | `mistral-embed` | 1024 | — |
 | Ollama | Ollama native | `snowflake-arctic-embed:22m` | varies | Local, no token needed |
+| ZML LLMD | OpenAI | (the model it runs) | varies | Self-hosted, no token needed |
 | Cohere | Cohere v2 | `embed-multilingual-v3.0` | 1024 | Multilingual |
 | Gemini | OpenAI | `gemini-embedding-001` | varies | — |
 | X-AI | OpenAI | `v1` | varies | — |

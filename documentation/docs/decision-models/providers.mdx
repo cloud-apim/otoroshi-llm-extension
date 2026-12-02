@@ -18,6 +18,7 @@ A decision model entity connects the gateway to one provider. Every provider bel
 | Telnyx | `telnyx` | `https://api.telnyx.com/v2/ai/typesafe/v1` | `telnyx/decision-flash` |
 | Prem AI | `prem` | `https://gateway.prem.io/typesafe/v1` | `dgemma` |
 | Vercel AI Gateway | `vercel` | `https://ai-gateway.vercel.sh/typesafe/v1` | `typesafe-ai/jev` |
+| ZML LLMD | `zml-llmd` | `http://localhost:8000/v1` | the model your server runs |
 | Any System One server | `systemone-compatible` | yours | yours |
 | One of your text providers | `llm-emulation` | — | the model of the text provider |
 
@@ -110,6 +111,36 @@ OpenAI models look at pictures. They can also decline a question: that answer is
 ## Liquid AI, Telnyx, Prem AI, Vercel AI Gateway
 
 These providers expose the System One API under their own base URL, with their own models. Create the entity with the matching `provider` and your API key: the base URL of the table above is used unless you set another one.
+
+## ZML LLMD
+
+[LLMD](https://zml.ai/llmd), the inference server of ZML, answers System One requests on `/v1/systemone` with the
+decision model you start it with, on your own GPUs or on Apple Silicon. Your states never leave your infrastructure,
+and the applications written for Jev talk to it unchanged through the gateway.
+
+<Terminal command="llmd --model=hf://startlux-models/StartLux-Decision-v1.1-0.8B-Instant --model-name=startlux-decision --listen=0.0.0.0:8000" />
+
+```js
+{
+  "provider": "zml-llmd",
+  "config": {
+    "connection": {
+      "base_url": "http://llmd.internal:8000/v1",
+      "timeout": 30000
+    },
+    "options": {
+      "model": "startlux-decision",
+      "allow_config_override": false
+    }
+  }
+}
+```
+
+The model is the one the server runs, under the name `--model-name` gives it. With `allow_config_override` set to
+`false`, the TypeSafe SDKs asking for `jev-latest` are answered by your own model. The same LLMD server can also be
+one of your [text providers](/docs/llm-gateway/providers#zml-llmd) and [embedding models](/docs/embeddings/providers):
+no API key is needed, the gateway is its front door. To put a price on its decisions, give the entity the
+`costs-tracking-provider` and `costs-tracking-model` metadata of a model with a known price, or declare your own prices.
 
 ## Self-hosted and compatible servers
 

@@ -18,7 +18,9 @@ import scala.util.Try
 /////////                                  Decision Models (System One)                                  ///////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-case class SystemOneProviderDef(id: String, name: String, baseUrl: String, defaultModel: String)
+// `takesImages`: the pictures of a state are sent as they are (`images`), the server refusing them itself when its
+// model does not look at them. A self hosted server may well run one that does
+case class SystemOneProviderDef(id: String, name: String, baseUrl: String, defaultModel: String, takesImages: Boolean = false)
 
 object SystemOneProviders {
 
@@ -43,6 +45,8 @@ object SystemOneProviders {
     SystemOneProviderDef("telnyx",     "Telnyx",            "https://api.telnyx.com/v2/ai/typesafe/v1", "telnyx/decision-flash"),
     SystemOneProviderDef("prem",       "Prem AI",           "https://gateway.prem.io/typesafe/v1",      "dgemma"),
     SystemOneProviderDef("vercel",     "Vercel AI Gateway", "https://ai-gateway.vercel.sh/typesafe/v1", "typesafe-ai/jev"),
+    // ZML LLMD, where you run it: the model is the one it was started with (`--model-name`, its path otherwise)
+    SystemOneProviderDef("zml-llmd",   "ZML LLMD",          "http://localhost:8000/v1",                 "", takesImages = true),
   )
 
   def find(id: String): Option[SystemOneProviderDef] = all.find(_.id == id)

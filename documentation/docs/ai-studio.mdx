@@ -101,7 +101,8 @@ allowed to call it. Deleting a workspace deletes all of its entities.
 
 Pick a provider from the catalog, paste your provider key, and choose the capabilities to enable. The
 studio only shows the capabilities each provider really supports, and fetches the list of available
-models from the provider. Local Ollama models work without any key.
+models from the provider. The servers you host yourself work without any key: Ollama, ZML LLMD, and any OpenAI
+or System One compatible server (vLLM, llama.cpp, Laya...), the gateway being their front door.
 
 The catalog tells you what to expect before you even connect a provider: whether the gateway talks to it
 through an OpenAI compatible API, how many models it offers and of which types, its starting price and

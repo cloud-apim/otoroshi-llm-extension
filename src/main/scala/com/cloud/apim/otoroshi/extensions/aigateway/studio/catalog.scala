@@ -41,7 +41,8 @@ object AiStudioCatalog {
       "audio_tts" -> "gpt-4o-mini-tts", "audio_stt" -> "gpt-transcribe", "moderation" -> "omni-moderation-latest",
       "decision" -> OpenAiDecisionRequests.defaultModel,
     )),
-    "openai-compatible" -> Blueprint(None, Map.empty, baseUrlRequired = true),
+    // a server of yours as often as not (vLLM, llama.cpp, SGLang...), which may well take no key
+    "openai-compatible" -> Blueprint(None, Map.empty, tokenRequired = false, baseUrlRequired = true),
     "azure-openai" -> Blueprint(None, Map("text" -> "", "embedding" -> "text-embedding-3-large", "image" -> "gpt-image-2", "audio_tts" -> "gpt-4o-mini-tts", "audio_stt" -> "gpt-4o-transcribe"), fields = Seq(
       field("resource_name", "Resource name", "my-aoai-resource"),
       field("deployment_id", "Deployment id", "gpt-4o-mini"),
@@ -69,6 +70,8 @@ object AiStudioCatalog {
     "huggingface" -> Blueprint(HuggingfaceApi.baseUrl.some, Map("text" -> "google/gemma-2-2b-it", "embedding" -> "Qwen/Qwen3-Embedding-8B")),
     "ollama" -> Blueprint(OllamaAiApi.baseUrl.some, Map("text" -> "llama3.2", "embedding" -> "snowflake-arctic-embed:22m"), tokenRequired = false),
     "ollama-openai" -> Blueprint(OllamaAiApi.baseUrlOAI.some, Map("text" -> "llama3.2", "embedding" -> "nomic-embed-text"), tokenRequired = false),
+    // a server of yours, with no api key of its own, running the models it was started with
+    "zml-llmd" -> Blueprint(OpenAiLikeProviders.find("zml-llmd").map(_.baseUrl), Map("text" -> "", "embedding" -> "", "decision" -> ""), tokenRequired = false),
     "cohere" -> Blueprint(CohereAiApi.baseUrl.some, Map("text" -> "command-r-plus-08-2024", "embedding" -> "embed-v4.0", "audio_stt" -> "cohere-transcribe-03-2026")),
     "anthropic" -> Blueprint(AnthropicApi.baseUrl.some, Map("text" -> "claude-haiku-4-5")),
     "cloudflare" -> Blueprint(None, Map("text" -> "", "decision" -> SystemOneProviders.cloudflareDefaultModel), fields = Seq(

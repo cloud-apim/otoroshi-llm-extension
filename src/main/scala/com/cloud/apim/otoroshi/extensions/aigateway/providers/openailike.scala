@@ -85,6 +85,10 @@ object OpenAiLikeProviders {
     OpenAiLikeProviderDef("sambanova",     "SambaNova",        "https://api.sambanova.ai/v1",           mct,                apiKeyEnv = Some("SAMBANOVA_API_KEY")),
     OpenAiLikeProviderDef("together-ai",   "Together AI",      "https://api.together.ai/v1",                               apiKeyEnv = Some("TOGETHERAI_API_KEY"), supportsEmbeddings = true, supportsImages = true, supportsSpeechToText = true, supportsTextToSpeech = true),
     OpenAiLikeProviderDef("zai",           "Z.AI",             "https://api.z.ai/api/paas/v4",                              apiKeyEnv = Some("ZAI_API_KEY"), supportsImages = true, supportsSpeechToText = true),
+    // the inference server of ZML, hosted where you run it (`--listen`, 0.0.0.0:8000 by default): no api key of its
+    // own, `max_completion_tokens` read as it is, the reasoning answered in `reasoning_content`. It also serves
+    // decisions on `/systemone` (see `SystemOneProviders`). Not `llmd`: llm-d is another project
+    OpenAiLikeProviderDef("zml-llmd",      "ZML LLMD",         "http://localhost:8000/v1",                                  supportsEmbeddings = true),
     OpenAiLikeProviderDef("openrouter",    "OpenRouter",       "https://openrouter.ai/api/v1",                              apiKeyEnv = Some("OPENROUTER_API_KEY"), additionalBodyParams = Json.obj("usage" -> Json.obj("include" -> true)), supportsEmbeddings = true),
   )
   val allIds: Set[String] = all.map(_.id).toSet

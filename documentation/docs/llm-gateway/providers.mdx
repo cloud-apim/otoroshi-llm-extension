@@ -69,7 +69,35 @@ These providers have dedicated implementations with full support for their speci
 * Venice AI
 * Xiaomi Mimo
 * Z.AI
+* ZML LLMD (self-hosted, see [below](#zml-llmd))
 
 ### Virtual providers
 
 * Load Balancer - distributes requests across multiple providers (see [Resilience](/docs/llm-gateway/loadbalancing))
+
+### ZML LLMD
+
+[LLMD](https://zml.ai/llmd) is the inference server of ZML: your models, on your own NVIDIA, AMD, TPU, Intel or Apple
+Silicon hardware, behind an OpenAI-compatible API. One server answers chat completions, embeddings and
+[decisions](/docs/decision-models/providers#zml-llmd), and the gateway lists its model on `/models`.
+
+<Terminal command="llmd --model=hf://Qwen/Qwen3-8B --model-name=qwen3-8b --listen=0.0.0.0:8000" />
+
+```js
+{
+  "provider": "zml-llmd",
+  "connection": {
+    "base_url": "http://llmd.internal:8000/v1",
+    "timeout": 180000
+  },
+  "options": {
+    "model": "qwen3-8b"
+  }
+}
+```
+
+LLMD has no API key of its own: keep it on your private network and let the gateway be its front door, with your
+API keys, budgets, guardrails and audit trail. The model is the one the server was started with, under the name
+`--model-name` gives it (the one it lists on `/v1/models`). Running several LLMD servers? Declare them as the
+[targets](/docs/llm-gateway/provider-targets) of one provider, and let your monitoring, fed by the `/metrics` endpoint
+of each server, tell the gateway which one can take more work.

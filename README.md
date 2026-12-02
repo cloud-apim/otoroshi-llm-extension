@@ -47,7 +47,7 @@ All supported providers are available [here](https://cloud-apim.github.io/otoros
 * Scaleway 🇫🇷 🇪🇺
 * X.ai
 
-And 39 more including Abliteration, AI/ML API, Apertis, Arkane Cloud, AssemblyAI, Cerebras, Chutes, CometAPI, CompactifAI, DeepInfra, Empower, Featherless AI, Fireworks AI, Friendli AI, Galadriel, GMI, Helicone, Hetzner, Hyperbolic, Lambda AI, LlamaGate, Meta Llama API, Minimax, Morph, Nano GPT, Nebius AI Studio, Novita AI, Nscale, Nvidia NIM, OpenRouter, Perplexity, Poe, SambaNova, Sarvam, Synthetic, Together AI, Venice AI, Xiaomi Mimo, Z.AI
+And 40 more including Abliteration, AI/ML API, Apertis, Arkane Cloud, AssemblyAI, Cerebras, Chutes, CometAPI, CompactifAI, DeepInfra, Empower, Featherless AI, Fireworks AI, Friendli AI, Galadriel, GMI, Helicone, Hetzner, Hyperbolic, Lambda AI, LlamaGate, Meta Llama API, Minimax, Morph, Nano GPT, Nebius AI Studio, Novita AI, Nscale, Nvidia NIM, OpenRouter, Perplexity, Poe, SambaNova, Sarvam, Synthetic, Together AI, Venice AI, Xiaomi Mimo, Z.AI, ZML LLMD
 
 ## Supported Moderation models
 
@@ -104,6 +104,7 @@ And 39 more including Abliteration, AI/ML API, Apertis, Arkane Cloud, AssemblyAI
 * SambaNova
 * Scaleway 🇫🇷 🇪🇺
 * X.ai
+* ZML LLMD (Local Models)
 
 ## Supported Image generation models
 

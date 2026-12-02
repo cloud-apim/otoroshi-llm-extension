@@ -886,4 +886,51 @@ class StudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assertEquals(kept.select("pushed_state").select("enabled").asOpt[Boolean], Some(true))
     expect(studio("DELETE", s"/workspaces/$wsId"), 204)
   }
+
+  test("a server of yours is connected without a key: OpenAI and System One compatible ones, ZML LLMD") {
+    val wsId = expect(studio("POST", "/workspaces", Json.obj("name" -> "Keyless servers")), 201).select("id").asString
+    val catalog = expect(studio("GET", "/catalog"), 200).select("providers").as[Seq[JsObject]]
+    Seq("openai-compatible", "systemone-compatible", "zml-llmd").foreach { kind =>
+      assertEquals(catalog.find(_.select("id").asString == kind).flatMap(_.select("token_required").asOpt[Boolean]), Some(false), kind)
+    }
+    // the providers of the cloud still need theirs
+    assertEquals(catalog.find(_.select("id").asString == "openai").flatMap(_.select("token_required").asOpt[Boolean]), Some(true))
+    expect(studio("POST", s"/workspaces/$wsId/providers", Json.obj("kind" -> "mistral")), 400)
+    val vllm = expect(studio("POST", s"/workspaces/$wsId/providers", Json.obj(
+      "kind" -> "openai-compatible", "name" -> "vllm", "base_url" -> "http://vllm.internal:8000/v1",
+      "modalities" -> Json.obj("text" -> Json.obj("model" -> "qwen3")),
+    )), 201)
+    val vllmText = aiEntity("providers", vllm.select("entities").select("text").asString).get
+    assertEquals(vllmText.select("connection").select("base_url").asString, "http://vllm.internal:8000/v1")
+    assertEquals(vllmText.select("connection").select("token").asOpt[String], None)
+    // a base url is all a compatible server needs, and it still needs it
+    expect(studio("POST", s"/workspaces/$wsId/providers", Json.obj("kind" -> "openai-compatible", "name" -> "nowhere", "modalities" -> Json.obj("text" -> Json.obj("model" -> "qwen3")))), 400)
+    val laya = expect(studio("POST", s"/workspaces/$wsId/providers", Json.obj(
+      "kind" -> "systemone-compatible", "name" -> "laya", "base_url" -> "http://laya.internal:8000/v1",
+      "modalities" -> Json.obj("decision" -> Json.obj("model" -> "clef-flash")),
+    )), 201)
+    assertEquals(aiEntity("decision-models", laya.select("entities").select("decision").asString).get.select("config").select("connection").select("token").asOpt[String], None)
+    // one LLMD server, three capabilities, each one reaching it at the same address
+    val llmd = expect(studio("POST", s"/workspaces/$wsId/providers", Json.obj(
+      "kind" -> "zml-llmd", "name" -> "llmd", "base_url" -> "http://llmd.internal:8000/v1",
+      "modalities" -> Json.obj(
+        "text" -> Json.obj("model" -> "lfm3"),
+        "embedding" -> Json.obj("model" -> "embeddinggemma"),
+        "decision" -> Json.obj("model" -> "startlux-decision"),
+      ),
+    )), 201)
+    val llmdText = aiEntity("providers", llmd.select("entities").select("text").asString).get
+    assertEquals(llmdText.select("provider").asString, "zml-llmd")
+    assertEquals(llmdText.select("connection").select("base_url").asString, "http://llmd.internal:8000/v1")
+    assertEquals(llmdText.select("connection").select("token").asOpt[String], None)
+    assertEquals(llmdText.select("options").select("model").asString, "lfm3")
+    val llmdEmbedding = aiEntity("embedding-models", llmd.select("entities").select("embedding").asString).get
+    assertEquals(llmdEmbedding.select("config").select("connection").select("base_url").asString, "http://llmd.internal:8000/v1")
+    assertEquals(llmdEmbedding.select("config").select("options").select("model").asString, "embeddinggemma")
+    val llmdDecision = aiEntity("decision-models", llmd.select("entities").select("decision").asString).get
+    assertEquals(llmdDecision.select("provider").asString, "zml-llmd")
+    assertEquals(llmdDecision.select("config").select("connection").select("base_url").asString, "http://llmd.internal:8000/v1")
+    assertEquals(llmdDecision.select("config").select("options").select("model").asString, "startlux-decision")
+    expect(studio("DELETE", s"/workspaces/$wsId"), 204)
+  }
 }
