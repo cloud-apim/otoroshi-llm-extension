@@ -1,49 +1,21 @@
 import { useState } from 'react';
 import { Badge, Card, useAsync, useToast } from '../../components/ui';
 import { Icon } from '../../components/icons';
-import { request } from '../../lib/api';
+import { threatStudioFor } from '../../lib/threatstudio';
 
-// The Threat Studio of the WAF extension, called through the backoffice with the rights of the signed-in user: its
-// rule claiming the routes of a workspace is the workspace of the Threat Studio. Nothing is put on the routes.
-const THREAT_STUDIO_API = '/bo/api/proxy/api/extensions/cloud-apim/extensions/waf/studio';
+// one workspace of the Threat Studio per workspace of MCP Studio, claiming the routes of its servers: it follows its
+// name, and goes with it
+export const threatStudio = threatStudioFor({ prefix: 'mcp_studio', product: 'MCP Studio', metadata: 'mcp_studio_workspace' });
 
-export const threatStudioRuleOf = (workspace) => `mcp_studio_${workspace.id}`;
-
-// one workspace of the Threat Studio per workspace of MCP Studio: it follows its name, and goes with it
-export const threatStudio = {
-  // where addresses are, from the geolocation and network databases of the Threat Studio (null: not covered)
-  geo: (workspace, ips) =>
-    request('POST', `${THREAT_STUDIO_API}/workspaces/${encodeURIComponent(threatStudioRuleOf(workspace))}/reputation/_geo`, { ips }).catch((e) => {
-      if (e.status === 404 || e.status === 403) return null;
-      throw e;
-    }),
-  rename: (workspace, name) => request('PATCH', `${THREAT_STUDIO_API}/workspaces/${encodeURIComponent(threatStudioRuleOf(workspace))}`, { name: `MCP Studio - ${name}` }).catch(() => null),
-  remove: (workspace) => request('DELETE', `${THREAT_STUDIO_API}/workspaces/${encodeURIComponent(threatStudioRuleOf(workspace))}`).catch(() => null),
-};
+export const threatStudioRuleOf = (workspace) => threatStudio.idOf(workspace);
 
 function useThreatWorkspace(workspace) {
-  const id = threatStudioRuleOf(workspace);
-  return useAsync(
-    () =>
-      request('GET', `${THREAT_STUDIO_API}/workspaces/${encodeURIComponent(id)}`).catch((e) => {
-        if (e.status === 404) return null;
-        throw e;
-      }),
-    [id]
-  );
+  return useAsync(() => threatStudio.get(workspace), [threatStudio.idOf(workspace)]);
 }
 
-function cover(workspace) {
-  return request('POST', `${THREAT_STUDIO_API}/workspaces`, {
-    id: threatStudioRuleOf(workspace),
-    name: `MCP Studio - ${workspace.name}`,
-    targets: [{ path: '$.metadata.mcp_studio_workspace', value: workspace.id }],
-    // monitoring first: nothing is blocked until it is armed in the Threat Studio
-    preset: { gate: true, bots: true, reputation: true, reputation_mode: 'monitor', response: true },
-  });
-}
+const cover = (workspace) => threatStudio.cover(workspace);
 
-const threatWorkspaceUrl = (workspace, page = 'overview') => `/extensions/cloud-apim/threat-studio/workspaces/${encodeURIComponent(threatStudioRuleOf(workspace))}/${page}`;
+const threatWorkspaceUrl = (workspace, page = 'overview') => threatStudio.url(workspace, page);
 
 /**
  * The way to the Threat Studio from a page of the studio: its workspace for this one, for the deeper view (incidents,

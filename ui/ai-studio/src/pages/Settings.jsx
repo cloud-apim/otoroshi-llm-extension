@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useCan, useStudio, useWorkspace } from '../App';
 import { LinesInput, NumberInput, PageHeader, Readonly, TextInput, Toggle, useConfirm, useToast } from '../components/ui';
 import { Icon } from '../components/icons';
+import { ThreatStudioCard, threatStudioOn } from '../components/threatstudio';
 import { backend } from '../lib/backend';
 import { bootstrap } from '../lib/bootstrap';
 import { slugify } from '../lib/ids';
@@ -49,6 +50,7 @@ export function SettingsPage() {
   const exposure = exposureFor(slug);
   const newBaseUrl = `${c.public_scheme}://${exposure.host}${c.public_port || ''}${exposure.path}`;
   const routeLink = adminLink(`/routes/${workspace.route_id}?tab=flow`);
+  const withThreatStudio = threatStudioOn(studio.info);
 
   const save = async () => {
     setSaving(true);
@@ -68,6 +70,8 @@ export function SettingsPage() {
           blocked_ip_addresses: form.blocked,
         },
       });
+      // its workspace of the Threat Studio follows its name
+      if (withThreatStudio && form.name !== workspace.name) backend.threatStudio.rename(workspace, form.name);
       toast.success('Settings saved');
       reload();
     } catch (e) {
@@ -80,13 +84,15 @@ export function SettingsPage() {
   const remove = () => {
     confirm({
       title: `Delete ${workspace.name}?`,
-      message: 'This undeploys the route and deletes every key, provider, budget and policy of the workspace. This cannot be undone.',
+      message: `This undeploys the route and deletes every key, provider, budget and policy of the workspace${withThreatStudio ? ', with its workspace of the Threat Studio' : ''}. This cannot be undone.`,
       danger: true,
       confirmLabel: 'Delete workspace',
     }).then((ok) => {
       if (!ok) return;
       backend
         .run('workspace.delete', workspace.id)
+        // its workspace of the Threat Studio goes with it
+        .then(() => (withThreatStudio ? backend.threatStudio.remove(workspace) : null))
         .then(() => {
           toast.success('Workspace deleted');
           studio.reloadWorkspaces();
@@ -172,6 +178,8 @@ export function SettingsPage() {
             </button>
           </div>
         </fieldset>
+
+        {withThreatStudio && <ThreatStudioCard workspace={workspace} canWrite={can('config:write')} />}
 
         <details className="details">
           <summary>Technical details</summary>

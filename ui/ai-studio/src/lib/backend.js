@@ -1,6 +1,7 @@
 import { routeOf, STUDIO_ADMIN_PATH } from '../core/ops';
 import { api, request, STUDIO_API } from './api';
 import { currentTenant, switchTenant } from './bootstrap';
+import { threatStudioFor } from './threatstudio';
 
 // What the pages call: the operations of a workspace (core/ops.js), the workspaces themselves, the provider
 // catalog, and the urls the chat streams from. The edition decides how (main.jsx): the OSS studio installs the
@@ -21,6 +22,10 @@ export function localBackend() {
       const route = routeOf(name, wsId, input);
       return request(route.method, `${ADMIN_API}${route.path}`, route.body);
     },
+    // the version of the api, and what the gateway offers around the studio (`integrations`)
+    info: () => api.get(`${ADMIN_API}/_info`),
+    // a workspace of the Threat Studio per workspace, claiming its route (see lib/threatstudio.js)
+    threatStudio: threatStudioFor({ prefix: 'ai_studio', product: 'AI Studio', metadata: 'ai_studio_workspace' }),
     workspaces: {
       list: () => api.get(`${ADMIN_API}/workspaces`),
       // a workspace created in another organization is only seen from there: the studio goes there with it

@@ -124,15 +124,17 @@ function Root() {
   const theme = useTheme();
   const { path } = useRouter();
   const workspaces = useAsync(() => backend.workspaces.list(), []);
+  // what the gateway offers around the studio (the Threat Studio), for the editions that ask it
+  const info = useAsync(() => (backend.info ? backend.info().catch(() => ({})) : {}), []);
 
   // `sub` is the item of a page, e.g. the user of `/workspaces/:id/users/:email`
   const wsMatch = matchPath('/workspaces/:id/:page/:sub', path) || matchPath('/workspaces/:id/:page', path) || matchPath('/workspaces/:id', path);
   const currentWorkspace = wsMatch && workspaces.data ? workspaces.data.find((w) => w.id === wsMatch.id) : null;
 
   const studio = useMemo(
-    () => ({ workspaces: workspaces.data || [], reloadWorkspaces: workspaces.reload, theme: theme.theme }),
+    () => ({ workspaces: workspaces.data || [], reloadWorkspaces: workspaces.reload, theme: theme.theme, info: info.data || {} }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [workspaces.data, theme.theme]
+    [workspaces.data, theme.theme, info.data]
   );
 
   // a page of the edition outside of the workspaces

@@ -701,6 +701,8 @@ class StudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     val info = expect(studio("GET", "/_info"), 200)
     assert(info.select("features").as[Seq[String]].contains("proxy-on-behalf-of"))
     assertEquals(info.select("config").select("domain").asString, "oto.tools")
+    // the Threat Studio is offered with the WAF extension only, which this gateway does not have
+    assertEquals(info.select("integrations").select("threat_studio").asOpt[Boolean], Some(false))
 
     val wsId = expect(studio("POST", "/workspaces", Json.obj("name" -> "Studio contract")), 201).select("id").asString
     val ws = expect(studio("GET", s"/workspaces/$wsId"), 200)

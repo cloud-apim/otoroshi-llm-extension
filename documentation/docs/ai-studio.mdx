@@ -49,6 +49,8 @@ backoffice. Its screens and behavior may change in future releases.
   the Otoroshi datastore. For many users or a long history, store them in PostgreSQL instead, from the
   [setup](#setup) section. The PostgreSQL server of the user analytics exporter works fine: the studio
   uses its own `ai_studio_conversations` table.
+- **The Threat Studio** (optional): when the WAF extension is installed, the endpoint of a workspace can be
+  covered by it from the [settings](#workspace-settings) of the workspace.
 
 ## Opening AI Studio
 
@@ -554,6 +556,12 @@ subdomain. It also holds the gateway settings of the workspace endpoint (timeout
 image decoding), the IP addresses allowed or blocked for applications, and the deletion of the workspace.
 **Technical details** shows the ids of the route and the team of the workspace, with a link to open the
 route in the backoffice.
+
+With the WAF extension, **Cover this workspace** puts its endpoint under the Threat Studio: WAF, bot
+detection, IP reputation, attack detection and incident response, without touching the route. The IP
+reputation starts in monitoring mode, and what is enforced is set in the Threat Studio. From then on, the
+card opens the workspace's own Threat Studio workspace, where its attacks, incidents, bans and rules are.
+That workspace follows the name of the AI Studio workspace and is deleted with it.
 
 
 ![The settings of a workspace: identity, domain, gateway and IP access control](/img/ai-studio-settings.png)

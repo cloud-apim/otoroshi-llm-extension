@@ -2371,6 +2371,11 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
     "secret-sentinel",
   )
 
+  // the Threat Studio of the WAF extension, when it is installed and enabled: the studio offers to cover the route
+  // of a workspace with it, by a workspace of the Threat Studio claiming that route (nothing is put on the route)
+  private def threatStudioAvailable: Boolean =
+    env.adminExtensions.enabledExtensions().select("cloud-apim.extensions.Waf").asOpt[Boolean].contains(true)
+
   val UserEmailHeader = "AI-Studio-User-Email"
   val UserNameHeader = "AI-Studio-User-Name"
 
@@ -2421,6 +2426,8 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
         "features" -> features,
         // the exposure of the workspaces, set in the danger zone
         "config" -> AiStudioConfig.current(env).frontendJson(env),
+        // what the gateway offers around the studio
+        "integrations" -> Json.obj("threat_studio" -> threatStudioAvailable),
       )).vfuture
     },
 

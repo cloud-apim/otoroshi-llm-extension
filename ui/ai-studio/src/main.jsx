@@ -8,7 +8,8 @@ import { installPlatform } from './lib/platform';
 loadBootstrap().then(async () => {
   // the studio of the Otoroshi backoffice: the admin api through the session of the backoffice user
   installBackend(localBackend());
-  installPlatform({ edition: 'oss', experimental: true, links: { admin: bootstrap.adminUrl } });
+  // the Threat Studio, when the gateway has it, is in the same backoffice
+  installPlatform({ edition: 'oss', experimental: true, features: { threat_studio: true }, links: { admin: bootstrap.adminUrl } });
   const { App } = await import('./App');
   createRoot(document.getElementById('root')).render(<App />);
 });
