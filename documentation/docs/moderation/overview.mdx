@@ -46,6 +46,7 @@ curl --request POST \
 
 ```js
 {
+  "id": "modr-5558",
   "results": [
     {
       "flagged": false,
@@ -82,6 +83,7 @@ curl --request POST \
 
 | Field | Type | Description |
 |-------|------|-------------|
+| `id` | string | The id the provider gave its response, to find the call in its own logs and dashboards. Present when the provider returns one, as OpenAI and Mistral do |
 | `results` | array | Array of moderation results |
 | `results[].flagged` | boolean | Whether the content was flagged by any category |
 | `results[].categories` | object | Boolean flags for each category |

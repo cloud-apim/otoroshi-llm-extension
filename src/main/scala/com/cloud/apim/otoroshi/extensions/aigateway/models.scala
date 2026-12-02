@@ -1552,13 +1552,15 @@ case class ModerationResponseMetadata(usage: ModerationResponseMetadataUsage, ra
 }
 
 
+// `id` is the one the provider gave its response, when it gave one: never made up
 case class ModerationResponse(
                               model: String,
                               moderationResults: Seq[ModerationResult],
                               metadata: ModerationResponseMetadata,
+                              id: Option[String] = None,
                             ) {
   def toOpenAiJson(env: Env): JsValue = {
-    Json.obj(
+    id.map(i => Json.obj("id" -> i)).getOrElse(Json.obj()) ++ Json.obj(
       "results" -> moderationResults.map(_.toOpenAiJson),
       "model" -> model
     )

@@ -975,6 +975,7 @@ class OpenAiModerationModelClient(val api: OpenAiApi, val options: OpenAiModerat
       if (resp.status == 200) {
         val headers = resp.headers.view.mapValues(_.last).toMap
         Right(ModerationResponse(
+          id = resp.json.select("id").asOptString,
           model = resp.json.select("model").asString,
           moderationResults = resp.json.select("results").as[Seq[JsObject]].map(o => ModerationResult(
             o.select("flagged").asOpt[Boolean].getOrElse(false),
