@@ -124,7 +124,16 @@ object AiStudioCatalog {
     OpenAiLikeProviders.find(id).map(d => Seq("tts").filter(_ => d.supportsTextToSpeech) ++ Seq("stt").filter(_ => d.supportsSpeechToText))
   }.getOrElse(Seq.empty)
 
+  // a server of yours, with no api key unless you give it one, running the models it was started with: nothing to
+  // suggest, a field for each of the things it serves
+  private def selfHostedBlueprint(d: OpenAiLikeProviderDef): Blueprint = Blueprint(d.baseUrl.some, Seq(
+    "text" -> true, "embedding" -> d.supportsEmbeddings, "image" -> d.supportsImages,
+    "audio_stt" -> d.supportsSpeechToText, "audio_tts" -> d.supportsTextToSpeech,
+  ).collect { case (kind, true) => kind -> "" }.toMap, tokenRequired = false)
+
   private def blueprintFor(id: String): Blueprint = blueprints.get(id).orElse {
+    OpenAiLikeProviders.find(id).filter(d => OpenAiLikeProviders.selfHosted.contains(d.id)).map(selfHostedBlueprint)
+  }.orElse {
     OpenAiLikeProviders.find(id).map(d => Blueprint(d.baseUrl.some, Map("text" -> "") ++ likeModels.getOrElse(id, Map.empty)))
   }.orElse {
     // the providers of decision models, which serve nothing else

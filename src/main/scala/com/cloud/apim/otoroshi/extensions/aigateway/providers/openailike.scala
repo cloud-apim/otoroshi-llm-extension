@@ -89,9 +89,24 @@ object OpenAiLikeProviders {
     // own, `max_completion_tokens` read as it is, the reasoning answered in `reasoning_content`. It also serves
     // decisions on `/systemone` (see `SystemOneProviders`). Not `llmd`: llm-d is another project
     OpenAiLikeProviderDef("zml-llmd",      "ZML LLMD",         "http://localhost:8000/v1",                                  supportsEmbeddings = true),
+    // the inference servers you run yourself (see `OpenAiLikeProviders.selfHosted`), at the address each one listens on
+    // by default: no api key unless you give them one, the models they were started with, the reasoning answered in
+    // `reasoning_content` (vLLM, SGLang, llama.cpp). vLLM and SGLang read `max_completion_tokens`, the others document
+    // `max_tokens` only. What they serve besides text is what their documentation says: vLLM transcribes with a speech
+    // recognition model, llama-server speaks on `/v1/audio/speech`, LocalAI fronts image and audio backends too
+    OpenAiLikeProviderDef("vllm",          "vLLM",             "http://localhost:8000/v1",                                  supportsEmbeddings = true, supportsSpeechToText = true),
+    OpenAiLikeProviderDef("sglang",        "SGLang",           "http://localhost:30000/v1",                                 supportsEmbeddings = true),
+    // `llama-server` listens on 127.0.0.1:9931 by default, its docker images are usually run on 8080
+    OpenAiLikeProviderDef("llama-cpp",     "llama.cpp",        "http://localhost:9931/v1",              mct,                supportsEmbeddings = true, supportsTextToSpeech = true),
+    OpenAiLikeProviderDef("lm-studio",     "LM Studio",        "http://localhost:1234/v1",              mct,                supportsEmbeddings = true),
+    // from the host once its tcp access is enabled, `http://model-runner.docker.internal/engines/v1` from a container
+    OpenAiLikeProviderDef("docker-model-runner", "Docker Model Runner", "http://localhost:12434/engines/v1", mct,          supportsEmbeddings = true),
+    OpenAiLikeProviderDef("localai",       "LocalAI",          "http://localhost:8080/v1",              mct,                supportsEmbeddings = true, supportsImages = true, supportsSpeechToText = true, supportsTextToSpeech = true),
     OpenAiLikeProviderDef("openrouter",    "OpenRouter",       "https://openrouter.ai/api/v1",                              apiKeyEnv = Some("OPENROUTER_API_KEY"), additionalBodyParams = Json.obj("usage" -> Json.obj("include" -> true)), supportsEmbeddings = true),
   )
   val allIds: Set[String] = all.map(_.id).toSet
+  // the servers you run yourself, which take no api key of their own and run the models they were started with
+  val selfHosted: Seq[String] = Seq("vllm", "sglang", "llama-cpp", "lm-studio", "docker-model-runner", "localai")
   def json: JsArray = JsArray(all.map(_.json))
   def find(id: String): Option[OpenAiLikeProviderDef] = all.find(_.id == id)
 }

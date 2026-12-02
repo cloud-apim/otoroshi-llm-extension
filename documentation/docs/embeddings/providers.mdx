@@ -115,6 +115,30 @@ llmd --model=hf://google/embeddinggemma-2 --model-name=embeddinggemma --listen=0
 
 ---
 
+## Self-hosted inference servers (Local Models)
+
+| Provider kind | Server | Default base URL |
+|---------------|--------|------------------|
+| `vllm` | vLLM | `http://localhost:8000/v1` |
+| `sglang` | SGLang | `http://localhost:30000/v1` |
+| `llama-cpp` | llama.cpp (`llama-server`) | `http://localhost:9931/v1` |
+| `lm-studio` | LM Studio | `http://localhost:1234/v1` |
+| `docker-model-runner` | Docker Model Runner | `http://localhost:12434/engines/v1` |
+| `localai` | LocalAI | `http://localhost:8080/v1` |
+
+- **API endpoint:** `POST /embeddings`
+- **Model:** the embedding model the server runs
+
+Uses OpenAI-compatible API. Serve an embedding model on your own hardware and your vectors never leave your
+infrastructure. No token is needed unless the server asks for one. `llama-server` serves embeddings once started with
+`--embeddings`; vLLM and SGLang, once started with an embedding model.
+
+```bash
+vllm serve google/embeddinggemma-300m --served-model-name embeddinggemma
+```
+
+---
+
 ## Cohere
 
 - **Base URL:** `https://api.cohere.com`
@@ -282,6 +306,7 @@ Token usage is not tracked for this model.
 | Mistral | OpenAI | `mistral-embed` | 1024 | — |
 | Ollama | Ollama native | `snowflake-arctic-embed:22m` | varies | Local, no token needed |
 | ZML LLMD | OpenAI | (the model it runs) | varies | Self-hosted, no token needed |
+| vLLM, SGLang, llama.cpp, LM Studio, Docker Model Runner, LocalAI | OpenAI | (the model it runs) | varies | Self-hosted, no token needed |
 | Cohere | Cohere v2 | `embed-multilingual-v3.0` | 1024 | Multilingual |
 | Gemini | OpenAI | `gemini-embedding-001` | varies | — |
 | X-AI | OpenAI | `v1` | varies | — |

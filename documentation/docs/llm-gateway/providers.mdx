@@ -40,6 +40,7 @@ These providers have dedicated implementations with full support for their speci
 * CometAPI
 * CompactifAI
 * DeepInfra
+* Docker Model Runner (self-hosted, see [below](#self-hosted-inference-servers))
 * Empower
 * Featherless AI
 * Fireworks AI
@@ -50,7 +51,10 @@ These providers have dedicated implementations with full support for their speci
 * Hetzner 🇩🇪 🇪🇺
 * Hyperbolic
 * Lambda AI
+* llama.cpp (self-hosted, see [below](#self-hosted-inference-servers))
 * LlamaGate
+* LM Studio (self-hosted, see [below](#self-hosted-inference-servers))
+* LocalAI (self-hosted, see [below](#self-hosted-inference-servers))
 * Meta Llama API
 * Minimax
 * Morph
@@ -64,9 +68,11 @@ These providers have dedicated implementations with full support for their speci
 * Poe
 * SambaNova
 * Sarvam
+* SGLang (self-hosted, see [below](#self-hosted-inference-servers))
 * Synthetic
 * Together AI
 * Venice AI
+* vLLM (self-hosted, see [below](#self-hosted-inference-servers))
 * Xiaomi Mimo
 * Z.AI
 * ZML LLMD (self-hosted, see [below](#zml-llmd))
@@ -101,3 +107,53 @@ API keys, budgets, guardrails and audit trail. The model is the one the server w
 `--model-name` gives it (the one it lists on `/v1/models`). Running several LLMD servers? Declare them as the
 [targets](/docs/llm-gateway/provider-targets) of one provider, and let your monitoring, fed by the `/metrics` endpoint
 of each server, tell the gateway which one can take more work.
+
+### Self-hosted inference servers
+
+Run your models on your own hardware with the inference server of your choice, and put the gateway in front of it:
+your API keys, budgets, guardrails, caches, fallbacks and audit trail apply to your own GPUs, your laptop or your
+Kubernetes cluster as they do to any cloud provider. Each server has its own provider kind, ready with the address it
+listens on by default:
+
+| Provider kind | Server | Default base URL | Serves |
+|---------------|--------|------------------|--------|
+| `vllm` | [vLLM](https://docs.vllm.ai) | `http://localhost:8000/v1` | text, embeddings, transcription |
+| `sglang` | [SGLang](https://docs.sglang.io) | `http://localhost:30000/v1` | text, embeddings |
+| `llama-cpp` | [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/master/tools/server) (`llama-server`) | `http://localhost:9931/v1` | text, embeddings, speech |
+| `lm-studio` | [LM Studio](https://lmstudio.ai/docs/developer/openai-compat) | `http://localhost:1234/v1` | text, embeddings |
+| `docker-model-runner` | [Docker Model Runner](https://docs.docker.com/ai/model-runner/) | `http://localhost:12434/engines/v1` | text, embeddings |
+| `localai` | [LocalAI](https://localai.io) | `http://localhost:8080/v1` | text, embeddings, images, transcription, speech |
+
+<Terminal command="vllm serve Qwen/Qwen3-8B --served-model-name qwen3-8b" />
+
+```js
+{
+  "provider": "vllm",
+  "connection": {
+    "base_url": "http://vllm.internal:8000/v1",
+    "timeout": 180000
+  },
+  "options": {
+    "model": "qwen3-8b"
+  }
+}
+```
+
+These servers need no API key unless you give them one: keep them on your private network and let the gateway be
+their front door. When a server does ask for a key (`--api-key` for vLLM, SGLang and llama.cpp, *Require
+Authentication* in LM Studio, `LOCALAI_API_KEY` for LocalAI), put it in the `token` of the connection. The models are
+the ones each server was started with, as it lists them on `/v1/models`, and the reasoning of a thinking model comes
+back to the caller whatever field the server answers it in.
+
+A few things to know:
+
+- **llama.cpp** listens on `127.0.0.1:9931` by default; the Docker images of `llama-server` are usually run on
+  `8080`. Embeddings need a server started with `--embeddings`, speech a text-to-speech model.
+- **Docker Model Runner** is reached from your machine once TCP host access is enabled
+  (`docker desktop enable model-runner --tcp 12434`), and from a container at
+  `http://model-runner.docker.internal/engines/v1`.
+- **vLLM** transcribes audio with a speech recognition model, such as Whisper, served by the same server.
+
+Running several copies of a server? Declare them as the [targets](/docs/llm-gateway/provider-targets) of one
+provider. Any other server speaking the OpenAI API works with the [OpenAI Compatible](/docs/llm-gateway/setup-provider)
+provider.
