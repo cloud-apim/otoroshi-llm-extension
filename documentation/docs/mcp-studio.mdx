@@ -263,7 +263,8 @@ host:
 - pick the provider and the model: the models the provider lists that can chat, when it lets its
   callers choose, or any other you type; the last ones you picked come back with the next conversation;
 - the model gets the tools as a client sees them, and a system prompt made for testing a server (its
-  instructions included), which you can change per conversation;
+  instructions included, and the tools showing their result in an app called first, without asking),
+  which you can change per conversation (`{apps}` puts that rule in a prompt of your own);
 - each tool call shows as a card — arguments, duration, result — and its app, when it has one, shows in
   the conversation: what the app says becomes a message, the tools it calls are run;
 - tool calls run automatically, or ask first (always, or for the tools that are not read only);

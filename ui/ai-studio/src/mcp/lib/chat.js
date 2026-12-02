@@ -49,30 +49,8 @@ export async function chatgptHints(conversationId, email) {
   return { 'openai/subject': subject, 'openai/session': `v1/${conversationId}`, 'openai/locale': navigator.language || 'en-US', 'openai/userAgent': 'MCP Studio test chat' };
 }
 
-export const DEFAULT_SYSTEM_PROMPT = `You are the assistant of a test conversation in MCP Studio, used to check how the MCP server "{server_name}" behaves with a model.
-{server_description}
-
-Today is {date}. You talk with {user}.
-
-How to work:
-- Use the tools of the server whenever they can answer, rather than your own knowledge. Several calls in a row are fine.
-- Never make up the result of a tool. If you did not call it, say so.
-- When a tool fails, report the error as it is, and say what could get around it (other arguments, another tool).
-- Ask before a call that changes something (creates, updates, deletes, sends, pays), unless the user already asked for it.
-- Say which tool gave which piece of data.
-- Answer in the language of the user, concisely, in markdown.
-{instructions}`;
-
-// the prompt of a conversation, its variables filled
-export function systemPromptOf(template, { server, instructions, user, date = new Date() }) {
-  const text = (template === null || template === undefined ? DEFAULT_SYSTEM_PROMPT : template)
-    .replace(/\{server_name\}/g, (server && server.name) || 'the server')
-    .replace(/\{server_description\}/g, (server && server.description) || '')
-    .replace(/\{date\}/g, date.toISOString().substring(0, 10))
-    .replace(/\{user\}/g, user || 'a user')
-    .replace(/\{instructions\}/g, instructions ? `\nWhat the server says about its use:\n${instructions}` : '');
-  return text.replace(/\n{3,}/g, '\n\n').trim();
-}
+// the system prompt of the chat, apart so the tests read it without the browser
+export { appsRuleOf, DEFAULT_SYSTEM_PROMPT, systemPromptOf } from './systemprompt.js';
 
 // the names a model accepts for a function, and back
 const FUNCTION_NAME = /^[a-zA-Z0-9_-]{1,64}$/;

@@ -384,7 +384,7 @@ function SettingsDrawer({ open, onClose, conv, onChange, tools, workspace, serve
     <Drawer title="Conversation settings" open={open} onClose={onClose}>
       <div className="stack">
         <ProfilePart workspace={workspace} conv={conv} profiles={profiles} onProfiles={onProfiles} onChange={onChange} />
-        <Field label="System prompt" hint="{server_name}, {server_description}, {instructions}, {date} and {user} are filled in.">
+        <Field label="System prompt" hint="{server_name}, {server_description}, {instructions}, {date} and {user} are filled in. {apps} becomes the rule that has the model call first the tools showing their result in an app (nothing when no tool has one).">
           <TextArea className="mono" rows={14} value={s.system === null ? DEFAULT_SYSTEM_PROMPT : s.system} onChange={(system) => set({ system })} />
         </Field>
         {s.system !== null && (
@@ -603,7 +603,12 @@ export function ChatPage() {
       for (let step = 0; step < (s.max_steps || 10); step++) {
         if (stopped.current) break;
         const c = convRef.current;
-        const system = systemPromptOf(c.settings.system, { server, instructions: server && server.instructions, user: bootstrap.user && bootstrap.user.name });
+        const system = systemPromptOf(c.settings.system, {
+          server,
+          instructions: server && server.instructions,
+          user: bootstrap.user && bootstrap.user.name,
+          apps: tools.filter(appOf).map((t) => names.toModel[t.name]),
+        });
         const body = {
           provider: c.provider,
           ...(c.model ? { model: c.model } : {}),
