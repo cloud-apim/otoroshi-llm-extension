@@ -1082,4 +1082,32 @@ class McpStudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     expect(mcpStudio("DELETE", s"/workspaces/$wsId"), 204)
     assert(aiEntity("prompts", pid).isEmpty)
   }
+
+  test("an app served by a server and by one of its sources is listed once") {
+    val wsId = expect(mcpStudio("POST", "/workspaces", Json.obj("name" -> "Forecasts")), 201).select("id").asString
+    val fid = expect(mcpStudio("POST", s"/workspaces/$wsId/functions", Json.obj(
+      "name" -> "get_forecast", "kind" -> "http", "parameters" -> Json.obj("city" -> Json.obj("type" -> "string")),
+      "http" -> Json.obj("method" -> "GET", "url" -> s"http://localhost:$apiPort/flight"),
+    )), 201).select("id").asString
+    val core = expect(mcpStudio("POST", s"/workspaces/$wsId/servers", Json.obj("name" -> "Forecast core", "auth" -> Json.obj("mode" -> "public"), "functions" -> Json.arr(fid))), 201)
+    val coreId = core.select("id").asString
+    val app = expect(mcpStudio("POST", s"/workspaces/$wsId/apps", Json.obj("name" -> "Card", "bindings" -> Json.arr(Json.obj("server" -> coreId, "tools" -> Json.arr("get_forecast"))))), 201)
+    val uri = app.select("uri").asString
+    val coreUrl = s"http://forecast-core.oto.tools:$port/mcp"
+    eventually("the route of the core server") {
+      client.call("POST", coreUrl, Map.empty, Some(Json.obj("jsonrpc" -> "2.0", "id" -> 1, "method" -> "tools/list"))).awaitf(30.seconds).status == 200
+    }
+    // a second server: the first one as a source, and the app bound to its tool too
+    val source = expect(mcpStudio("POST", s"/workspaces/$wsId/sources", Json.obj("name" -> "Forecast core", "url" -> coreUrl, "transport" -> "http")), 201).select("id").asString
+    val trips = expect(mcpStudio("POST", s"/workspaces/$wsId/servers", Json.obj("name" -> "Trips", "auth" -> Json.obj("mode" -> "public"),
+      "sources" -> Json.arr(Json.obj("id" -> source, "prefix" -> "core_")))), 201).select("id").asString
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/$trips", Json.obj("app_bindings" -> Json.arr(Json.obj("app_ref" -> app.select("id").asString, "tools" -> Json.arr("core_get_forecast"))))), 200)
+    def resources(): Seq[String] =
+      (expect(mcpStudio("POST", s"/workspaces/$wsId/servers/$trips/_rpc", Json.obj("method" -> "resources/list")), 200) \ "result" \ "resources").as[Seq[JsObject]].map(_.select("uri").asString)
+    // the source lists the app too: the server lists it once, as its own
+    assertEquals(resources(), Seq(uri))
+    val contents = (expect(mcpStudio("POST", s"/workspaces/$wsId/servers/$trips/_rpc", Json.obj("method" -> "resources/read", "params" -> Json.obj("uri" -> uri))), 200) \ "result" \ "contents" \ 0).as[JsObject]
+    assertEquals(contents.select("mimeType").asString, "text/html;profile=mcp-app")
+    expect(mcpStudio("DELETE", s"/workspaces/$wsId"), 204)
+  }
 }

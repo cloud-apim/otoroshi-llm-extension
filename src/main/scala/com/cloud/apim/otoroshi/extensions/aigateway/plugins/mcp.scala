@@ -2128,10 +2128,19 @@ object McpProxyLogic {
     Future.sequence(mcpConnectors.map { c =>
       if (config.resourcesPassthrough && c.isRawHttpTransport) c.rawListResources(attrs).recover { case _ => Nil }
       else c.listResources(attrs).recover { case _ => Nil }.map(_.map(McpSupport.resourceToJson))
-    }).map(perConnector => (staticJson ++ perConnector.flatten).map {
-      case o: JsObject => config.overlays.applyResource(o)
-      case other => other
-    } ++ config.apps.map(_.listJson))
+    }).map { perConnector =>
+      // an uri is listed once, by what answers it on resources/read: the server's own resources, then its apps, then
+      // the first connector listing it (a source serving the same app as the server, two sources sharing a resource)
+      val own = config.resources.map(_.uri).toSet
+      val apps = config.apps.filterNot(a => own.contains(a.uri))
+      val taken = own ++ apps.map(_.uri)
+      val seen = scala.collection.mutable.Set.empty[String]
+      val fromConnectors = perConnector.flatten.filter(r => (r \ "uri").asOpt[String].forall(u => !taken.contains(u) && seen.add(u)))
+      (staticJson ++ fromConnectors).map {
+        case o: JsObject => config.overlays.applyResource(o)
+        case other => other
+      } ++ apps.map(_.listJson)
+    }
   }
 
   // Reads a resource by uri. Managed (static) resources take precedence; otherwise it falls back to the
