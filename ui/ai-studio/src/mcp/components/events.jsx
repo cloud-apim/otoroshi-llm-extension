@@ -81,14 +81,14 @@ const statusKind = (s) => (s >= 500 ? 'negative' : s >= 400 ? 'warning' : s >= 3
 function usePagedLog(query, observe, params, deps) {
   const { workspace } = useWorkspace();
   const [pages, setPages] = useState([]);
-  const first = useAsync(() => mcpQuery(workspace.id, query, { period: observe.period, server: observe.server, params }), [workspace.id, observe.period, observe.server, ...deps]);
+  const first = useAsync(() => mcpQuery(workspace.id, query, { period: observe.period, server: observe.server, params, filters: observe.filters }), [workspace.id, observe.period, observe.server, observe.apikey, ...deps]);
   useEffect(() => setPages([]), [first.data]);
   const all = [first.data, ...pages].filter(Boolean);
   const last = all.length ? all[all.length - 1].data || {} : {};
   const rows = all.flatMap((p) => itemsOf(p));
   const more = last.next_before
     ? () =>
-        mcpQuery(workspace.id, query, { period: observe.period, server: observe.server, params: { ...params, before: last.next_before, before_id: last.next_before_id || undefined } }).then((p) =>
+        mcpQuery(workspace.id, query, { period: observe.period, server: observe.server, filters: observe.filters, params: { ...params, before: last.next_before, before_id: last.next_before_id || undefined } }).then((p) =>
           setPages((ps) => [...ps, p])
         )
     : null;
@@ -230,7 +230,7 @@ export function GatewayRequests({ observe, ip, onIp }) {
 /** the addresses that called the servers, where they are, and how they called */
 export function ClientAddresses({ observe, onIp }) {
   const { workspace } = useWorkspace();
-  const top = useAsync(() => mcpQuery(workspace.id, 'cloudapim_mcp_gateway_top_ips', { period: observe.period, server: observe.server, params: { top_n: 20 } }), [workspace.id, observe.period, observe.server]);
+  const top = useAsync(() => mcpQuery(workspace.id, 'cloudapim_mcp_gateway_top_ips', { period: observe.period, server: observe.server, filters: observe.filters, params: { top_n: 20 } }), [workspace.id, observe.period, observe.server, observe.apikey]);
   const rows = itemsOf(top.data);
   const geo = useGeo(rows.map((r) => r.from_ip));
   const agents = rows.some((r) => r.user_agent);

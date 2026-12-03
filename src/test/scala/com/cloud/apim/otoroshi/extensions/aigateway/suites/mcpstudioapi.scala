@@ -1116,4 +1116,44 @@ class McpStudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assertEquals(contents.select("mimeType").asString, "text/html;profile=mcp-app")
     expect(mcpStudio("DELETE", s"/workspaces/$wsId"), 204)
   }
+
+  test("an api key: its owner, every server (the next ones too) or some, the default quotas or its own") {
+    val wsId = expect(mcpStudio("POST", "/workspaces", Json.obj("name" -> "Keys")), 201).select("id").asString
+    val first = expect(mcpStudio("POST", s"/workspaces/$wsId/servers", Json.obj("name" -> "First")), 201)
+    val open = expect(mcpStudio("POST", s"/workspaces/$wsId/servers", Json.obj("name" -> "Open", "auth" -> Json.obj("mode" -> "public"))), 201)
+    def routesOf(kid: String): Seq[String] = entity("apim.otoroshi.io", "apikeys", kid).get.select("authorizations").as[Seq[JsObject]].map(_.select("id").asString)
+
+    // a key of a teammate, on every server protected by api keys, with the default quotas
+    val created = expect(mcpStudio("POST", s"/workspaces/$wsId/apikeys", Json.obj("name" -> "Support", "owner" -> "jane@company.com", "all_servers" -> true)), 201)
+    val kid = created.select("client_id").asString
+    assertEquals(created.select("owner").asString, "jane@company.com")
+    assertEquals(created.select("all_servers").as[Boolean], true)
+    assertEquals(created.select("servers").as[Seq[String]], Seq(first.select("id").asString))
+    assertEquals(created.select("uses_workspace_quotas").as[Boolean], true)
+    assert(created.select("bearer").asOpt[String].exists(_.nonEmpty))
+    assertEquals(entity("apim.otoroshi.io", "apikeys", kid).get.select("metadata").select("ai_studio_owner").asString, "jane@company.com")
+    assertEquals(routesOf(kid), Seq(first.select("route_id").asString))
+    expect(mcpStudio("POST", s"/workspaces/$wsId/apikeys", Json.obj("name" -> "Bad", "owner" -> "not an email")), 400)
+
+    // a server made later is reached too, a key with some servers is not
+    val some = expect(mcpStudio("POST", s"/workspaces/$wsId/apikeys", Json.obj("name" -> "Some", "servers" -> Json.arr(first.select("id").asString))), 201).select("client_id").asString
+    val later = expect(mcpStudio("POST", s"/workspaces/$wsId/servers", Json.obj("name" -> "Later")), 201)
+    assertEquals(routesOf(kid).toSet, Set(first.select("route_id").asString, later.select("route_id").asString))
+    assertEquals(routesOf(some), Seq(first.select("route_id").asString))
+    assert(!routesOf(kid).contains(open.select("route_id").asString))
+
+    // quotas of its own, then the defaults again; a workspace key, some servers only
+    val custom = expect(mcpStudio("PUT", s"/workspaces/$wsId/apikeys/$kid", Json.obj("quotas" -> Json.obj("throttling_quota" -> 5, "daily_quota" -> 100, "monthly_quota" -> 1000))), 200)
+    assertEquals(custom.select("uses_workspace_quotas").as[Boolean], false)
+    assertEquals(custom.select("quotas").select("daily_quota").as[Long], 100L)
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/apikeys/$kid", Json.obj("name" -> "Support desk")), 200)
+    assertEquals(entity("apim.otoroshi.io", "apikeys", kid).get.select("dailyQuota").as[Long], 100L)
+    val reset = expect(mcpStudio("PUT", s"/workspaces/$wsId/apikeys/$kid", Json.obj("quotas" -> play.api.libs.json.JsNull, "owner" -> play.api.libs.json.JsNull, "all_servers" -> false, "servers" -> Json.arr(later.select("id").asString))), 200)
+    assertEquals(reset.select("uses_workspace_quotas").as[Boolean], true)
+    assertEquals(reset.select("owner").asOpt[String], None)
+    assertEquals(reset.select("all_servers").as[Boolean], false)
+    assertEquals(routesOf(kid), Seq(later.select("route_id").asString))
+    assert(entity("apim.otoroshi.io", "apikeys", kid).get.select("metadata").select("mcp_studio_all_servers").asOpt[String].isEmpty)
+    expect(mcpStudio("DELETE", s"/workspaces/$wsId"), 204)
+  }
 }

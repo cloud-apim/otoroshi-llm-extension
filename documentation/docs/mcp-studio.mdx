@@ -157,8 +157,11 @@ show what a client sees once saved, the prompts and resources of the sources inc
 
 ### Authentication
 
-- **API keys**: the clients call it with a key of the workspace given this server. A key can carry
-  scopes (`mcp_scopes`).
+- **API keys**: the clients call it with a key of the workspace given this server. On the **API keys**
+  page, a key has an owner (you, a teammate, or the workspace for a shared assistant), reaches every
+  server protected by API keys — the ones made later too — or some of them, carries scopes
+  (`mcp_scopes`), expires or not, and keeps the default quotas or gets its own. Its secret is shown,
+  copied or reset on demand, and its activity button opens every dashboard narrowed to its calls.
 - **OAuth2**, the MCP standard: clients sign their users in with your identity provider and the server
   checks their tokens — signature, audience (RFC 8707), and the scopes each tool requires. Clients
   find the identity provider through the protected resource metadata of the server (RFC 9728).

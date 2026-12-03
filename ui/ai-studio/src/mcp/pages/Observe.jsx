@@ -18,10 +18,12 @@ function useQueries(workspace, observe, queries, { needsServer = false } = {}) {
   return useAsync(async () => {
     if (needsServer && !observe.server) return null;
     const entries = await Promise.all(
-      Object.entries(queries).map(([k, [id, opts = {}]]) => mcpQuery(workspace.id, id, { period: observe.period, server: observe.server, ...opts }).then((r) => [k, r]))
+      Object.entries(queries).map(([k, [id, opts = {}]]) =>
+        mcpQuery(workspace.id, id, { period: observe.period, server: observe.server, ...opts, filters: { ...observe.filters, ...(opts.filters || {}) } }).then((r) => [k, r])
+      )
     );
     return Object.fromEntries(entries);
-  }, [workspace.id, observe.period, observe.server]);
+  }, [workspace.id, observe.period, observe.server, observe.apikey]);
 }
 
 // the dashboards of the activity, as tabs of one page: the server and the period picked stay from one to the other
@@ -395,6 +397,7 @@ export function SecurityPage() {
   return (
     <div className="content wide">
       <Header tab="security" description="What the gateway caught: rug pulls, poisoned descriptions and results, secrets redacted, and the attacks the Threat Studio stopped." observe={observe} state={state} />
+      {observe.apikey && <div className="faint small">The security events are not narrowed to the API key: most come before the gateway knows the caller.</div>}
       {threatStudio && (
         <div className="row end">
           <ThreatStudioLink workspace={workspace} canWrite={can('config:write')} />

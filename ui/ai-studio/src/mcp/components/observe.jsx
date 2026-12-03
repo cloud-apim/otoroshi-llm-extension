@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import { Empty, ErrorAlert, Loading, Select, useAsync } from '../../components/ui';
+import { Icon } from '../../components/icons';
 import { PeriodPicker, RefreshControl, useTimeView } from '../../components/timeview';
 import { seriesColor } from '../../components/charts';
 import { NoExporterError, PERIODS } from '../../lib/analytics';
@@ -27,7 +28,35 @@ export async function mcpQuery(wsId, query, { period = '24h', server, params = {
 export function useObserve(view, defaultPeriod = '24h') {
   const [query, setQuery] = useQueryState();
   const tv = useTimeView(`mcp-${view}`, query, setQuery, defaultPeriod);
-  return { ...tv, server: query.server || '', setServer: (server) => setQuery({ server: server || null }), query, setQuery };
+  const apikey = query.apikey || '';
+  return {
+    ...tv,
+    server: query.server || '',
+    setServer: (server) => setQuery({ server: server || null }),
+    // the activity of one api key (the button of the keys page)
+    apikey,
+    setApikey: (k) => setQuery({ apikey: k || null }),
+    filters: apikey ? { apikey_id: apikey } : {},
+    query,
+    setQuery,
+  };
+}
+
+// the api key the activity is narrowed to, and a way back to every key
+function KeyFilter({ workspace, observe }) {
+  const keys = useAsync(() => (observe.apikey ? backend.run('keys.list', workspace.id).catch(() => []) : Promise.resolve([])), [workspace.id, observe.apikey]);
+  if (!observe.apikey) return null;
+  const key = (keys.data || []).find((k) => k.client_id === observe.apikey);
+  return (
+    <span className="key-filter" title={`Only the calls made with the API key ${observe.apikey}`}>
+      <span className="faint small">API key</span>
+      <strong className="small">{key ? key.name : observe.apikey}</strong>
+      {key && key.owner && <span className="faint small">{key.owner}</span>}
+      <button className="btn sm ghost icon" onClick={() => observe.setApikey(null)} title="Every key">
+        <Icon name="x" />
+      </button>
+    </span>
+  );
 }
 
 export function ObserveBar({ workspace, observe, loading, loadedAt, onRefresh, serverRequired = false }) {
@@ -35,6 +64,7 @@ export function ObserveBar({ workspace, observe, loading, loadedAt, onRefresh, s
   const options = [...(serverRequired ? [] : [{ value: '', label: 'Every server' }]), ...(servers.data || []).map((s) => ({ value: s.id, label: s.name }))];
   return (
     <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
+      <KeyFilter workspace={workspace} observe={observe} />
       <Select value={observe.server} onChange={observe.setServer} options={options} placeholder={serverRequired ? 'Pick a server' : undefined} />
       <PeriodPicker value={observe.period} onChange={observe.setPeriod} />
       <RefreshControl onRefresh={onRefresh} busy={loading} auto={observe.refresh.auto} every={observe.refresh.every} onChange={observe.setRefresh} loadedAt={loadedAt} />

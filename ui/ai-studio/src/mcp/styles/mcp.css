@@ -189,3 +189,4 @@ td.mono .badge, .check .badge { margin-left: 6px; vertical-align: middle; }
 .prompt-args { border-bottom: 1px solid var(--border); padding-bottom: 8px; margin-bottom: 6px; }
 .observe-tabs { margin-bottom: 18px; }
 .http-headers td:last-child { word-break: break-all; }
+.key-filter { display: inline-flex; align-items: center; gap: 8px; padding: 2px 4px 2px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); }

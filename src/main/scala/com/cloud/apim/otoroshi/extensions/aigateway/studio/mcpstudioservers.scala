@@ -1,6 +1,6 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.studio
 
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{McpConnector, McpConnectorTransport, McpConnectorTransportKind, McpSupport}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{ApikeyOwner, McpConnector, McpConnectorTransport, McpConnectorTransportKind, McpSupport}
 import otoroshi.models.{ApiKey, PrivateAppsUser}
 import otoroshi.next.extensions.*
 import otoroshi.utils.TypedMap
@@ -599,6 +599,8 @@ trait McpStudioServers extends McpStudioApiCore {
         // a server never stays without its route
         (if (existing.isEmpty) McpVirtualServers.delete(serverId).recover { case _ => () } else ().vfuture).flatMap(_ => Future.failed(e))
       }
+      // the keys given every server reach a server protected by api keys as soon as it is
+      _ <- if (mode == "apikey") authorizeAllServersKeys(ws, Routes.idOf(savedRoute)) else ().vfuture
       _ <- afterServersChanged(ws)
     } yield serverJson(saved, Some(savedRoute))
   }
@@ -1050,6 +1052,21 @@ trait McpStudioServers extends McpStudioApiCore {
     case Some(_) => throw badRequest("'valid_until' must be an ISO-8601 date or null")
   }
 
+  // a key given every server of its workspace, the ones made after it too
+  protected val MetaAllServers = "mcp_studio_all_servers"
+  // the usage of a key counts for its owner, the way AI Studio says it (the audit reads it as `apikey_owner`)
+  private val MetaOwner = ApikeyOwner.MetadataKey
+  private val OwnerPattern = "^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$".r
+
+  private def defaultQuotas(config: McpStudioConfig): (Long, Long, Long) =
+    (config.quota("default_throttling_quota"), config.quota("default_daily_quota"), config.quota("default_monthly_quota"))
+
+  private def usesWorkspaceQuotas(apikey: JsValue, config: McpStudioConfig): Boolean = {
+    val (t, d, m) = defaultQuotas(config)
+    apikey.select("throttlingQuota").asOpt[Long].forall(_ == t) && apikey.select("dailyQuota").asOpt[Long].forall(_ == d) &&
+      apikey.select("monthlyQuota").asOpt[Long].forall(_ == m)
+  }
+
   protected def apikeyJson(apikey: JsObject, servers: Seq[JsObject]): JsObject = {
     val clientId = apikey.select("clientId").asString
     val routes = authorizedRoutesOf(apikey)
@@ -1062,8 +1079,11 @@ trait McpStudioServers extends McpStudioApiCore {
       "enabled" -> apikey.select("enabled").asOptBoolean.getOrElse(true),
       "valid_until" -> validUntilOf(apikey).map(v => JsString(Instant.ofEpochMilli(v).toString)).getOrElse(JsNull).as[JsValue],
       "expired" -> validUntilOf(apikey).exists(_ <= System.currentTimeMillis()),
+      "owner" -> metaOf(apikey, MetaOwner).map(JsString.apply).getOrElse(JsNull).as[JsValue],
+      "all_servers" -> metaOf(apikey, MetaAllServers).contains("true"),
       "servers" -> servers.filter(s => routes.contains(metaOf(s, MetaRoute).getOrElse(routeIdOfServer(McpVirtualServers.idOf(s))))).map(McpVirtualServers.idOf),
       "scopes" -> metaOf(apikey, "mcp_scopes").toSeq.flatMap(_.split("[,\\s]+")).map(_.trim).filter(_.nonEmpty),
+      "uses_workspace_quotas" -> usesWorkspaceQuotas(apikey, McpStudioConfig.current(environment)),
       "quotas" -> Json.obj(
         "throttling_quota" -> apikey.select("throttlingQuota").asOpt[JsValue].getOrElse(JsNull).as[JsValue],
         "daily_quota" -> apikey.select("dailyQuota").asOpt[JsValue].getOrElse(JsNull).as[JsValue],
@@ -1085,12 +1105,32 @@ trait McpStudioServers extends McpStudioApiCore {
     val name = string(form, "name").orElse(prev.select("clientName").asOptString).map(_.trim).getOrElse("")
     if (name.isEmpty) throw badRequest("'name' is required")
     val validUntil = if (has(form, "valid_until")) validUntilFrom(form) else validUntilOf(prev)
-    val quotas = obj(form, "quotas").getOrElse(Json.obj())
-    def quota(key: String, field: String, default: String): Long =
-      number(quotas, key).map(_.toLong).orElse(prev.select(field).asOpt[Long]).getOrElse(config.quota(default))
+    val expired = validUntilOf(prev).exists(_ <= System.currentTimeMillis())
+    // an expired key reads as disabled: a new date enables it again, unless `enabled` says otherwise
+    val revived = existing.isDefined && expired && has(form, "valid_until") && !validUntil.exists(_ <= System.currentTimeMillis())
+    val enabled = boolean(form, "enabled").getOrElse(revived || prev.select("enabled").asOptBoolean.getOrElse(true))
+    // `quotas`: an object overrides the defaults of the studio, null goes back to them, absent keeps the current ones
+    val defaults = defaultQuotas(config)
+    val current = (prev.select("throttlingQuota").asOpt[Long].getOrElse(defaults._1), prev.select("dailyQuota").asOpt[Long].getOrElse(defaults._2),
+      prev.select("monthlyQuota").asOpt[Long].getOrElse(defaults._3))
+    val quotas = form.value.get("quotas") match {
+      case None => current
+      case Some(JsNull) => defaults
+      case Some(q: JsObject) =>
+        (number(q, "throttling_quota").map(_.toLong).getOrElse(current._1), number(q, "daily_quota").map(_.toLong).getOrElse(current._2),
+          number(q, "monthly_quota").map(_.toLong).getOrElse(current._3))
+      case Some(_) => throw badRequest("'quotas' must be an object or null")
+    }
+    if (Seq(quotas._1, quotas._2, quotas._3).exists(_ < 0)) throw badRequest("a quota can not be negative")
+    // `owner`: the email the usage of the key counts for, null makes it a workspace key, absent keeps the current one
+    val owner = if (has(form, "owner")) string(form, "owner").map(_.trim).filter(_.nonEmpty) else metaOf(prev, MetaOwner)
+    if (owner.exists(o => !OwnerPattern.matches(o))) throw badRequest("'owner' must be an email")
+    // `all_servers`: every server protected by api keys, the ones made later too
+    val allServers = boolean(form, "all_servers").getOrElse(metaOf(prev, MetaAllServers).contains("true"))
     for {
       servers <- serversOf(ws.id)
-      selected = strings(form, "servers").getOrElse {
+      keyed = servers.filter(s => metaOf(s, MetaAuth).forall(_ == "apikey"))
+      selected = if (allServers) keyed.map(McpVirtualServers.idOf) else strings(form, "servers").getOrElse {
         val routes = authorizedRoutesOf(prev)
         servers.filter(s => routes.contains(metaOf(s, MetaRoute).getOrElse(""))).map(McpVirtualServers.idOf)
       }
@@ -1101,24 +1141,34 @@ trait McpStudioServers extends McpStudioApiCore {
         "_loc" -> prev.select("_loc").asOpt[JsObject].getOrElse(ws.location).as[JsObject],
         "clientName" -> name,
         "description" -> (if (has(form, "description")) string(form, "description").getOrElse("") else prev.select("description").asOptString.getOrElse("")),
-        "enabled" -> boolean(form, "enabled").getOrElse(prev.select("enabled").asOptBoolean.getOrElse(true)),
+        "enabled" -> enabled,
         "validUntil" -> validUntil.map(v => JsNumber(v)).getOrElse(JsNull).as[JsValue],
         // only the routes of the servers it is given, never the defaults of the template
         "authorizations" -> JsArray(selected.flatMap(s => servers.find(x => McpVirtualServers.idOf(x) == s)).map(s => Json.obj("kind" -> "route", "id" -> metaOf(s, MetaRoute).getOrElse(routeIdOfServer(s.select("id").asString))))),
         "authorizedEntities" -> Json.arr(),
         "authorizedGroup" -> JsNull,
         "tags" -> (stringsOf(prev.select("tags")) :+ consumerTagOf(ws.id)).distinct,
-        "metadata" -> ((objOf(prev.select("metadata")) - "mcp_scopes") ++ workspaceMetadata(ws.id, "apikey") ++
-          (if (scopes.nonEmpty) Json.obj("mcp_scopes" -> scopes.mkString(",")) else Json.obj())),
-        "throttlingQuota" -> quota("throttling_quota", "throttlingQuota", "default_throttling_quota"),
-        "dailyQuota" -> quota("daily_quota", "dailyQuota", "default_daily_quota"),
-        "monthlyQuota" -> quota("monthly_quota", "monthlyQuota", "default_monthly_quota"),
+        "metadata" -> ((objOf(prev.select("metadata")) - "mcp_scopes" - MetaOwner - MetaAllServers) ++ workspaceMetadata(ws.id, "apikey") ++
+          (if (scopes.nonEmpty) Json.obj("mcp_scopes" -> scopes.mkString(",")) else Json.obj()) ++
+          owner.map(o => Json.obj(MetaOwner -> o)).getOrElse(Json.obj()) ++
+          (if (allServers) Json.obj(MetaAllServers -> "true") else Json.obj())),
+        "throttlingQuota" -> quotas._1,
+        "dailyQuota" -> quotas._2,
+        "monthlyQuota" -> quotas._3,
         "readOnly" -> false,
         "allowClientIdOnly" -> false,
       )) - "bearer"
       saved <- if (existing.isDefined) Apikeys.update(apikey) else Apikeys.create(apikey)
     } yield apikeyJson(saved, servers)
   }
+
+  // the keys given every server reach a server protected by api keys as soon as it exists
+  protected def authorizeAllServersKeys(ws: Workspace, routeId: String)(using call: AiStudioApiRequest): Future[Unit] =
+    Apikeys.list(ws.id).flatMap { keys =>
+      sequentially(keys.filter(k => metaOf(k, MetaAllServers).contains("true") && !authorizedRoutesOf(k).contains(routeId))) { k =>
+        Apikeys.update(k ++ Json.obj("authorizations" -> JsArray(authorizationsOf(k) :+ Json.obj("kind" -> "route", "id" -> routeId))))
+      }
+    }
 
   protected def resetApikeySecret(ws: Workspace, clientId: String)(using call: AiStudioApiRequest): Future[JsObject] =
     for {
