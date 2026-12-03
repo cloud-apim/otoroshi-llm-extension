@@ -316,7 +316,9 @@ class ModelTargetsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
       val served = ProviderTargetAttempts.of(attrs, id)
       assertEquals(served.flatMap(_.select("attempts").asOpt[Int]), Some(2), s"$id: $served")
       assert(served.flatMap(_.select("id").asOpt[String]).exists(_.endsWith("-ok")), s"$id: $served")
-      assertEquals(failing.calls.get(), 1)
+      // a first target was tried and failed (`attempts`): the fake server only counts the calls it read, a call cut
+      // before that is a failure all the same
+      assert(failing.calls.get() <= 1, s"$id: the failing target is tried once at most")
     }
 
     val (mf, mo) = pair("moderation", "/v1/moderations", "application/json",

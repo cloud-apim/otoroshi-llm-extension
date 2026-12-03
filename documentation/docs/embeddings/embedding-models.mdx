@@ -42,6 +42,8 @@ An embedding model entity configures a provider, its connection settings, and mo
 | `base_url` | string | Provider-specific | API base URL |
 | `token` | string | — | API token. Supports comma-separated values for round-robin rotation |
 | `timeout` | number | `180000` | Request timeout in milliseconds |
+| `targets` | array | — | Copies of the server the calls are spread over (Text Embeddings Inference, vLLM...). See [Targets](/docs/llm-gateway/provider-targets#every-type-of-model) |
+| `targets_options` | object | — | How a target is picked, how many are tried for one call, and their circuits |
 
 For Azure OpenAI (legacy mode), additional fields are available:
 
@@ -51,6 +53,10 @@ For Azure OpenAI (legacy mode), additional fields are available:
 | `deployment_id` | string | Deployment/model ID |
 | `api_version` | string | API version |
 | `api_key` | string | API key (alternative to bearer token) |
+
+Several copies of an embedding server are the `targets` of one embedding model: the gateway spreads the calls over
+them, skips the ones your monitoring says are full or down (`pushed_state`), and has another one answer when the first
+fails. See [Targets](/docs/llm-gateway/provider-targets#every-type-of-model).
 
 ### Model options
 

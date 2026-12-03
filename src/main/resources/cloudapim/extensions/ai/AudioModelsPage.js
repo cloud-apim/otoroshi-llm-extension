@@ -182,7 +182,6 @@ class AudioModelsPage extends Component {
 
   render() {
     const formSchemaBuilder = this.formSchema(this.state || {});
-    const formFlowBuilder = this.formFlow(this.state || {});
     return (
       React.createElement(Table, {
         parentProps: this.props,
@@ -430,8 +429,9 @@ class AudioModelsPage extends Component {
           }
         },
         itemName: "Audio model",
-        formSchema: formSchemaBuilder,
-        formFlow: formFlowBuilder,
+        // the targets of its connection and its pushed state, as for every type of model
+        formSchema: { ...formSchemaBuilder, ...modelTargetsFormSchema('audio-models', 'audio model') },
+        formFlow: (state) => withModelTargetsFlow(this.formFlow(state), state, 'audio-models'),
         columns: this.columns,
         stayAfterSave: true,
         fetchItems: (paginationState) => this.client.findAll(),

@@ -420,8 +420,9 @@ class ImageModelsPage extends Component {
           }
         },
         itemName: "Image model",
-        formSchema: this.formSchema,
-        formFlow: this.formFlow,
+        // the targets of its connection and its pushed state, as for every type of model
+        formSchema: { ...this.formSchema, ...modelTargetsFormSchema('image-models', 'image model') },
+        formFlow: (state) => withModelTargetsFlow(this.formFlow, state, 'image-models'),
         columns: this.columns,
         stayAfterSave: true,
         fetchItems: (paginationState) => this.client.findAll(),

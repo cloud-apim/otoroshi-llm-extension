@@ -234,6 +234,7 @@ class ProviderTargetsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
       val label: String = "test model"
       val path: String = "test-models"
       def supportsTargets(kind: String): Boolean = true
+      def kinds: Set[String] = Set("test")
       def all(ext: AiExtension): Seq[ModelEntity] = Seq.empty
       def find(ext: AiExtension, id: String): Option[ModelEntity] = None
     }

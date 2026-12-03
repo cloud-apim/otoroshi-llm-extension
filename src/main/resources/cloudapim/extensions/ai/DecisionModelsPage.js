@@ -137,8 +137,9 @@ class DecisionModelsPage extends Component {
                     }
                 },
                 itemName: "Decision Models",
-                formSchema: this.formSchema,
-                formFlow: this.formFlow,
+                // the targets of its connection and its pushed state, as for every type of model
+                formSchema: { ...this.formSchema, ...modelTargetsFormSchema('decision-models', 'decision model') },
+                formFlow: (state) => withModelTargetsFlow(this.formFlow, state, 'decision-models'),
                 columns: this.columns,
                 stayAfterSave: true,
                 fetchItems: (paginationState) => this.client.findAll(),

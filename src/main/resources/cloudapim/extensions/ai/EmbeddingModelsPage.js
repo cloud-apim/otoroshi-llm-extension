@@ -121,8 +121,9 @@ class EmbeddingModelsPage extends Component {
           }
         }),
         itemName: "Embedding Model",
-        formSchema: this.formSchema,
-        formFlow: this.formFlow,
+        // the targets of its connection and its pushed state, as for every type of model
+        formSchema: { ...this.formSchema, ...modelTargetsFormSchema('embedding-models', 'embedding model') },
+        formFlow: (state) => withModelTargetsFlow(this.formFlow, state, 'embedding-models'),
         columns: this.columns,
         stayAfterSave: true,
         fetchItems: (paginationState) => this.client.findAll(),

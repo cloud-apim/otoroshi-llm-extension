@@ -42,6 +42,9 @@ trait ModelEntityType {
   // the segment of the admin api routes of its states (`providers/:id/states`)
   def path: String
   def supportsTargets(kind: String): Boolean
+  // every kind of its entities: the forms leave the targets out of those that do not take them
+  def kinds: Set[String]
+  def kindsWithoutTargets: Set[String] = kinds.filterNot(supportsTargets)
   def all(ext: AiExtension): Seq[ModelEntity]
   def find(ext: AiExtension, id: String): Option[ModelEntity]
 }
@@ -52,6 +55,7 @@ object ModelEntityTypes {
     val label: String = "provider"
     val path: String = "providers"
     def supportsTargets(kind: String): Boolean = ProviderTargets.supports(kind)
+    def kinds: Set[String] = AiProvider.chatClientBuilders.keySet
     def all(ext: AiExtension): Seq[ModelEntity] = ext.states.allProviders()
     def find(ext: AiExtension, id: String): Option[ModelEntity] = ext.states.provider(id)
   }
@@ -65,6 +69,7 @@ object ModelEntityTypes {
       val k = kind.toLowerCase
       EmbeddingModel.clientBuilders.contains(k) && !unsupportedKinds.contains(k)
     }
+    def kinds: Set[String] = EmbeddingModel.clientBuilders.keySet
     def all(ext: AiExtension): Seq[ModelEntity] = ext.states.allEmbeddingModels()
     def find(ext: AiExtension, id: String): Option[ModelEntity] = ext.states.embeddingModel(id)
   }
@@ -78,6 +83,7 @@ object ModelEntityTypes {
       val k = kind.toLowerCase
       DecisionModel.clientBuilders.contains(k) && !unsupportedKinds.contains(k)
     }
+    def kinds: Set[String] = DecisionModel.clientBuilders.keySet
     def all(ext: AiExtension): Seq[ModelEntity] = ext.states.allDecisionModels()
     def find(ext: AiExtension, id: String): Option[ModelEntity] = ext.states.decisionModel(id)
   }
@@ -86,14 +92,15 @@ object ModelEntityTypes {
   final class OnBaseUrl(
     val label: String,
     val path: String,
-    kinds: => Set[String],
+    allKinds: => Set[String],
     unsupportedKinds: Set[String],
     entities: AiExtension => Seq[ModelEntity],
     entity: (AiExtension, String) => Option[ModelEntity],
   ) extends ModelEntityType {
+    def kinds: Set[String] = allKinds
     def supportsTargets(kind: String): Boolean = {
       val k = kind.toLowerCase
-      kinds.contains(k) && !unsupportedKinds.contains(k)
+      allKinds.contains(k) && !unsupportedKinds.contains(k)
     }
     def all(ext: AiExtension): Seq[ModelEntity] = entities(ext)
     def find(ext: AiExtension, id: String): Option[ModelEntity] = entity(ext, id)
@@ -121,6 +128,9 @@ object ModelEntityTypes {
   def allEntities(ext: AiExtension): Seq[ModelEntity] = all.flatMap(_.all(ext))
 
   def find(ext: AiExtension, id: String): Option[ModelEntity] = all.iterator.flatMap(_.find(ext, id)).nextOption()
+
+  // what the admin forms get: the kinds of each type that take no targets, by the segment of its routes
+  def kindsWithoutTargetsJson: JsObject = JsObject(all.map(t => t.path -> JsArray(t.kindsWithoutTargets.toSeq.sorted.map(JsString.apply))))
 }
 
 /** A copy of the server of a model entity: same kind, same token, same options, another url. */

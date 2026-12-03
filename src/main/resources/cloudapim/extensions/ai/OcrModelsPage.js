@@ -140,7 +140,6 @@ class OcrModelsPage extends Component {
 
   render() {
     const formSchema = this.formSchema(this.state || {});
-    const formFlow = this.formFlow(this.state || {});
     return (
       React.createElement(Table, {
         parentProps: this.props,
@@ -209,8 +208,9 @@ class OcrModelsPage extends Component {
           }
         },
         itemName: "OCR model",
-        formSchema: formSchema,
-        formFlow: formFlow,
+        // the targets of its connection and its pushed state, as for every type of model
+        formSchema: { ...formSchema, ...modelTargetsFormSchema('ocr-models', 'ocr model') },
+        formFlow: (state) => withModelTargetsFlow(this.formFlow(state), state, 'ocr-models'),
         columns: this.columns,
         stayAfterSave: true,
         fetchItems: (paginationState) => this.client.findAll(),

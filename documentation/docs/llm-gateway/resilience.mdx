@@ -11,7 +11,7 @@ Resilience ensures that LLM interactions remain highly available and fault-toler
 ## Key Features
 
 - **Load Balancing**: Distribute requests across multiple providers to optimize performance and availability. See [Load Balancing](/docs/llm-gateway/loadbalancing).
-- **Provider targets**: Spread one provider over several copies of its server, and let your monitoring tell the gateway which ones can take more work. See [Provider targets](/docs/llm-gateway/provider-targets).
+- **Targets**: Spread a model, of any type, over several copies of its server, and let your monitoring tell the gateway which ones can take more work. See [Targets](/docs/llm-gateway/provider-targets).
 - **Smart Routing**: Let the gateway pick the model for each request, and cascade to the next best one on failure. See [Otoroshi Router](/docs/llm-gateway/otoroshi-router).
 - **Fallback Mechanism**: Automatically switch to alternative LLM providers in case of failures. See [Fallback](/docs/llm-gateway/fallback).
 - **Rate Limiting & Quotas**: Prevent overloading a single provider by distributing usage effectively. See [Quotas](/docs/cost-optimizations/quotas).
@@ -22,13 +22,13 @@ The load balancer is a virtual provider that distributes requests across multipl
 
 [Read the full Load Balancing documentation](/docs/llm-gateway/loadbalancing)
 
-## Provider targets
+## Targets
 
-A provider can have several targets: copies of the same server, one picked for each call among those that can take
-it, another one answering when the first fails. Your monitoring tool pushes the state of each target (`available`,
+A model, of any type, can have several targets: copies of the same server, one picked for each call among those that
+can take it, another one answering when the first fails. Your monitoring tool pushes the state of each target (`available`,
 `saturated`, `draining`, `down`), and a full server stops getting new work before your users wait in its queue.
 
-[Read the full Provider targets documentation](/docs/llm-gateway/provider-targets)
+[Read the full Targets documentation](/docs/llm-gateway/provider-targets)
 
 ## Timeouts
 
@@ -60,7 +60,7 @@ call of the model is its first token: a slow tool is never taken for a slow prov
 :::tip Keep it large
 The first token of a long prompt takes time to come, even on a healthy server: a tight `ttft_timeout` gives up calls
 that were about to be answered, and has them computed again elsewhere. It is a safety net against a server that
-hangs. To keep the calls away from servers that are full, push their state with [provider targets](/docs/llm-gateway/provider-targets).
+hangs. To keep the calls away from servers that are full, push their state with [targets](/docs/llm-gateway/provider-targets).
 :::
 
 A call given up this way fails with:

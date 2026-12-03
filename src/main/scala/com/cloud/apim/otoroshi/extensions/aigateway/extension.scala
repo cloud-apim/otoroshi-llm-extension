@@ -377,6 +377,7 @@ class AiExtension(val env: Env) extends AdminExtension {
   lazy val promptTemplatesPageCode = getResourceCode("cloudapim/extensions/ai/PromptTemplatesPage.js")
   lazy val promptContextsPageCode = getResourceCode("cloudapim/extensions/ai/PromptContextsPage.js")
   lazy val aiProvidersPageCode = getResourceCode("cloudapim/extensions/ai/AiProvidersPage.js")
+  lazy val modelTargetsCode = getResourceCode("cloudapim/extensions/ai/ModelTargets.js")
   lazy val moderationModelsPage = getResourceCode("cloudapim/extensions/ai/ModerationModelsPage.js")
   lazy val decisionModelsPage = getResourceCode("cloudapim/extensions/ai/DecisionModelsPage.js")
   lazy val audioModelsPage = getResourceCode("cloudapim/extensions/ai/AudioModelsPage.js")
@@ -1213,8 +1214,11 @@ class AiExtension(val env: Env) extends AdminExtension {
             |    };
             |    const canExecuteJlama = ${JlamaChatClient.canExecuteJlama.toString};
             |    const canExecuteJlamaMsg = "${JlamaChatClient.errorMsg}";
+            |    // by type of model (the segment of its states routes), the kinds that take no targets
+            |    const ModelKindsWithoutTargets = ${com.cloud.apim.otoroshi.extensions.aigateway.providers.ModelEntityTypes.kindsWithoutTargetsJson.stringify};
             |
             |    ${aiStudioMarkerCode}
+            |    ${modelTargetsCode}
             |    ${mcpConnectorsPageCode}
             |    ${a2aServersPageCode}
             |    ${a2aConnectorsPageCode}

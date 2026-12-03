@@ -85,6 +85,14 @@ Uses OVH's unified OpenAI-compatible API. Set your `token` and the moderation `m
 
 ---
 
+## Several copies of the server
+
+Running the model on several servers? Declare them as the `targets` of its connection: the gateway spreads the calls
+over them, skips the ones your monitoring says are full or down, and has another one answer when the first fails.
+See [Targets](/docs/llm-gateway/provider-targets#every-type-of-model).
+
+---
+
 ## Provider comparison
 
 | Provider | Default model | API format | Categories |

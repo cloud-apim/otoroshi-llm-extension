@@ -210,6 +210,13 @@ The TypeSafe SDKs always send a model name, `jev-latest` unless told otherwise. 
 
 Applications written for Jev keep running unchanged while the gateway serves Clef, a self-hosted model, or tomorrow's better one. The model becomes a deployment decision.
 
+## Several copies of the server
+
+A System One server, a vLLM serving Clef, any server of the decisions api running on several machines: declare them as
+the `targets` of the connection of one decision model. The gateway spreads the decisions over them, skips the ones
+your monitoring says are full or down, and has another one answer on a technical failure, the same rule as the
+fallback below. See [Targets](/docs/llm-gateway/provider-targets#every-type-of-model).
+
 ## Fallback
 
 A decision is made to be waited for. Give a decision model a `fallback_ref` and another one takes over when it cannot answer:
@@ -227,4 +234,6 @@ A decision is made to be waited for. Give a decision model a `fallback_ref` and 
 - A request the provider refused as invalid is not sent elsewhere: it would be refused there too.
 - A low confidence is an answer, not a failure. Probabilities are not comparable between models, so the gateway never shops for a more confident one.
 - The call is priced at the price of the model that served it. It counts against the budgets of both models, the one that was asked and its fallback, and once in a budget that has both in its scope.
+- A model whose [pushed state](/docs/llm-gateway/provider-targets#pushed-state) says it takes no more calls, or with
+  no target left to take one, hands over right away.
 - Fallbacks can be chained, and two models falling back on each other are each tried once.
