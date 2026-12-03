@@ -430,7 +430,7 @@ class AudioModelClientWithAuditing(originalModel: AudioModel, val audioModelClie
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Left(err)) => {
@@ -446,7 +446,7 @@ class AudioModelClientWithAuditing(originalModel: AudioModel, val audioModelClie
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Right(resp)) => {
@@ -490,7 +490,7 @@ class AudioModelClientWithAuditing(originalModel: AudioModel, val audioModelClie
                 "impacts" -> impacts.map(_.json(ext.llmImpactsSettings.embedDescriptionInJson)).getOrElse(JsNull).asValue,
                 "costs" -> costs.map(_.json).getOrElse(JsNull).asValue,
                 "budgets" -> budgetIds.json
-              )
+              ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
             }.toAnalytics()
           }
         }
@@ -523,7 +523,7 @@ class AudioModelClientWithAuditing(originalModel: AudioModel, val audioModelClie
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Left(err)) => {
@@ -539,7 +539,7 @@ class AudioModelClientWithAuditing(originalModel: AudioModel, val audioModelClie
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Right(resp)) => {
@@ -583,7 +583,7 @@ class AudioModelClientWithAuditing(originalModel: AudioModel, val audioModelClie
                 "impacts" -> impacts.map(_.json(ext.llmImpactsSettings.embedDescriptionInJson)).getOrElse(JsNull).asValue,
                 "costs" -> costs.map(_.json).getOrElse(JsNull).asValue,
                 "budgets" -> budgetIds.json
-              )
+              ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
             }.toAnalytics()
           }
         }
@@ -614,7 +614,7 @@ class AudioModelClientWithAuditing(originalModel: AudioModel, val audioModelClie
           "input_body" -> rawBody,
           "output" -> JsNull,
           "provider_details" -> originalModel.redactedJson
-        )
+        ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
       }.toAnalytics()
     }
     AiBudgetsDataStore.handleWithinBudget(attrs)(
@@ -657,7 +657,7 @@ class AudioModelClientWithAuditing(originalModel: AudioModel, val audioModelClie
                 "impacts" -> impacts.map(_.json(ext.llmImpactsSettings.embedDescriptionInJson)).getOrElse(JsNull).asValue,
                 "costs" -> costs.map(_.json).getOrElse(JsNull).asValue,
                 "budgets" -> budgetIds.json
-              )
+              ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
             }.toAnalytics()
           }
         }
@@ -699,7 +699,7 @@ class ImageModelClientWithAuditing(originalModel: ImageModel, val imageModelClie
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Left(err)) => {
@@ -715,7 +715,7 @@ class ImageModelClientWithAuditing(originalModel: ImageModel, val imageModelClie
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Right(resp)) => {
@@ -759,7 +759,7 @@ class ImageModelClientWithAuditing(originalModel: ImageModel, val imageModelClie
                 "impacts" -> impacts.map(_.json(ext.llmImpactsSettings.embedDescriptionInJson)).getOrElse(JsNull).asValue,
                 "costs" -> costs.map(_.json).getOrElse(JsNull).asValue,
                 "budgets" -> budgetIds.json
-              )
+              ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
             }.toAnalytics()
           }
         }
@@ -792,7 +792,7 @@ class ImageModelClientWithAuditing(originalModel: ImageModel, val imageModelClie
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Left(err)) => {
@@ -808,7 +808,7 @@ class ImageModelClientWithAuditing(originalModel: ImageModel, val imageModelClie
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Right(resp)) => {
@@ -852,7 +852,7 @@ class ImageModelClientWithAuditing(originalModel: ImageModel, val imageModelClie
                 "impacts" -> impacts.map(_.json(ext.llmImpactsSettings.embedDescriptionInJson)).getOrElse(JsNull).asValue,
                 "costs" -> costs.map(_.json).getOrElse(JsNull).asValue,
                 "budgets" -> budgetIds.json
-              )
+              ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
             }.toAnalytics()
           }
         }
@@ -894,7 +894,7 @@ class ModerationModelClientWithAuditing(originalModel: ModerationModel, val mode
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Left(err)) => {
@@ -910,7 +910,7 @@ class ModerationModelClientWithAuditing(originalModel: ModerationModel, val mode
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Right(resp)) => {
@@ -953,7 +953,7 @@ class ModerationModelClientWithAuditing(originalModel: ModerationModel, val mode
                 "impacts" -> impacts.map(_.json(ext.llmImpactsSettings.embedDescriptionInJson)).getOrElse(JsNull).asValue,
                 "costs" -> costs.map(_.json).getOrElse(JsNull).asValue,
                 "budgets" -> budgetIds.json
-              )
+              ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
             }.toAnalytics()
           }
         }
@@ -1092,7 +1092,7 @@ class VideoModelClientWithAuditing(originalModel: VideoModel, val videoModelClie
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Left(err)) => {
@@ -1108,7 +1108,7 @@ class VideoModelClientWithAuditing(originalModel: VideoModel, val videoModelClie
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Right(resp)) => {
@@ -1152,7 +1152,7 @@ class VideoModelClientWithAuditing(originalModel: VideoModel, val videoModelClie
                 "impacts" -> impacts.map(_.json(ext.llmImpactsSettings.embedDescriptionInJson)).getOrElse(JsNull).asValue,
                 "costs" -> costs.map(_.json).getOrElse(JsNull).asValue,
                 "budgets" -> budgetIds.json
-              )
+              ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
             }.toAnalytics()
           }
         }
@@ -1194,7 +1194,7 @@ class OcrModelClientWithAuditing(originalModel: OcrModel, val ocrModelClient: Oc
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Left(err)) => {
@@ -1210,7 +1210,7 @@ class OcrModelClientWithAuditing(originalModel: OcrModel, val ocrModelClient: Oc
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Right(resp)) => {
@@ -1252,7 +1252,7 @@ class OcrModelClientWithAuditing(originalModel: OcrModel, val ocrModelClient: Oc
                 "impacts" -> impacts.map(_.json(ext.llmImpactsSettings.embedDescriptionInJson)).getOrElse(JsNull).asValue,
                 "costs" -> costs.map(_.json).getOrElse(JsNull).asValue,
                 "budgets" -> budgetIds.json
-              )
+              ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
             }.toAnalytics()
           }
         }

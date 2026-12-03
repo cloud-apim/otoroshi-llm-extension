@@ -1,7 +1,7 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.entities
 
 import com.cloud.apim.otoroshi.extensions.aigateway.ImageModelClient
-import com.cloud.apim.otoroshi.extensions.aigateway.decorators.ImageModelClientDecorators
+import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{CircuitBreakerSettings, ImageModelClientDecorators}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.*
 import otoroshi.api.*
 import otoroshi.env.Env
@@ -26,17 +26,21 @@ case class ImageModel(
   metadata: Map[String, String],
   provider: String,
   config: JsObject,
-  models: ModelSettings = ModelSettings.empty
-) extends EntityLocationSupport {
+  models: ModelSettings = ModelSettings.empty,
+  // whether a monitoring tool may push the state of the model and of its targets
+  pushedState: Option[PushedStateSettings] = None,
+) extends EntityLocationSupport with ModelEntity {
   override def internalId: String               = id
   override def json: JsValue                    = ImageModel.format.writes(this)
+  lazy val connection: JsObject = config.select("connection").asOpt[JsObject].getOrElse(Json.obj())
+  override def modelEntityType: ModelEntityType = ModelEntityTypes.Image
+  override def targetsCircuitBreaker: CircuitBreakerSettings = CircuitBreakerSettings.fromTargetsOptions(connection)
   override def theName: String                  = name
   override def theDescription: String           = description
   override def theTags: Seq[String]             = tags
   override def theMetadata: Map[String, String] = metadata
   def slugName: String = metadata.get("endpoint_name").orElse(metadata.get("provider_name")).getOrElse(name).slugifyWithSlash.replaceAll("-+", "_")
   def getImageModelClient()(using env: Env): Option[ImageModelClient] = {
-    val connection = config.select("connection").asOpt[JsObject].getOrElse(Json.obj())
     val genOptions = config.select("options").select("generation").asOpt[JsObject].getOrElse(Json.obj())
     val editOptions = config.select("options").select("edition").asOpt[JsObject].getOrElse(Json.obj())
     val baseUrl = connection.select("base_url").orElse(connection.select("base_domain")).asOpt[String]
@@ -49,9 +53,17 @@ case class ImageModel(
       _token
     }
     val timeout = connection.select("timeout").asOpt[Long].map(FiniteDuration(_, TimeUnit.MILLISECONDS))
-    val rawClient = ImageModel.clientBuilders
-      .get(provider.toLowerCase())
-      .flatMap(_.apply(ImageModel.ClientContext(connection, baseUrl, token, timeout, genOptions, editOptions, id, env)))
+    val builder = ImageModel.clientBuilders.get(provider.toLowerCase())
+    // with targets, the raw client picks one of them for each call: the client of a target is the one of the model,
+    // built on the url of the target
+    val rawClient = ProviderTargets.of(this) match {
+      case targets if targets.isEmpty => builder.flatMap(_.apply(ImageModel.ClientContext(connection, baseUrl, token, timeout, genOptions, editOptions, id, env)))
+      case targets => builder.map { build =>
+        new TargetsImageModelClient(new TargetsPool[ImageModelClient](this, targets, ProviderTargetsOptions.from(connection), TargetFailures.anyError, { target =>
+          build(ImageModel.ClientContext(ProviderTargets.connectionOf(connection, target), target.baseUrl.some, token, timeout, genOptions, editOptions, id, env))
+        }))
+      }
+    }
     rawClient.map(c => ImageModelClientDecorators(this, c, env))
   }
 }
@@ -193,7 +205,7 @@ object ImageModel {
       "provider"         -> o.provider,
       "config"           -> o.config,
       "models"           -> o.models.json
-    )
+    ) ++ o.pushedState.map(p => Json.obj("pushed_state" -> p.json)).getOrElse(Json.obj())
     override def reads(json: JsValue): JsResult[ImageModel] = Try {
       ImageModel(
         location = otoroshi.models.EntityLocation.readFromKey(json),
@@ -204,7 +216,8 @@ object ImageModel {
         tags = (json \ "tags").asOpt[Seq[String]].getOrElse(Seq.empty[String]),
         provider = (json \ "provider").as[String],
         config = (json \ "config").asOpt[JsObject].getOrElse(Json.obj()),
-        models = ModelSettings.format.reads((json \ "models").asOpt[JsObject].getOrElse(Json.obj())).getOrElse(ModelSettings.empty)
+        models = ModelSettings.format.reads((json \ "models").asOpt[JsObject].getOrElse(Json.obj())).getOrElse(ModelSettings.empty),
+        pushedState = json.select("pushed_state").asOpt[JsObject].flatMap(o => PushedStateSettings.format.reads(o).asOpt),
       )
     } match {
       case Failure(ex)    => JsError(ex.getMessage)
@@ -218,7 +231,7 @@ object ImageModel {
       "image-model",
       "ai-gateway.extensions.cloud-apim.com",
       ResourceVersion("v1", true, false, true),
-      GenericResourceAccessApiWithState[ImageModel](
+      GenericResourceAccessApiWithStateAndWriteValidation[ImageModel](
         format = ImageModel.format,
         clazz = classOf[ImageModel],
         keyf = id => datastores.imageModelsDataStore.key(id),
@@ -289,7 +302,12 @@ object ImageModel {
         canBulk = true,
         stateAll = () => states.allImageModels(),
         stateOne = id => states.imageModel(id),
-        stateUpdate = values => states.updateImageModels(values)
+        stateUpdate = values => states.updateImageModels(values),
+        // what the call path reads leniently is refused here: a target without url, a kind that has no base url...
+        writeValidator = (entity, body, _, _, _, _, _) => ProviderTargets.validateWrite(entity, body) match {
+          case Left(error) => Json.obj("error" -> error, "http_status_code" -> 400).leftf
+          case Right(_) => entity.rightf
+        },
       )
     )
   }

@@ -1,7 +1,7 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.providers
 
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{CircuitBreakerSettings, FirstTokenTimeout, ModelConstraints, ProviderCircuitBreaker}
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, DecisionModel, EmbeddingModel}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, AudioModel, DecisionModel, EmbeddingModel, ImageModel, ModerationModel, OcrModel, VideoModel}
 import com.cloud.apim.otoroshi.extensions.aigateway.{ChatCallKind, ChatClient, ChatPrompt, ChatResponse, ChatResponseChunk, KindBasedChatClient}
 import org.apache.pekko.stream.scaladsl.Source
 import otoroshi.env.Env
@@ -82,7 +82,41 @@ object ModelEntityTypes {
     def find(ext: AiExtension, id: String): Option[ModelEntity] = ext.states.decisionModel(id)
   }
 
-  val all: Seq[ModelEntityType] = Seq(Text, Embedding, Decision)
+  /** a type whose kinds all build their client on a base url, but those of `unsupportedKinds` */
+  final class OnBaseUrl(
+    val label: String,
+    val path: String,
+    kinds: => Set[String],
+    unsupportedKinds: Set[String],
+    entities: AiExtension => Seq[ModelEntity],
+    entity: (AiExtension, String) => Option[ModelEntity],
+  ) extends ModelEntityType {
+    def supportsTargets(kind: String): Boolean = {
+      val k = kind.toLowerCase
+      kinds.contains(k) && !unsupportedKinds.contains(k)
+    }
+    def all(ext: AiExtension): Seq[ModelEntity] = entities(ext)
+    def find(ext: AiExtension, id: String): Option[ModelEntity] = entity(ext, id)
+  }
+
+  val Moderation = new OnBaseUrl("moderation model", "moderation-models", ModerationModel.clientBuilders.keySet, Set.empty,
+    _.states.allModerationModels(), (ext, id) => ext.states.moderationModel(id))
+
+  // a resource and a deployment (azure), a base domain (ovh)
+  val Image = new OnBaseUrl("image model", "image-models", ImageModel.clientBuilders.keySet, Set("azure-openai", "ovh-ai-endpoints"),
+    _.states.allImageModels(), (ext, id) => ext.states.imageModel(id))
+
+  // a resource and a deployment (azure), a base domain (ovh)
+  val Audio = new OnBaseUrl("audio model", "audio-models", AudioModel.clientBuilders.keySet, Set("azure-openai", "ovh-ai-endpoints"),
+    _.states.allAudioModel(), (ext, id) => ext.states.audioModel(id))
+
+  val Video = new OnBaseUrl("video model", "video-models", VideoModel.clientBuilders.keySet, Set.empty,
+    _.states.allVideoModels(), (ext, id) => ext.states.videoModel(id))
+
+  val Ocr = new OnBaseUrl("ocr model", "ocr-models", OcrModel.clientBuilders.keySet, Set.empty,
+    _.states.allOcrModels(), (ext, id) => ext.states.ocrModel(id))
+
+  val all: Seq[ModelEntityType] = Seq(Text, Embedding, Decision, Moderation, Image, Audio, Video, Ocr)
 
   def allEntities(ext: AiExtension): Seq[ModelEntity] = all.flatMap(_.all(ext))
 

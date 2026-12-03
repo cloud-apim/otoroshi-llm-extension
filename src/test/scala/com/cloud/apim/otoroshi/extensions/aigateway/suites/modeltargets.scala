@@ -1,8 +1,9 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{DecisionModel, EmbeddingModel}
-import com.cloud.apim.otoroshi.extensions.aigateway.providers.{ProviderTargetAttempts, ProviderTargets}
-import com.cloud.apim.otoroshi.extensions.aigateway.{DecisionModelClientInputOptions, EmbeddingClientInputOptions, LlmExtensionOneOtoroshiServerPerSuite}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AudioModel, DecisionModel, EmbeddingModel, ImageModel, ModerationModel, OcrModel, VideoModel}
+import com.cloud.apim.otoroshi.extensions.aigateway.providers.{ProviderTargetAttempts, ProviderTargets, TargetSelection}
+import com.cloud.apim.otoroshi.extensions.aigateway.*
+import org.apache.pekko.stream.scaladsl.Sink
 import otoroshi.env.Env
 import otoroshi.models.EntityLocation
 import otoroshi.utils.TypedMap
@@ -276,5 +277,128 @@ class ModelTargetsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     val fine = Json.obj("id" -> s"embedding-model_${UUID.randomUUID()}", "name" -> "with targets", "provider" -> "openai",
       "config" -> Json.obj("connection" -> Json.obj("base_url" -> "https://one.example.com/v1", "targets" -> targets)))
     assert(Set(200, 201).contains(create("embedding-models", fine)), "a valid model with targets is accepted")
+  }
+
+  // a server answering `body` on `path`, or failing with `status`
+  class Upstream(val name: String, path: String, status: Int, contentType: String, body: String) {
+    val calls = new AtomicInteger(0)
+    val (port, _) = createTestServerWithRoutes(s"model-targets-$name", routes => routes
+      .post(path, (req, response) => req.receive().aggregate().asString().flatMap { _ =>
+        calls.incrementAndGet()
+        if (status != 200) send(response, status, Json.obj("error" -> Json.obj("message" -> s"$name refuses", "type" -> "server_error")))
+        else response.status(200).addHeader("Content-Type", contentType).sendString(Mono.just(body)).`then`()
+      })
+    )
+    def url: String = s"http://localhost:${port}/v1"
+    def root: String = s"http://localhost:${port}"
+    def target(base: String = url): JsObject = Json.obj("id" -> name, "base_url" -> base, "weight" -> 1)
+  }
+
+  // the json of a model of one of the other types, with its targets
+  def modelJson(prefix: String, kind: String, connection: JsObject, extra: JsObject = Json.obj()): JsObject = Json.obj(
+    "id" -> s"${prefix}_${UUID.randomUUID()}",
+    "name" -> s"$prefix with targets",
+    "provider" -> kind,
+    "config" -> (Json.obj("connection" -> (Json.obj("token" -> "sk-test", "timeout" -> 10000) ++ connection)) ++ extra),
+  )
+
+  test("moderation, image, audio, video and ocr models leave a failing target to the next one") {
+    given env: Env = otoroshi.env
+    given ec: scala.concurrent.ExecutionContext = otoroshi.executionContext
+    def pair(name: String, path: String, contentType: String, body: String): (Upstream, Upstream) =
+      (new Upstream(s"$name-failing", path, 500, contentType, body), new Upstream(s"$name-ok", path, 200, contentType, body))
+    def connection(failing: Upstream, ok: Upstream, root: Boolean = false): JsObject = {
+      val (f, o) = if (root) (failing.root, ok.root) else (failing.url, ok.url)
+      Json.obj("base_url" -> o, "targets" -> Json.arr(failing.target(f), ok.target(o)))
+    }
+    // the target that served the call, after one that failed
+    def servedAfterOneFailure(id: String, attrs: TypedMap, failing: Upstream): Unit = {
+      val served = ProviderTargetAttempts.of(attrs, id)
+      assertEquals(served.flatMap(_.select("attempts").asOpt[Int]), Some(2), s"$id: $served")
+      assert(served.flatMap(_.select("id").asOpt[String]).exists(_.endsWith("-ok")), s"$id: $served")
+      assertEquals(failing.calls.get(), 1)
+    }
+
+    val (mf, mo) = pair("moderation", "/v1/moderations", "application/json",
+      Json.obj("id" -> "modr-1", "model" -> "omni-moderation-latest", "results" -> Json.arr(Json.obj("flagged" -> false, "categories" -> Json.obj(), "category_scores" -> Json.obj()))).stringify)
+    val moderation = ModerationModel.format.reads(modelJson("moderation-model", "openai", connection(mf, mo), Json.obj("options" -> Json.obj("model" -> "omni-moderation-latest")))).get
+    val (imf, imo) = pair("image", "/v1/images/generations", "application/json", Json.obj("created" -> 1, "data" -> Json.arr(Json.obj("b64_json" -> "aGV5"))).stringify)
+    val image = ImageModel.format.reads(modelJson("image-model", "openai", connection(imf, imo), Json.obj("options" -> Json.obj("generation" -> Json.obj("model" -> "gpt-image-1"))))).get
+    val (af, ao) = pair("speech", "/v1/audio/speech", "audio/mpeg", "fake-audio")
+    val audio = AudioModel.format.reads(modelJson("audio-model", "openai", connection(af, ao), Json.obj("tts" -> Json.obj("model" -> "gpt-4o-mini-tts", "voice" -> "alloy")))).get
+    val (vf, vo) = pair("video", "/dream-machine/v1/generations", "application/json", Json.obj("created_at" -> 1, "assets" -> Json.obj("video" -> "https://videos.test/1.mp4")).stringify)
+    val video = VideoModel.format.reads(modelJson("video-model", "luma", connection(vf, vo, root = true), Json.obj("options" -> Json.obj("model" -> "ray-2")))).get
+    val (of, oo) = pair("ocr", "/v1/ocr", "application/json", Json.obj("model" -> "mistral-ocr-latest", "pages" -> Json.arr(Json.obj("index" -> 0, "markdown" -> "hello"))).stringify)
+    val ocr = OcrModel.format.reads(modelJson("ocr-model", "mistral", connection(of, oo), Json.obj("options" -> Json.obj("model" -> "mistral-ocr-latest")))).get
+    assert(client.forLlmEntity("moderation-models").upsertEntity(moderation).awaitf(10.seconds).createdOrUpdated)
+    assert(client.forLlmEntity("image-models").upsertEntity(image).awaitf(10.seconds).createdOrUpdated)
+    assert(client.forLlmEntity("audio-models").upsertEntity(audio).awaitf(10.seconds).createdOrUpdated)
+    assert(client.forLlmEntity("video-models").upsertEntity(video).awaitf(10.seconds).createdOrUpdated)
+    assert(client.forLlmEntity("ocr-models").upsertEntity(ocr).awaitf(10.seconds).createdOrUpdated)
+    await(1.second)
+
+    val moderationAttrs = TypedMap.empty
+    val moderated = ext.states.moderationModel(moderation.id).get.getModerationModelClient().get
+      .moderate(ModerationModelClientInputOptions.text("hello"), Json.obj("input" -> "hello"), moderationAttrs).awaitf(30.seconds)
+    assert(moderated.isRight, s"${moderated}")
+    servedAfterOneFailure(moderation.id, moderationAttrs, mf)
+
+    val imageAttrs = TypedMap.empty
+    val generated = ext.states.imageModel(image.id).get.getImageModelClient().get
+      .generate(ImageModelClientGenerationInputOptions(prompt = "a cat"), Json.obj("prompt" -> "a cat"), imageAttrs).awaitf(30.seconds)
+    assert(generated.isRight, s"${generated}")
+    servedAfterOneFailure(image.id, imageAttrs, imf)
+
+    // the speech is streamed: its target is busy until the stream ends
+    val audioAttrs = TypedMap.empty
+    val speech = ext.states.audioModel(audio.id).get.getAudioModelClient().get
+      .textToSpeech(AudioModelClientTextToSpeechInputOptions(input = "hello"), Json.obj("input" -> "hello"), audioAttrs).awaitf(30.seconds)
+    assert(speech.isRight, s"${speech}")
+    val okTarget = ProviderTargets.of(audio).find(_.id == ao.name).get
+    assertEquals(TargetSelection.inFlightOf(audio, okTarget), 1, "the target is busy while its speech streams")
+    val bytes = speech.toOption.get._1.runWith(Sink.fold(org.apache.pekko.util.ByteString.empty)(_ ++ _))(using otoroshi.materializer).awaitf(10.seconds)
+    assertEquals(bytes.utf8String, "fake-audio")
+    await(200.millis)
+    assertEquals(TargetSelection.inFlightOf(audio, okTarget), 0, "the target is free once its speech ended")
+    servedAfterOneFailure(audio.id, audioAttrs, af)
+
+    val videoAttrs = TypedMap.empty
+    val videoResult = ext.states.videoModel(video.id).get.getVideoModelClient().get
+      .generate(VideoModelClientTextToVideoInputOptions(prompt = "a cat"), Json.obj("prompt" -> "a cat"), videoAttrs).awaitf(30.seconds)
+    assert(videoResult.isRight, s"${videoResult}")
+    servedAfterOneFailure(video.id, videoAttrs, vf)
+
+    val ocrAttrs = TypedMap.empty
+    val read = ext.states.ocrModel(ocr.id).get.getOcrModelClient().get
+      .ocr(OcrModelClientInputOptions(url = Some("https://documents.test/1.pdf")), Json.obj(), ocrAttrs).awaitf(30.seconds)
+    assertEquals(read.map(_.text), Right("hello"))
+    servedAfterOneFailure(ocr.id, ocrAttrs, of)
+  }
+
+  test("the states api and the validation know the moderation, image, audio, video and ocr models") {
+    def create(resource: String, json: JsObject): Int = client.forLlmEntity(resource).createRaw(json).awaitf(10.seconds).status
+    val targets = Json.obj("base_url" -> "https://one.test/v1", "targets" -> Json.arr(Json.obj("id" -> "one", "base_url" -> "https://one.test/v1")))
+    val pushed = Json.obj("pushed_state" -> Json.obj("enabled" -> true))
+    Seq(
+      ("moderation-models", "moderation-model", "openai"),
+      ("image-models", "image-model", "openai"),
+      ("audio-models", "audio-model", "openai"),
+      ("video-models", "video-model", "luma"),
+      ("ocr-models", "ocr-model", "mistral"),
+    ).foreach { case (resource, prefix, kind) =>
+      val json = modelJson(prefix, kind, targets) ++ pushed
+      assert(Set(200, 201).contains(create(resource, json)), s"$resource with targets should be accepted")
+      await(1.second)
+      val (pushStatus, push) = api("PUT", s"$resource/${json.select("id").as[String]}/states", Some(Json.obj("states" -> Json.arr(Json.obj("target" -> "one", "status" -> "draining", "ttl" -> 60000)))))
+      assertEquals(pushStatus, 200, s"$resource: ${push}")
+      assertEquals(push.select("accepted").asOpt[Int], Some(1), s"$resource: ${push}")
+      val (readStatus, view) = api("GET", s"$resource/${json.select("id").as[String]}/states")
+      assertEquals(readStatus, 200, s"$resource: ${view}")
+      assertEquals(view.select("targets").as[JsArray].value.head.select("pushed").select("status").asOpt[String], Some("draining"), s"$resource: ${view}")
+    }
+    // the kinds that do not build their client on a base url keep refusing targets
+    assertEquals(create("image-models", modelJson("image-model", "azure-openai", targets ++ Json.obj("resource_name" -> "r", "deployment_id" -> "d"))), 400)
+    assertEquals(create("audio-models", modelJson("audio-model", "ovh-ai-endpoints", targets)), 400)
+    assertEquals(create("ocr-models", modelJson("ocr-model", "mistral", Json.obj("targets" -> Json.arr(Json.obj("id" -> "one", "base_url" -> "not an url"))))), 400)
   }
 }
