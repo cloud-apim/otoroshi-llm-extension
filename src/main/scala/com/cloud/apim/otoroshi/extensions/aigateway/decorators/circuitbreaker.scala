@@ -21,8 +21,16 @@ object CircuitBreakerSettings {
   // call will be refused too, so there is nothing to gain from trying. It stays bounded in time, so a
   // provider is never skipped forever.
   val disabled: CircuitBreakerSettings = CircuitBreakerSettings(enabled = false, consecutiveFailures = 5, cooldownMs = 30000L, openOnQuota = true)
-  def fromProvider(provider: AiProvider): CircuitBreakerSettings = {
-    provider.options.select("circuit_breaker").asOpt[play.api.libs.json.JsObject] match {
+  def fromProvider(provider: AiProvider): CircuitBreakerSettings = fromJson(provider.options.select("circuit_breaker").asOpt[play.api.libs.json.JsObject])
+
+  // the circuits of the targets of a model of another type than text, which has no circuit of its own: its options
+  // are sent to its server, the settings are in `connection.targets_options.circuit_breaker`
+  def fromTargetsOptions(connection: play.api.libs.json.JsObject): CircuitBreakerSettings = {
+    fromJson(connection.select("targets_options").select("circuit_breaker").asOpt[play.api.libs.json.JsObject])
+  }
+
+  def fromJson(json: Option[play.api.libs.json.JsObject]): CircuitBreakerSettings = {
+    json match {
       case None => disabled
       case Some(cb) => CircuitBreakerSettings(
         enabled = cb.select("enabled").asOpt[Boolean].getOrElse(false),

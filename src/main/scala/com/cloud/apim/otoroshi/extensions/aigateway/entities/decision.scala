@@ -1,7 +1,7 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.entities
 
 import com.cloud.apim.otoroshi.extensions.aigateway.DecisionModelClient
-import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{DecisionModelClientDecorators, ModelTarget}
+import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{CircuitBreakerSettings, DecisionModelClientDecorators, ModelTarget}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.*
 import otoroshi.api.*
 import otoroshi.env.Env
@@ -31,10 +31,18 @@ case class DecisionModel(
   // one when empty)
   fallbackRef: Option[String] = None,
   fallbackModel: Option[String] = None,
-) extends EntityLocationSupport {
+  // whether a monitoring tool may push the state of the model and of its targets
+  pushedState: Option[PushedStateSettings] = None,
+) extends EntityLocationSupport with ModelEntity {
   override def internalId: String = id
 
   override def json: JsValue = DecisionModel.format.writes(this)
+
+  lazy val connection: JsObject = config.select("connection").asOpt[JsObject].getOrElse(Json.obj())
+
+  override def modelEntityType: ModelEntityType = ModelEntityTypes.Decision
+
+  override def targetsCircuitBreaker: CircuitBreakerSettings = CircuitBreakerSettings.fromTargetsOptions(connection)
 
   override def theName: String = name
 
@@ -69,7 +77,6 @@ case class DecisionModel(
    * towards one of them, so two models falling back on each other stop after one try each.
    */
   def getDecisionModelClient(visited: Set[String] = Set.empty)(using env: Env): Option[DecisionModelClient] = {
-    val connection = config.select("connection").asOpt[JsObject].getOrElse(Json.obj())
     val options = config.select("options").asOpt[JsObject].getOrElse(Json.obj())
     val baseUrl = connection.select("base_url").orElse(connection.select("base_domain")).asOpt[String].map(_.trim).filter(_.nonEmpty)
     val _token = connection.select("token").asOpt[String].getOrElse("xxx")
@@ -81,9 +88,18 @@ case class DecisionModel(
       _token
     }
     val timeout = connection.select("timeout").asOpt[Long].filter(_ > 0L).map(FiniteDuration(_, TimeUnit.MILLISECONDS))
-    val rawClient = DecisionModel.clientBuilders
-      .get(provider.toLowerCase())
-      .flatMap(_.apply(DecisionModel.ClientContext(this, connection, baseUrl, token, timeout, options, id, env)))
+    val builder = DecisionModel.clientBuilders.get(provider.toLowerCase())
+    // with targets, the raw client picks one of them for each call: the client of a target is the one of the model,
+    // built on the url of the target
+    val rawClient = ProviderTargets.of(this) match {
+      case targets if targets.isEmpty => builder.flatMap(_.apply(DecisionModel.ClientContext(this, connection, baseUrl, token, timeout, options, id, env)))
+      case targets => builder.map { build =>
+        new TargetsDecisionModelClient(new TargetsPool[DecisionModelClient](this, targets, ProviderTargetsOptions.from(connection), TargetsDecisionModelClient.failures, { target =>
+          val targetConnection = ProviderTargets.connectionOf(connection, target)
+          build(DecisionModel.ClientContext(copy(config = config ++ Json.obj("connection" -> targetConnection)), targetConnection, target.baseUrl.some, token, timeout, options, id, env))
+        }))
+      }
+    }
     rawClient.map(c => DecisionModelClientDecorators(this, c, env, visited))
   }
 }
@@ -156,7 +172,7 @@ object DecisionModel {
       "models" -> o.models.json,
       "fallback_ref" -> o.fallbackRef.map(_.json).getOrElse(JsNull).asValue,
       "fallback_model" -> o.fallbackModel.map(_.json).getOrElse(JsNull).asValue,
-    )
+    ) ++ o.pushedState.map(p => Json.obj("pushed_state" -> p.json)).getOrElse(Json.obj())
 
     override def reads(json: JsValue): JsResult[DecisionModel] = Try {
       DecisionModel(
@@ -171,6 +187,7 @@ object DecisionModel {
         models = ModelSettings.format.reads((json \ "models").asOpt[JsObject].getOrElse(Json.obj())).getOrElse(ModelSettings.empty),
         fallbackRef = (json \ "fallback_ref").asOpt[String].map(_.trim).filter(_.nonEmpty),
         fallbackModel = (json \ "fallback_model").asOpt[String].map(_.trim).filter(_.nonEmpty),
+        pushedState = json.select("pushed_state").asOpt[JsObject].flatMap(o => PushedStateSettings.format.reads(o).asOpt),
       )
     } match {
       case Failure(ex) => JsError(ex.getMessage)
@@ -214,7 +231,7 @@ object DecisionModel {
       "decision-model",
       "ai-gateway.extensions.cloud-apim.com",
       ResourceVersion("v1", true, false, true),
-      GenericResourceAccessApiWithState[DecisionModel](
+      GenericResourceAccessApiWithStateAndWriteValidation[DecisionModel](
         format = DecisionModel.format,
         clazz = classOf[DecisionModel],
         keyf = id => datastores.decisionModelsDataStore.key(id),
@@ -242,7 +259,12 @@ object DecisionModel {
         canBulk = true,
         stateAll = () => states.allDecisionModels(),
         stateOne = id => states.decisionModel(id),
-        stateUpdate = values => states.updateDecisionModels(values)
+        stateUpdate = values => states.updateDecisionModels(values),
+        // what the call path reads leniently is refused here: a target without url, a kind that has no base url...
+        writeValidator = (entity, body, _, _, _, _, _) => ProviderTargets.validateWrite(entity, body) match {
+          case Left(error) => Json.obj("error" -> error, "http_status_code" -> 400).leftf
+          case Right(_) => entity.rightf
+        },
       )
     )
   }

@@ -1,7 +1,7 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.entities
 
 import com.cloud.apim.otoroshi.extensions.aigateway.EmbeddingModelClient
-import com.cloud.apim.otoroshi.extensions.aigateway.decorators.EmbeddingModelClientDecorators
+import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{CircuitBreakerSettings, EmbeddingModelClientDecorators}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.*
 import otoroshi.api.*
 import otoroshi.env.Env
@@ -27,9 +27,14 @@ case class EmbeddingModel(
   provider: String,
   config: JsObject,
   models: ModelSettings = ModelSettings.empty,
-) extends EntityLocationSupport {
+  // whether a monitoring tool may push the state of the model and of its targets
+  pushedState: Option[PushedStateSettings] = None,
+) extends EntityLocationSupport with ModelEntity {
   override def internalId: String               = id
   override def json: JsValue                    = EmbeddingModel.format.writes(this)
+  lazy val connection: JsObject                 = config.select("connection").asOpt[JsObject].getOrElse(Json.obj())
+  override def modelEntityType: ModelEntityType = ModelEntityTypes.Embedding
+  override def targetsCircuitBreaker: CircuitBreakerSettings = CircuitBreakerSettings.fromTargetsOptions(connection)
   override def theName: String                  = name
   override def theDescription: String           = description
   override def theTags: Seq[String]             = tags
@@ -42,7 +47,6 @@ case class EmbeddingModel(
   }
 
   def getEmbeddingModelClient()(using env: Env): Option[EmbeddingModelClient] = {
-    val connection = config.select("connection").asOpt[JsObject].getOrElse(Json.obj())
     val options = config.select("options").asOpt[JsObject].getOrElse(Json.obj())
     val baseUrl = connection.select("base_url").orElse(connection.select("base_domain")).asOpt[String]
     val _token = connection.select("token").asOpt[String].getOrElse("xxx")
@@ -54,9 +58,17 @@ case class EmbeddingModel(
       _token
     }
     val timeout = connection.select("timeout").asOpt[Long].map(FiniteDuration(_, TimeUnit.MILLISECONDS))
-    val rawClient = EmbeddingModel.clientBuilders
-      .get(provider.toLowerCase())
-      .flatMap(_.apply(EmbeddingModel.ClientContext(connection, baseUrl, token, timeout, options, id, env)))
+    val builder = EmbeddingModel.clientBuilders.get(provider.toLowerCase())
+    // with targets, the raw client picks one of them for each call: the client of a target is the one of the model,
+    // built on the url of the target
+    val rawClient = ProviderTargets.of(this) match {
+      case targets if targets.isEmpty => builder.flatMap(_.apply(EmbeddingModel.ClientContext(connection, baseUrl, token, timeout, options, id, env)))
+      case targets => builder.map { build =>
+        new TargetsEmbeddingModelClient(new TargetsPool[EmbeddingModelClient](this, targets, ProviderTargetsOptions.from(connection), TargetFailures.anyError, { target =>
+          build(EmbeddingModel.ClientContext(ProviderTargets.connectionOf(connection, target), target.baseUrl.some, token, timeout, options, id, env))
+        }))
+      }
+    }
     rawClient.map(c => EmbeddingModelClientDecorators(this, c, env))
   }
 }
@@ -221,7 +233,7 @@ object EmbeddingModel {
       "provider"         -> o.provider,
       "config"           -> o.config,
       "models"           -> o.models.json
-    )
+    ) ++ o.pushedState.map(p => Json.obj("pushed_state" -> p.json)).getOrElse(Json.obj())
     override def reads(json: JsValue): JsResult[EmbeddingModel] = Try {
       EmbeddingModel(
         location = otoroshi.models.EntityLocation.readFromKey(json),
@@ -232,7 +244,8 @@ object EmbeddingModel {
         tags = (json \ "tags").asOpt[Seq[String]].getOrElse(Seq.empty[String]),
         provider = (json \ "provider").as[String],
         config = (json \ "config").asOpt[JsObject].getOrElse(Json.obj()),
-        models = ModelSettings.format.reads((json \ "models").asOpt[JsObject].getOrElse(Json.obj())).getOrElse(ModelSettings.empty)
+        models = ModelSettings.format.reads((json \ "models").asOpt[JsObject].getOrElse(Json.obj())).getOrElse(ModelSettings.empty),
+        pushedState = json.select("pushed_state").asOpt[JsObject].flatMap(o => PushedStateSettings.format.reads(o).asOpt),
       )
     } match {
       case Failure(ex)    => JsError(ex.getMessage)
@@ -246,7 +259,7 @@ object EmbeddingModel {
       "embedding-model",
       "ai-gateway.extensions.cloud-apim.com",
       ResourceVersion("v1", true, false, true),
-      GenericResourceAccessApiWithState[EmbeddingModel](
+      GenericResourceAccessApiWithStateAndWriteValidation[EmbeddingModel](
         format = EmbeddingModel.format ,
         clazz = classOf[EmbeddingModel],
         keyf = id => datastores.embeddingModelsDataStore.key(id),
@@ -313,7 +326,12 @@ object EmbeddingModel {
         canBulk = true,
         stateAll = () => states.allEmbeddingModels(),
         stateOne = id => states.embeddingModel(id),
-        stateUpdate = values => states.updateEmbeddingModels(values)
+        stateUpdate = values => states.updateEmbeddingModels(values),
+        // what the call path reads leniently is refused here: a target without url, a kind that has no base url...
+        writeValidator = (entity, body, _, _, _, _, _) => ProviderTargets.validateWrite(entity, body) match {
+          case Left(error) => Json.obj("error" -> error, "http_status_code" -> 400).leftf
+          case Right(_) => entity.rightf
+        },
       )
     )
   }

@@ -307,7 +307,7 @@ case class AiProvider(
         builder.flatMap(_.apply(AiProvider.ChatClientContext(this, baseUrl, token, timeout, options, connection, id, env)))
       case targets => builder.map { build =>
         new TargetsChatClient(this, targets, ProviderTargetsOptions.from(connection), { target =>
-          val targetConnection = connection - "targets" - "targets_options" ++ Json.obj("base_url" -> target.baseUrl)
+          val targetConnection = ProviderTargets.connectionOf(connection, target)
           build(AiProvider.ChatClientContext(copy(connection = targetConnection), target.baseUrl.some, token, timeout, options, targetConnection, id, env))
         })
       }

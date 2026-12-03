@@ -1,7 +1,7 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.providers
 
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{CircuitBreakerSettings, FirstTokenTimeout, ModelConstraints, ProviderCircuitBreaker}
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, DecisionModel, EmbeddingModel}
 import com.cloud.apim.otoroshi.extensions.aigateway.{ChatCallKind, ChatClient, ChatPrompt, ChatResponse, ChatResponseChunk, KindBasedChatClient}
 import org.apache.pekko.stream.scaladsl.Source
 import otoroshi.env.Env
@@ -56,7 +56,33 @@ object ModelEntityTypes {
     def find(ext: AiExtension, id: String): Option[ModelEntity] = ext.states.provider(id)
   }
 
-  val all: Seq[ModelEntityType] = Seq(Text)
+  object Embedding extends ModelEntityType {
+    val label: String = "embedding model"
+    val path: String = "embedding-models"
+    // a resource and a deployment (azure), a base domain (ovh), a model run in process
+    private val unsupportedKinds: Set[String] = Set("azure-openai", "ovh-ai-endpoints", "all-minilm-l6-v2")
+    def supportsTargets(kind: String): Boolean = {
+      val k = kind.toLowerCase
+      EmbeddingModel.clientBuilders.contains(k) && !unsupportedKinds.contains(k)
+    }
+    def all(ext: AiExtension): Seq[ModelEntity] = ext.states.allEmbeddingModels()
+    def find(ext: AiExtension, id: String): Option[ModelEntity] = ext.states.embeddingModel(id)
+  }
+
+  object Decision extends ModelEntityType {
+    val label: String = "decision model"
+    val path: String = "decision-models"
+    // an account (cloudflare), a text provider answering the questions
+    private val unsupportedKinds: Set[String] = Set(SystemOneProviders.Cloudflare, SystemOneProviders.LlmEmulation)
+    def supportsTargets(kind: String): Boolean = {
+      val k = kind.toLowerCase
+      DecisionModel.clientBuilders.contains(k) && !unsupportedKinds.contains(k)
+    }
+    def all(ext: AiExtension): Seq[ModelEntity] = ext.states.allDecisionModels()
+    def find(ext: AiExtension, id: String): Option[ModelEntity] = ext.states.decisionModel(id)
+  }
+
+  val all: Seq[ModelEntityType] = Seq(Text, Embedding, Decision)
 
   def allEntities(ext: AiExtension): Seq[ModelEntity] = all.flatMap(_.all(ext))
 
@@ -125,6 +151,11 @@ object ProviderTargets {
 
   def read(kind: String, connection: JsObject): Seq[ProviderTarget] = read(ModelEntityTypes.Text, kind, connection)
 
+  // the connection the client of a target is built on: the one of its entity, on the url of the target
+  def connectionOf(connection: JsObject, target: ProviderTarget): JsObject = {
+    connection - "targets" - "targets_options" ++ Json.obj("base_url" -> target.baseUrl)
+  }
+
   /**
    * The targets of a connection: its `targets` list, or else the urls of a `base_url` holding commas, each one a
    * target of weight 1 named by its url. A `base_url` without a comma is one url, as it always was.
@@ -148,6 +179,12 @@ object ProviderTargets {
   private def absoluteHttpUrl(url: String): Boolean = Try(new java.net.URI(url)).toOption.exists { uri =>
     uri.isAbsolute && Option(uri.getScheme).exists(s => s == "http" || s == "https") && Option(uri.getHost).exists(_.nonEmpty)
   }
+
+  /** the write validator of a model entity: its targets, and the `pushed_state` of the json written */
+  def validateWrite(model: ModelEntity, body: JsValue): Either[String, Unit] = for {
+    _ <- validate(model)
+    _ <- PushedStateSettings.validateJson(body)
+  } yield ()
 
   /** what is refused when a model entity is written: everything the call path would otherwise read leniently */
   def validate(model: ModelEntity): Either[String, Unit] = {
@@ -212,6 +249,9 @@ object ProviderTargetAttempts {
   def of(attrs: TypedMap, providerId: String): Option[JsObject] = attrs.get(Key).flatMap(m => Option(m.get(providerId)))
 
   def clear(attrs: TypedMap, providerId: String): Unit = attrs.get(Key).foreach(_.remove(providerId))
+
+  // what the audit event of a model of another type than text gets: nothing when it has no targets
+  def auditOf(attrs: TypedMap, modelId: String): JsObject = of(attrs, modelId).map(t => Json.obj("provider_target" -> t)).getOrElse(Json.obj())
 }
 
 /** Which target serves a call: every read here is in memory, nothing goes to the datastore on the path of a call. */
@@ -343,6 +383,26 @@ trait TargetFailures {
   def noTargetAvailable(model: ModelEntity): JsValue
 }
 
+object TargetFailures {
+
+  def noTargetAvailable(model: ModelEntity): JsObject = Json.obj(
+    "error" -> Json.obj(
+      "type" -> "no_target_available",
+      "code" -> "no_target_available",
+      "message" -> s"no target of ${model.modelEntityType.label} '${model.name}' is available",
+    ),
+    "status" -> 503,
+  )
+
+  def isNoTargetAvailable(err: JsValue): Boolean = err.select("error").select("code").asOpt[String].contains("no_target_available")
+
+  // the rule of the fallback of a text provider: any error but a model the entity refuses
+  val anyError: TargetFailures = new TargetFailures {
+    def moveOn(err: JsValue): Boolean = !ModelConstraints.isDenied(err)
+    def noTargetAvailable(model: ModelEntity): JsValue = TargetFailures.noTargetAvailable(model)
+  }
+}
+
 /**
  * The targets of a model entity and a client for each. It picks a target for each call among those it can use, calls
  * the client built for it, and tries another one when it fails, up to `max_attempts` targets. Each type of model
@@ -441,22 +501,12 @@ class TargetsPool[C](
 
 object TargetsChatClient {
 
-  def noTargetAvailable(provider: ModelEntity): JsObject = Json.obj(
-    "error" -> Json.obj(
-      "type" -> "no_target_available",
-      "code" -> "no_target_available",
-      "message" -> s"no target of provider '${provider.name}' is available",
-    ),
-    "status" -> 503,
-  )
+  def noTargetAvailable(provider: AiProvider): JsObject = TargetFailures.noTargetAvailable(provider)
 
-  def isNoTargetAvailable(err: JsValue): Boolean = err.select("error").select("code").asOpt[String].contains("no_target_available")
+  def isNoTargetAvailable(err: JsValue): Boolean = TargetFailures.isNoTargetAvailable(err)
 
   // the rule of the fallback of a provider: any error but a model the provider refuses
-  val failures: TargetFailures = new TargetFailures {
-    def moveOn(err: JsValue): Boolean = !ModelConstraints.isDenied(err)
-    def noTargetAvailable(model: ModelEntity): JsValue = TargetsChatClient.noTargetAvailable(model)
-  }
+  val failures: TargetFailures = TargetFailures.anyError
 }
 
 /** The raw client of a provider with targets: its calls go through the targets pool of the provider. */

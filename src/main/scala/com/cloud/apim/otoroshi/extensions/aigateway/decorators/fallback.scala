@@ -200,10 +200,16 @@ class DecisionModelClientWithFallback(originalModel: DecisionModel, val decision
       }
     }
 
-    decisionModelClient.decide(opts, rawBody, attrs).transformWith {
-      case Success(Left(err)) if DecisionErrors.retryable(err) => callFallback(err.leftf)
-      case Success(result) => result.vfuture
-      case Failure(exception) => callFallback(Future.failed(exception))
+    // a model whose pushed state says it takes no more calls is skipped, like a provider whose circuit is open. No
+    // target left is a 503, which the fallback takes over as well
+    if (!ProviderStates.providerAccepts(originalModel, System.currentTimeMillis())) {
+      callFallback(DecisionErrors.gateway(503, "model_unavailable", s"decision model '${originalModel.name}' is not available").leftf)
+    } else {
+      decisionModelClient.decide(opts, rawBody, attrs).transformWith {
+        case Success(Left(err)) if DecisionErrors.retryable(err) => callFallback(err.leftf)
+        case Success(result) => result.vfuture
+        case Failure(exception) => callFallback(Future.failed(exception))
+      }
     }
   }
 }

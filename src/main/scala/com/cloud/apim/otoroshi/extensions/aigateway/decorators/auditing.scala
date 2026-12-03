@@ -328,7 +328,7 @@ class EmbeddingModelClientWithAuditing(originalModel: EmbeddingModel, val embedd
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Left(err)) => {
@@ -344,7 +344,7 @@ class EmbeddingModelClientWithAuditing(originalModel: EmbeddingModel, val embedd
               "input_body" -> rawBody,
               "output" -> JsNull,
               "provider_details" -> originalModel.redactedJson
-            )
+            ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
           }.toAnalytics()
         }
         case Success(Right(resp)) => {
@@ -388,7 +388,7 @@ class EmbeddingModelClientWithAuditing(originalModel: EmbeddingModel, val embedd
                 "impacts" -> impacts.map(_.json(ext.llmImpactsSettings.embedDescriptionInJson)).getOrElse(JsNull).asValue,
                 "costs" -> costs.map(_.json).getOrElse(JsNull).asValue,
                 "budgets" -> budgetIds.json
-              )
+              ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
             }.toAnalytics()
           }
         }
@@ -1002,7 +1002,7 @@ class DecisionModelClientWithAuditing(originalModel: DecisionModel, val decision
           "input_body" -> inputBody,
           "output" -> JsNull,
           "provider_details" -> originalModel.redactedJson
-        )
+        ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
       }.toAnalytics()
     }
     AiBudgetsDataStore.handleWithinBudget(attrs)(
@@ -1050,7 +1050,7 @@ class DecisionModelClientWithAuditing(originalModel: DecisionModel, val decision
                 "impacts" -> impacts.map(_.json(ext.llmImpactsSettings.embedDescriptionInJson)).getOrElse(JsNull).asValue,
                 "costs" -> costs.map(_.json).getOrElse(JsNull).asValue,
                 "budgets" -> budgetIds.json
-              )
+              ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
             }.toAnalytics()
           }
         }
