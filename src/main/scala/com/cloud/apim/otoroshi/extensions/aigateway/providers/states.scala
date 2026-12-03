@@ -1,7 +1,6 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.providers
 
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.ProviderCircuitBreaker
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
 import org.apache.pekko.actor.Cancellable
 import org.apache.pekko.stream.Materializer
 import org.apache.pekko.stream.scaladsl.Source
@@ -39,7 +38,7 @@ object TargetStatus {
   def fromName(name: String): Option[TargetStatus] = all.find(_.name == name.trim.toLowerCase)
 }
 
-/** `pushed_state` of a provider: whether a monitoring tool may push the state of its targets, or its own. */
+/** `pushed_state` of a model entity: whether a monitoring tool may push the state of its targets, or its own. */
 final case class PushedStateSettings(enabled: Boolean = false, staleAs: TargetStatus = TargetStatus.Available, maxTtl: Long = PushedStateSettings.defaultMaxTtl) {
   def json: JsValue = PushedStateSettings.format.writes(this)
 }
@@ -74,7 +73,7 @@ object PushedStateSettings {
   }
 }
 
-/** A state pushed for a provider (`target` empty) or one of its targets, until `expiresAt` on the local clock. */
+/** A state pushed for a model entity (`target` empty) or one of its targets, until `expiresAt` on the local clock. */
 final case class PushedState(
   providerId: String,
   target: Option[String],
@@ -164,26 +163,26 @@ object ProviderStates {
 
   /**
    * The status the selection goes by: the one pushed while it holds, `stale_as` once it expired or before any push.
-   * On a provider with targets, the targets are what is watched: no state for the whole provider means it takes
-   * calls, otherwise a tool pushing the state of its targets only would leave it `down` with `stale_as: down`.
+   * On an entity with targets, the targets are what is watched: no state for the whole entity means it takes calls,
+   * otherwise a tool pushing the state of its targets only would leave it `down` with `stale_as: down`.
    */
-  def statusOf(provider: AiProvider, target: Option[String], now: Long): TargetStatus = provider.pushedState.filter(_.enabled) match {
+  def statusOf(model: ModelEntity, target: Option[String], now: Long): TargetStatus = model.pushedState.filter(_.enabled) match {
     case None => TargetStatus.Available
-    case Some(settings) => get(provider.id, target, now).map(_.status).getOrElse {
-      if (target.isEmpty && ProviderTargets.has(provider)) TargetStatus.Available else settings.staleAs
+    case Some(settings) => get(model.id, target, now).map(_.status).getOrElse {
+      if (target.isEmpty && ProviderTargets.has(model)) TargetStatus.Available else settings.staleAs
     }
   }
 
-  /** the state of a whole provider, as the fallback and the load balancer read it */
-  def providerAccepts(provider: AiProvider, now: Long): Boolean = statusOf(provider, None, now) match {
+  /** the state of a whole entity, as the fallbacks and the load balancer read it */
+  def providerAccepts(model: ModelEntity, now: Long): Boolean = statusOf(model, None, now) match {
     case TargetStatus.Available => true
-    case TargetStatus.Saturated => ProviderTargetsOptions.from(provider.connection).trySaturated
+    case TargetStatus.Saturated => ProviderTargetsOptions.from(model.connection).trySaturated
     case _ => false
   }
 
-  /** whether a provider is worth a call: the provider accepts it and, with targets, one of them is usable */
-  def selectable(provider: AiProvider, now: Long): Boolean = {
-    providerAccepts(provider, now) && (!ProviderTargets.has(provider) || TargetSelection.anyUsable(provider, now))
+  /** whether an entity is worth a call: it accepts it and, with targets, one of them is usable */
+  def selectable(model: ModelEntity, now: Long): Boolean = {
+    providerAccepts(model, now) && (!ProviderTargets.has(model) || TargetSelection.anyUsable(model, now))
   }
 }
 
@@ -209,12 +208,12 @@ object ProviderStatesStore {
     env.datastores.rawDataStore.del(targets.map(t => key(providerId, t)))
   }
 
-  // the keys the states of a provider can be at: one per declared target and one for the provider. No scan of the keys
-  def slots(provider: AiProvider): Seq[Option[String]] = None +: ProviderTargets.of(provider).map(t => Some(t.id))
+  // the keys the states of an entity can be at: one per declared target and one for the entity. No scan of the keys
+  def slots(model: ModelEntity): Seq[Option[String]] = None +: ProviderTargets.of(model).map(t => Some(t.id))
 
-  /** the states stored for the providers that accept them, with what is left of their ttl */
-  def readAll(providers: Seq[AiProvider])(using ec: ExecutionContext, env: Env): Future[Seq[PushedState]] = {
-    val keys = providers.flatMap(p => slots(p).map(t => key(p.id, t)))
+  /** the states stored for the entities that accept them, with what is left of their ttl */
+  def readAll(models: Seq[ModelEntity])(using ec: ExecutionContext, env: Env): Future[Seq[PushedState]] = {
+    val keys = models.flatMap(p => slots(p).map(t => key(p.id, t)))
     if (keys.isEmpty) Seq.empty.vfuture
     else env.datastores.rawDataStore.mget(keys).flatMap { values =>
       val found = keys.zip(values).collect { case (k, Some(v)) => (k, v) }
@@ -256,7 +255,7 @@ object ProviderStatesAgent {
   def refresh(env: Env, ext: AiExtension): Future[Unit] = {
     given ev: Env = env
     given ec: ExecutionContext = env.otoroshiExecutionContext
-    val providers = ext.states.allProviders().filter(_.pushedState.exists(_.enabled))
+    val providers = ModelEntityTypes.allEntities(ext).filter(_.pushedState.exists(_.enabled))
     val startedAt = System.currentTimeMillis()
     if (providers.isEmpty) {
       ProviderStates.clear()
@@ -313,9 +312,9 @@ final case class ProviderStatesApiRequest(req: RequestHeader, apikey: ApiKey) ex
 }
 
 /**
- * The admin api a monitoring tool pushes the state of the targets of a provider with. A push changes the state of
- * declared targets and nothing else: no url, no weight, no token. Whoever could push an url would receive the
- * prompts and the token of the provider.
+ * The admin api a monitoring tool pushes the state of the targets of a model entity with, whatever its type. A push
+ * changes the state of declared targets and nothing else: no url, no weight, no token. Whoever could push an url
+ * would receive the prompts and the token of the entity.
  */
 class ProviderStatesApi(env: Env, ext: AiExtension) {
 
@@ -338,21 +337,27 @@ class ProviderStatesApi(env: Env, ext: AiExtension) {
     call.user.flatMap(_.select("email").asOpt[String]).orElse(Option(call.apikey.clientName).filter(_.nonEmpty)).orElse(Some(call.apikey.clientId))
   }
 
-  // a provider the caller cannot write does not exist for a push: nothing says whether it does
-  private def writable(providerId: String, call: ProviderStatesApiRequest): Option[AiProvider] = {
-    ext.states.provider(providerId).filter(p => call.canUserWriteJson(p.json))
+  // an entity the caller cannot write does not exist for a push: nothing says whether it does. Without a type, the
+  // id is looked for among the entities of every type
+  private def writable(id: String, modelType: Option[ModelEntityType], call: ProviderStatesApiRequest): Option[ModelEntity] = {
+    find(id, modelType).filter(p => call.canUserWriteJson(p.json))
   }
 
-  private def readable(providerId: String, call: ProviderStatesApiRequest): Option[AiProvider] = {
-    ext.states.provider(providerId).filter(p => call.canUserReadJson(p.json))
+  private def readable(id: String, modelType: ModelEntityType, call: ProviderStatesApiRequest): Option[ModelEntity] = {
+    find(id, Some(modelType)).filter(p => call.canUserReadJson(p.json))
   }
 
-  /** checks one element of a push, in the context of its provider */
-  private def accept(item: JsValue, providerOf: Option[String] => Either[String, AiProvider], call: ProviderStatesApiRequest): Either[String, (AiProvider, PushedState, Long)] = {
+  private def find(id: String, modelType: Option[ModelEntityType]): Option[ModelEntity] = modelType match {
+    case Some(t) => t.find(ext, id)
+    case None => ModelEntityTypes.find(ext, id)
+  }
+
+  /** checks one element of a push, in the context of its entity */
+  private def accept(item: JsValue, providerOf: Option[String] => Either[String, ModelEntity], call: ProviderStatesApiRequest): Either[String, (ModelEntity, PushedState, Long)] = {
     for {
       obj <- item.asOpt[JsObject].toRight("a state must be an object")
       provider <- providerOf(obj.select("provider").asOpt[String])
-      settings <- provider.pushedState.filter(_.enabled).toRight("pushed state is not enabled on this provider")
+      settings <- provider.pushedState.filter(_.enabled).toRight(s"pushed state is not enabled on this ${provider.modelEntityType.label}")
       target <- obj.select("target").asOpt[JsValue] match {
         case None | Some(JsNull) => Right(None)
         case Some(JsString(id)) if ProviderTargets.of(provider).exists(_.id == id) => Right(Some(id))
@@ -380,7 +385,7 @@ class ProviderStatesApi(env: Env, ext: AiExtension) {
     }
   }
 
-  private def push(items: Seq[JsValue], providerOf: Option[String] => Either[String, AiProvider], call: ProviderStatesApiRequest): Future[Result] = {
+  private def push(items: Seq[JsValue], providerOf: Option[String] => Either[String, ModelEntity], call: ProviderStatesApiRequest): Future[Result] = {
     val results = items.zipWithIndex.map { case (item, index) => (index, accept(item, providerOf, call)) }
     val accepted = results.collect { case (_, Right(v)) => v }
     val rejected = results.collect { case (index, Left(error)) => Json.obj("index" -> index, "error" -> error) }
@@ -405,12 +410,12 @@ class ProviderStatesApi(env: Env, ext: AiExtension) {
     }
   }
 
-  def handlePushOne(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] = {
+  def handlePushOne(modelType: ModelEntityType)(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] = {
     val call = ProviderStatesApiRequest(req, apikey)
     val providerId = ctx.named("id").getOrElse("--")
     readBody(body).flatMap {
       case Some(json) if json.select("states").asOpt[JsArray].isDefined =>
-        writable(providerId, call) match {
+        writable(providerId, Some(modelType), call) match {
           case None => Results.Forbidden(Json.obj("error" -> "forbidden")).vfuture
           case Some(provider) => push(json.select("states").as[JsArray].value.toSeq, _ => Right(provider), call)
         }
@@ -424,25 +429,25 @@ class ProviderStatesApi(env: Env, ext: AiExtension) {
       case Some(json) if json.select("states").asOpt[JsArray].isDefined =>
         push(json.select("states").as[JsArray].value.toSeq, {
           case None => Left("provider is missing")
-          case Some(id) => writable(id, call).toRight("forbidden")
+          case Some(id) => writable(id, None, call).toRight("forbidden")
         }, call)
       case _ => Results.BadRequest(Json.obj("error" -> "the body must be a json object with a 'states' array")).vfuture
     }
   }
 
-  def handleRead(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] = {
+  def handleRead(modelType: ModelEntityType)(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] = {
     val call = ProviderStatesApiRequest(req, apikey)
-    readable(ctx.named("id").getOrElse("--"), call) match {
-      case None => Results.NotFound(Json.obj("error" -> "provider not found")).vfuture
+    readable(ctx.named("id").getOrElse("--"), modelType, call) match {
+      case None => Results.NotFound(Json.obj("error" -> s"${modelType.label} not found")).vfuture
       case Some(provider) => Results.Ok(view(provider, System.currentTimeMillis())).vfuture
     }
   }
 
-  def handleDelete(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] = {
+  def handleDelete(modelType: ModelEntityType)(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] = {
     val call = ProviderStatesApiRequest(req, apikey)
     val providerId = ctx.named("id").getOrElse("--")
-    readable(providerId, call) match {
-      case None => Results.NotFound(Json.obj("error" -> "provider not found")).vfuture
+    readable(providerId, modelType, call) match {
+      case None => Results.NotFound(Json.obj("error" -> s"${modelType.label} not found")).vfuture
       case Some(provider) if !call.canUserWriteJson(provider.json) => Results.Forbidden(Json.obj("error" -> "forbidden")).vfuture
       case Some(provider) =>
         val slots = req.getQueryString("target") match {
@@ -455,7 +460,7 @@ class ProviderStatesApi(env: Env, ext: AiExtension) {
   }
 
   // what decides the selection on the node that answers
-  def view(provider: AiProvider, now: Long): JsObject = {
+  def view(provider: ModelEntity, now: Long): JsObject = {
     val settings = provider.pushedState.filter(_.enabled)
     def pushed(target: Option[String]): JsValue = settings match {
       case None => JsNull
@@ -489,10 +494,14 @@ class ProviderStatesApi(env: Env, ext: AiExtension) {
 
   def routes: Seq[AdminExtensionAdminApiRoute] = {
     val base = "/api/extensions/cloud-apim/extensions/ai-extension"
-    Seq(
-      AdminExtensionAdminApiRoute(method = "PUT", path = s"$base/providers/:id/states", wantsBody = true, handle = handlePushOne),
-      AdminExtensionAdminApiRoute(method = "GET", path = s"$base/providers/:id/states", wantsBody = false, handle = handleRead),
-      AdminExtensionAdminApiRoute(method = "DELETE", path = s"$base/providers/:id/states", wantsBody = false, handle = handleDelete),
+    // one set of routes per type of model (`providers/:id/states`, ...), and one push for entities of any type
+    ModelEntityTypes.all.flatMap { modelType =>
+      Seq(
+        AdminExtensionAdminApiRoute(method = "PUT", path = s"$base/${modelType.path}/:id/states", wantsBody = true, handle = handlePushOne(modelType)),
+        AdminExtensionAdminApiRoute(method = "GET", path = s"$base/${modelType.path}/:id/states", wantsBody = false, handle = handleRead(modelType)),
+        AdminExtensionAdminApiRoute(method = "DELETE", path = s"$base/${modelType.path}/:id/states", wantsBody = false, handle = handleDelete(modelType)),
+      )
+    } ++ Seq(
       AdminExtensionAdminApiRoute(method = "PUT", path = s"$base/providers-states", wantsBody = true, handle = handlePushMany),
       AdminExtensionAdminApiRoute(method = "GET", path = ProviderStatesAgent.clusterPath, wantsBody = false, handle = handleCluster),
     )

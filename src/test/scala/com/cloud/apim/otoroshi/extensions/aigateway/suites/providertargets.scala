@@ -1,7 +1,8 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
-import com.cloud.apim.otoroshi.extensions.aigateway.providers.{ProviderTargetAttempts, ProviderTargets, TargetsChatClient}
+import com.cloud.apim.otoroshi.extensions.aigateway.decorators.CircuitBreakerSettings
+import com.cloud.apim.otoroshi.extensions.aigateway.providers.{ModelEntity, ModelEntityType, ProviderTargetAttempts, ProviderTargets, ProviderTargetsOptions, PushedStateSettings, TargetFailures, TargetsChatClient, TargetsPool}
 import com.cloud.apim.otoroshi.extensions.aigateway.{ChatMessage, ChatPrompt, LlmExtensionOneOtoroshiServerPerSuite}
 import org.apache.pekko.stream.scaladsl.Sink
 import otoroshi.env.Env
@@ -221,5 +222,61 @@ class ProviderTargetsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     )
     val invalid = client.forLlmEntity("providers").createRaw(bad).awaitf(10.seconds)
     assertEquals(invalid.status, 400, invalid.state)
+  }
+
+  // a model of a type of its own: the pool knows nothing of chat, each type brings its calls and the rule of its errors
+  case class TestModel(id: String, connection: JsObject) extends ModelEntity {
+    val name: String = "a test model"
+    val provider: String = "test"
+    val json: JsValue = Json.obj("id" -> id)
+    val pushedState: Option[PushedStateSettings] = None
+    val modelEntityType: ModelEntityType = new ModelEntityType {
+      val label: String = "test model"
+      val path: String = "test-models"
+      def supportsTargets(kind: String): Boolean = true
+      def all(ext: AiExtension): Seq[ModelEntity] = Seq.empty
+      def find(ext: AiExtension, id: String): Option[ModelEntity] = None
+    }
+    val targetsCircuitBreaker: CircuitBreakerSettings = CircuitBreakerSettings.disabled
+  }
+
+  test("the targets pool serves a model of any type, with the rule of its type for the errors") {
+    given env: Env = otoroshi.env
+    given ec: scala.concurrent.ExecutionContext = otoroshi.executionContext
+    // a refused request would be refused by every copy: it is not tried elsewhere
+    val failures = new TargetFailures {
+      def moveOn(err: JsValue): Boolean = !err.select("refused").asOpt[Boolean].contains(true)
+      def noTargetAvailable(model: ModelEntity): JsValue = Json.obj("none_for" -> model.id)
+    }
+    def model(weights: Int*): TestModel = TestModel(s"test-model_${UUID.randomUUID()}", Json.obj("targets" -> JsArray(
+      weights.zipWithIndex.map { case (w, i) => Json.obj("id" -> s"t$i", "base_url" -> s"http://t$i.test", "weight" -> w) }
+    )))
+    def run(m: TestModel)(answer: String => Either[JsValue, String]): (Either[JsValue, String], Seq[String], Option[JsObject]) = {
+      val pool = new TargetsPool[String](m, ProviderTargets.of(m), ProviderTargetsOptions.from(m.connection), failures, t => Some(t.id))
+      val tried = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val attrs = TypedMap.empty
+      val result = pool.call[String](attrs) { c =>
+        tried.add(c)
+        answer(c).vfuture
+      }.awaitf(5.seconds)
+      (result, tried.toArray.toSeq.map(_.toString), ProviderTargetAttempts.of(attrs, m.id))
+    }
+
+    val twoTargets = model(1, 1)
+    assertEquals(ProviderTargets.of(twoTargets).map(_.id), Seq("t0", "t1"))
+    val (served, tried, audited) = run(twoTargets)(c => if (c == "t0") Left(Json.obj("error" -> "down")) else Right(c))
+    assertEquals(served, Right("t1"), "a target that fails leaves the call to the next one")
+    assertEquals(tried, Seq("t0", "t1"))
+    assertEquals(audited.flatMap(_.select("id").asOpt[String]), Some("t1"))
+    assertEquals(audited.flatMap(_.select("attempts").asOpt[Int]), Some(2))
+
+    val (refused, triedOnce, _) = run(model(1, 1))(_ => Left(Json.obj("refused" -> true)))
+    assertEquals(refused, Left(Json.obj("refused" -> true)))
+    assertEquals(triedOnce, Seq("t0"), "an error the rule of the type keeps is not tried on another target")
+
+    val outOfRotation = model(0, 0)
+    val (none, triedNone, _) = run(outOfRotation)(c => Right(c))
+    assertEquals(none, Left(Json.obj("none_for" -> outOfRotation.id)), "no usable target: the error of the type")
+    assertEquals(triedNone, Seq.empty)
   }
 }

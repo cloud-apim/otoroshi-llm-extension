@@ -1,7 +1,7 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.entities
 
 import com.cloud.apim.otoroshi.extensions.aigateway.ChatClient
-import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{ChatClientDecorators, Guardrails, LoadBalancerChatClient, OtoroshiRouterChatClient}
+import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{ChatClientDecorators, CircuitBreakerSettings, Guardrails, LoadBalancerChatClient, OtoroshiRouterChatClient}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.*
 import otoroshi.api.{GenericResourceAccessApiWithStateAndWriteValidation, Resource, ResourceVersion}
 import otoroshi.env.Env
@@ -250,9 +250,11 @@ case class AiProvider(
                        healthcheck: ProviderHealthcheck = ProviderHealthcheck.disabled,
                        // whether a monitoring tool may push the state of the provider and of its targets
                        pushedState: Option[PushedStateSettings] = None,
-                     ) extends EntityLocationSupport {
+                     ) extends EntityLocationSupport with ModelEntity {
   override def internalId: String               = id
   override def json: JsValue                    = AiProvider.format.writes(this)
+  override def modelEntityType: ModelEntityType = ModelEntityTypes.Text
+  override def targetsCircuitBreaker: CircuitBreakerSettings = CircuitBreakerSettings.fromProvider(this)
   override def theName: String                  = name
   override def theDescription: String           = description
   override def theTags: Seq[String]             = tags
