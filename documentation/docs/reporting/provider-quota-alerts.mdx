@@ -78,23 +78,37 @@ Finding out that an account is empty when the first user call fails is finding o
 probed on a slow schedule with a **one token inference call**, so the credit problem is detected — and alerted —
 before any user traffic hits it.
 
+Embedding, moderation and decision models get the same probe, at the same small cost: the embedding of one word, the
+moderation of one word, a yes / no question on a one word state.
+
 It has to be a real inference call: listing models answers `200` on an account at zero, so it would report a
 healthy provider right up to the outage.
 
 | Parameter | Default | Description |
 |---|---|---|
-| `healthcheck.enabled` | `false` | Opt-in, per provider |
+| `healthcheck.enabled` | `false` | Opt-in, per provider or model |
 | `healthcheck.every` | `300000` | Interval in millis, floored to one minute |
-| `healthcheck.max_tokens` | `1` | Keep it at 1 unless the provider refuses such a small value |
-| `healthcheck.prompt` | `"ping"` | What to send |
-| `healthcheck.model` | default model of the provider | The model the probe calls: a cheap one is enough to know the account still has credit |
+| `healthcheck.max_tokens` | `1` | Text providers only: keep it at 1 unless the provider refuses such a small value |
+| `healthcheck.prompt` | `"ping"` | What to send: the prompt, the word to embed or to moderate, the state of the decision |
+| `healthcheck.model` | default model | The model the probe calls: a cheap one is enough to know the account still has credit |
+
+```js
+{
+  "id": "embedding-model_openai",
+  "provider": "openai",
+  "config": { "connection": { "token": "..." }, "options": { "model": "text-embedding-3-large" } },
+  "healthcheck": { "enabled": true, "every": 300000, "model": "text-embedding-3-small" }
+}
+```
+
+A model spread over several [targets](/docs/llm-gateway/provider-targets) gets one probe per target: their quotas are
+per server.
 
 The probe runs outside the decorators: no guardrail, no budget consumption, no audit noise — and above all no
 cache, since a cached answer would report a healthy provider while the account is empty.
 
-Two things to keep in mind: the probe costs a fraction of a cent per run but it is not free, and there is no
-cheap equivalent for image or video providers, where a single call costs cents to dollars. It is meant for
-text providers.
+The probe costs a fraction of a cent per run, and nothing at all on a server you host. A decision model answered by
+a text provider is checked through the health check of that provider.
 
 ## A provider with no credit stops advertising its models
 

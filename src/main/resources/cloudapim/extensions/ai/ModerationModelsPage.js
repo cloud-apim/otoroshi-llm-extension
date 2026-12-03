@@ -174,9 +174,9 @@ class ModerationModelsPage extends Component {
                     }
                 },
                 itemName: "Moderation Models",
-                // the targets of its connection and its pushed state, as for every type of model
-                formSchema: { ...this.formSchema, ...modelTargetsFormSchema('moderation-models', 'moderation model') },
-                formFlow: (state) => withModelTargetsFlow(this.formFlow, state, 'moderation-models'),
+                // the targets of its connection and its pushed state, as for every type of model, and its health check
+                formSchema: { ...this.formSchema, ...modelTargetsFormSchema('moderation-models', 'moderation model'), ...modelHealthcheckSchema('the moderation of one word') },
+                formFlow: (state) => withModelHealthcheckFlow(withModelTargetsFlow(this.formFlow, state, 'moderation-models'), state),
                 columns: this.columns,
                 stayAfterSave: true,
                 fetchItems: (paginationState) => this.client.findAll(),

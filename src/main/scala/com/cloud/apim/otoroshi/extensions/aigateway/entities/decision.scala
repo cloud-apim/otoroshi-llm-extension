@@ -33,6 +33,8 @@ case class DecisionModel(
   fallbackModel: Option[String] = None,
   // whether a monitoring tool may push the state of the model and of its targets
   pushedState: Option[PushedStateSettings] = None,
+  // a probe on a slow schedule, to find out an account has no credit left before the users do
+  healthcheck: Option[ProviderHealthcheck] = None,
 ) extends EntityLocationSupport with ModelEntity {
   override def internalId: String = id
 
@@ -43,6 +45,7 @@ case class DecisionModel(
   override def modelEntityType: ModelEntityType = ModelEntityTypes.Decision
 
   override def targetsCircuitBreaker: CircuitBreakerSettings = CircuitBreakerSettings.fromTargetsOptions(connection)
+  def healthcheckSettings: ProviderHealthcheck = healthcheck.getOrElse(ProviderHealthcheck.disabled)
 
   override def theName: String = name
 
@@ -77,6 +80,11 @@ case class DecisionModel(
    * towards one of them, so two models falling back on each other stop after one try each.
    */
   def getDecisionModelClient(visited: Set[String] = Set.empty)(using env: Env): Option[DecisionModelClient] = {
+    getRawDecisionModelClient().map(c => DecisionModelClientDecorators(this, c, env, visited))
+  }
+
+  /** the client of the model without any decorator: what the health check probes, outside budgets, audit and caches */
+  def getRawDecisionModelClient()(using env: Env): Option[DecisionModelClient] = {
     val options = config.select("options").asOpt[JsObject].getOrElse(Json.obj())
     val baseUrl = connection.select("base_url").orElse(connection.select("base_domain")).asOpt[String].map(_.trim).filter(_.nonEmpty)
     val _token = connection.select("token").asOpt[String].getOrElse("xxx")
@@ -100,7 +108,7 @@ case class DecisionModel(
         }))
       }
     }
-    rawClient.map(c => DecisionModelClientDecorators(this, c, env, visited))
+    rawClient
   }
 }
 
@@ -172,7 +180,8 @@ object DecisionModel {
       "models" -> o.models.json,
       "fallback_ref" -> o.fallbackRef.map(_.json).getOrElse(JsNull).asValue,
       "fallback_model" -> o.fallbackModel.map(_.json).getOrElse(JsNull).asValue,
-    ) ++ o.pushedState.map(p => Json.obj("pushed_state" -> p.json)).getOrElse(Json.obj())
+    ) ++ o.pushedState.map(p => Json.obj("pushed_state" -> p.json)).getOrElse(Json.obj()) ++
+      o.healthcheck.map(h => Json.obj("healthcheck" -> h.json)).getOrElse(Json.obj())
 
     override def reads(json: JsValue): JsResult[DecisionModel] = Try {
       DecisionModel(
@@ -188,6 +197,7 @@ object DecisionModel {
         fallbackRef = (json \ "fallback_ref").asOpt[String].map(_.trim).filter(_.nonEmpty),
         fallbackModel = (json \ "fallback_model").asOpt[String].map(_.trim).filter(_.nonEmpty),
         pushedState = json.select("pushed_state").asOpt[JsObject].flatMap(o => PushedStateSettings.format.reads(o).asOpt),
+        healthcheck = json.select("healthcheck").asOpt[JsObject].flatMap(o => ProviderHealthcheck.format.reads(o).asOpt),
       )
     } match {
       case Failure(ex) => JsError(ex.getMessage)

@@ -299,3 +299,43 @@ function withModelTargetsFlow(flow, state, path) {
   }
   return out;
 }
+
+// The health check of an embedding, moderation or decision model: a probe that costs next to nothing (`probe` says
+// what it sends), on a slow schedule, to find out an account has no credit left before the users do
+function modelHealthcheckSchema(probe) {
+  return {
+    'healthcheck.enabled': {
+      type: 'bool',
+      props: {
+        label: 'Credit healthcheck',
+        help: `periodically send ${probe} to check the account still has credit, before your users find out. Each target is probed on its own`,
+      },
+    },
+    'healthcheck.every': {
+      type: NumberWithDefaultInput,
+      props: { label: 'Healthcheck every', suffix: 'millis', defaultNumber: 300000, help: 'one minute minimum (5 minutes by default)' },
+    },
+    'healthcheck.prompt': {
+      type: 'string',
+      props: { label: 'Healthcheck input', placeholder: 'ping', help: 'what the probe sends' },
+    },
+    'healthcheck.model': {
+      type: 'string',
+      props: { label: 'Healthcheck model', placeholder: 'Default model of the model entity', help: 'the model the probe calls, its default model when empty' },
+    },
+  };
+}
+
+// adds the health check section to the form flow of a model, once its kind is chosen and is not one of `skippedKinds`
+function withModelHealthcheckFlow(flow, state, skippedKinds) {
+  const out = (flow || []).filter(i => !!i);
+  if (!state || !state.provider || (skippedKinds || []).indexOf(state.provider) > -1) return out;
+  out.push('>>>Healthcheck');
+  out.push('healthcheck.enabled');
+  if ((state.healthcheck || {}).enabled) {
+    out.push('healthcheck.every');
+    out.push('healthcheck.prompt');
+    out.push('healthcheck.model');
+  }
+  return out;
+}

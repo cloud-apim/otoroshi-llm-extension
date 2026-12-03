@@ -137,9 +137,9 @@ class DecisionModelsPage extends Component {
                     }
                 },
                 itemName: "Decision Models",
-                // the targets of its connection and its pushed state, as for every type of model
-                formSchema: { ...this.formSchema, ...modelTargetsFormSchema('decision-models', 'decision model') },
-                formFlow: (state) => withModelTargetsFlow(this.formFlow, state, 'decision-models'),
+                // the targets of its connection and its pushed state, as for every type of model, and its health check
+                formSchema: { ...this.formSchema, ...modelTargetsFormSchema('decision-models', 'decision model'), ...modelHealthcheckSchema('a yes / no question on a one word state') },
+                formFlow: (state) => withModelHealthcheckFlow(withModelTargetsFlow(this.formFlow, state, 'decision-models'), state, ['llm-emulation']),
                 columns: this.columns,
                 stayAfterSave: true,
                 fetchItems: (paginationState) => this.client.findAll(),

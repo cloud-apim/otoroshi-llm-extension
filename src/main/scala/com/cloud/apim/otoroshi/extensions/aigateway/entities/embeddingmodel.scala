@@ -29,12 +29,15 @@ case class EmbeddingModel(
   models: ModelSettings = ModelSettings.empty,
   // whether a monitoring tool may push the state of the model and of its targets
   pushedState: Option[PushedStateSettings] = None,
+  // a probe on a slow schedule, to find out an account has no credit left before the users do
+  healthcheck: Option[ProviderHealthcheck] = None,
 ) extends EntityLocationSupport with ModelEntity {
   override def internalId: String               = id
   override def json: JsValue                    = EmbeddingModel.format.writes(this)
   lazy val connection: JsObject                 = config.select("connection").asOpt[JsObject].getOrElse(Json.obj())
   override def modelEntityType: ModelEntityType = ModelEntityTypes.Embedding
   override def targetsCircuitBreaker: CircuitBreakerSettings = CircuitBreakerSettings.fromTargetsOptions(connection)
+  def healthcheckSettings: ProviderHealthcheck = healthcheck.getOrElse(ProviderHealthcheck.disabled)
   override def theName: String                  = name
   override def theDescription: String           = description
   override def theTags: Seq[String]             = tags
@@ -47,6 +50,11 @@ case class EmbeddingModel(
   }
 
   def getEmbeddingModelClient()(using env: Env): Option[EmbeddingModelClient] = {
+    getRawEmbeddingModelClient().map(c => EmbeddingModelClientDecorators(this, c, env))
+  }
+
+  /** the client of the model without any decorator: what the health check probes, outside budgets, audit and caches */
+  def getRawEmbeddingModelClient()(using env: Env): Option[EmbeddingModelClient] = {
     val options = config.select("options").asOpt[JsObject].getOrElse(Json.obj())
     val baseUrl = connection.select("base_url").orElse(connection.select("base_domain")).asOpt[String]
     val _token = connection.select("token").asOpt[String].getOrElse("xxx")
@@ -69,7 +77,7 @@ case class EmbeddingModel(
         }))
       }
     }
-    rawClient.map(c => EmbeddingModelClientDecorators(this, c, env))
+    rawClient
   }
 }
 
@@ -233,7 +241,8 @@ object EmbeddingModel {
       "provider"         -> o.provider,
       "config"           -> o.config,
       "models"           -> o.models.json
-    ) ++ o.pushedState.map(p => Json.obj("pushed_state" -> p.json)).getOrElse(Json.obj())
+    ) ++ o.pushedState.map(p => Json.obj("pushed_state" -> p.json)).getOrElse(Json.obj()) ++
+      o.healthcheck.map(h => Json.obj("healthcheck" -> h.json)).getOrElse(Json.obj())
     override def reads(json: JsValue): JsResult[EmbeddingModel] = Try {
       EmbeddingModel(
         location = otoroshi.models.EntityLocation.readFromKey(json),
@@ -246,6 +255,7 @@ object EmbeddingModel {
         config = (json \ "config").asOpt[JsObject].getOrElse(Json.obj()),
         models = ModelSettings.format.reads((json \ "models").asOpt[JsObject].getOrElse(Json.obj())).getOrElse(ModelSettings.empty),
         pushedState = json.select("pushed_state").asOpt[JsObject].flatMap(o => PushedStateSettings.format.reads(o).asOpt),
+        healthcheck = json.select("healthcheck").asOpt[JsObject].flatMap(o => ProviderHealthcheck.format.reads(o).asOpt),
       )
     } match {
       case Failure(ex)    => JsError(ex.getMessage)
