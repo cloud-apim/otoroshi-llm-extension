@@ -242,7 +242,9 @@ const hostOf = (url) => {
   }
 };
 
-// a trail: sealed up to when, and what waits for its seal
+const PQ = ['ML-DSA-87', 'SLH-DSA-SHA2-256s'];
+
+// a trail: sealed up to when, signed up to when (and with what), and what waits for its seal and its signature
 function TrailLine({ trail }) {
   const t = TRAILS[trail.trail] || { one: 'row', many: 'rows', label: trail.trail };
   if (!trail.last) {
@@ -255,6 +257,16 @@ function TrailLine({ trail }) {
   return (
     <span className="small">
       <strong>{t.label}</strong> sealed up to <strong title={fmtDate(trail.sealed_until)}>{fmtRelative(trail.sealed_until)}</strong> · {plural(trail.last.seq, 'seal', 'seals')}
+      {trail.signed_until ? (
+        <>
+          {' · signed up to '}
+          <strong title={`${fmtDate(trail.signed_until)} · ${(trail.algorithms || []).join(' + ')}`}>{fmtRelative(trail.signed_until)}</strong>
+          {` (${(trail.algorithms || []).join(' + ')})`}
+        </>
+      ) : (
+        ' · not signed yet'
+      )}
+      {trail.unsigned_seals > 0 ? ` · ${plural(trail.unsigned_seals, 'seal waits', 'seals wait')} for the next signature` : ''}
       {trail.unsealed > 0 ? ` · ${plural(trail.unsealed, `newer ${t.one}`, `newer ${t.many}`)} waiting for their seal` : ''}
     </span>
   );
@@ -264,7 +276,8 @@ function TrailLine({ trail }) {
 function AnchorsLine({ anchoring }) {
   if (!anchoring || !anchoring.enabled) return null;
   const until = anchoring.anchored_until && anchoring.anchored_until.calls;
-  const by = [anchoring.authority && `stamped by ${hostOf(anchoring.authority)}`, anchoring.copies && `copied to ${anchoring.copies}${anchoring.object_lock ? ` (${anchoring.object_lock.toLowerCase()} lock)` : ''}`].filter(Boolean);
+  const authorities = [...(anchoring.authorities || []).map(hostOf), ...(anchoring.internal_authority ? ['the gateway itself (post-quantum)'] : [])];
+  const by = [authorities.length > 0 && `stamped by ${authorities.join(' and ')}`, anchoring.copies && `copied to ${anchoring.copies}${anchoring.object_lock ? ` (${anchoring.object_lock.toLowerCase()} lock)` : ''}`].filter(Boolean);
   const last = anchoring.last;
   return (
     <div className="stack tight">
@@ -279,6 +292,12 @@ function AnchorsLine({ anchoring }) {
         {by.length > 0 ? ` · ${by.join(', ')}` : ' · signed and chained only: no timestamp authority, no bucket'}
         {` · every ${anchoring.every_minutes} min`}
       </span>
+      {anchoring.internal_authority && (
+        <span className="small warning-text">
+          The gateway stamps its own anchors: not a third party, whoever holds the gateway holds its authority too.{' '}
+          {anchoring.copies ? 'The copies of the bucket stay out of its reach.' : 'Add a bucket, or an authority of another Otoroshi, to keep them out of its reach.'}
+        </span>
+      )}
       {anchoring.waiting_stamp > 0 && (
         <span className="small warning-text">
           {plural(anchoring.waiting_stamp, 'anchor waits', 'anchors wait')} for a timestamp{last && last.tsa_error ? `: ${last.tsa_error}` : ''}
@@ -345,7 +364,12 @@ function IntegrityStrip({ workspace, period }) {
   const ok = report && !report.error;
   const brokenSeals = ok ? report.trails.flatMap((t) => t.seals.filter((x) => !x.ok).map((x) => ({ ...x, trail: t.trail }))) : [];
   const brokenAnchors = ok && report.anchors ? report.anchors.anchors.filter((x) => !x.ok) : [];
-  const warnings = ok && report.anchors ? [...new Set(report.anchors.anchors.flatMap((x) => x.warnings))] : [];
+  const sealWarnings = ok ? report.trails.flatMap((t) => t.seals.flatMap((x) => x.warnings.filter((w) => w !== 'not signed yet'))) : [];
+  const unsignedInPeriod = ok ? report.trails.reduce((n, t) => n + t.seals.filter((x) => x.warnings.includes('not signed yet')).length, 0) : 0;
+  const warnings = [
+    ...new Set([...sealWarnings, ...(ok && report.anchors ? report.anchors.anchors.flatMap((x) => x.warnings) : [])]),
+    ...(unsignedInPeriod > 0 ? [`${plural(unsignedInPeriod, 'seal of the period waits', 'seals of the period wait')} for the next signature`] : []),
+  ];
   const broken = brokenSeals.length + brokenAnchors.length + (ok && report.anchors ? report.anchors.issues.length : 0);
   const anchored = ok && report.anchors ? report.anchors : null;
   return (
@@ -359,6 +383,11 @@ function IntegrityStrip({ workspace, period }) {
             ))}
             <AnchorsLine anchoring={s.anchoring} />
           </div>
+          {s.post_quantum && (
+            <Badge kind="info" title="The seals and the anchors are signed with ML-DSA-87 and SLH-DSA-SHA2-256s together">
+              Post-quantum
+            </Badge>
+          )}
           {ok && (report.intact ? <Badge kind="positive">Intact</Badge> : <Badge kind="negative">{`${broken} broken`}</Badge>)}
         </div>
         <div className="row" style={{ gap: 6 }}>
@@ -366,7 +395,7 @@ function IntegrityStrip({ workspace, period }) {
             <Icon name="download" />
             {exporting ? 'Exporting…' : 'Proof'}
           </button>
-          <button className="btn sm" disabled={checking || !s.last} onClick={verify} title="Check the signatures and the chains of the seals of the period, read their rows again, and check the anchors that hold them">
+          <button className="btn sm" disabled={checking || !s.last} onClick={verify} title="Check the chains of the seals of the period and the signatures that hold them, read their rows again, and check the anchors that hold them">
             <Icon name="check" />
             {checking ? 'Checking…' : 'Verify the period'}
           </button>

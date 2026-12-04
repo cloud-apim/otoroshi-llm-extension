@@ -1,6 +1,5 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
-import com.auth0.jwt.algorithms.Algorithm
 import com.cloud.apim.otoroshi.extensions.aigateway.analytics.{McpCallsProjection, McpPayloadsProjection}
 import com.cloud.apim.otoroshi.extensions.aigateway.studio.*
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
@@ -25,7 +24,6 @@ import java.net.{InetSocketAddress, URI}
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.security.cert.X509Certificate
 import java.security.{KeyPair, KeyPairGenerator, MessageDigest}
-import java.security.interfaces.{RSAPrivateKey, RSAPublicKey}
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.time.{Instant, OffsetDateTime, ZoneOffset}
@@ -55,14 +53,21 @@ class McpAuditSealsSuite extends munit.FunSuite {
   private var pool: Pool = null
   private lazy val settings = UserAnalyticsExporterSettings(host = container.getHost, port = container.getMappedPort(5432), database = "otoroshi", user = "otoroshi", password = "otoroshi")
 
-  private def keys() = {
+  private def rsaPair(): KeyPair = {
     val gen = KeyPairGenerator.getInstance("RSA")
     gen.initialize(2048)
-    val kp = gen.generateKeyPair()
-    Algorithm.RSA256(kp.getPublic.asInstanceOf[RSAPublicKey], kp.getPrivate.asInstanceOf[RSAPrivateKey])
+    gen.generateKeyPair()
   }
-  private val key = keys()
-  private val otherKey = keys()
+  private val rsaKeys = rsaPair()
+  private val otherRsaKeys = rsaPair()
+  private val key = McpAuditSigner(Seq(McpAuditSigningKey(McpAuditCrypto.RsaSha512, "kid-1", rsaKeys.getPrivate)))
+  // the keys of the post-quantum mode, made like the extension makes them
+  private val mlDsa = McpAuditStoredKey.make(McpAuditCrypto.MlDsa87, McpAuditKeyStore.Seals)
+  private val slhDsa = McpAuditStoredKey.make(McpAuditCrypto.SlhDsa256s, McpAuditKeyStore.Seals)
+  private val pqKey = McpAuditSigner(Seq(mlDsa.signing, slhDsa.signing))
+  private val publicKeys: Map[String, McpAuditPublicKey] =
+    Map("kid-1" -> McpAuditPublicKey("kid-1", McpAuditCrypto.RsaSha512, rsaKeys.getPublic), mlDsa.kid -> mlDsa.public, slhDsa.kid -> slhDsa.public)
+  private val otherPublicKeys: Map[String, McpAuditPublicKey] = publicKeys + ("kid-1" -> McpAuditPublicKey("kid-1", McpAuditCrypto.RsaSha512, otherRsaKeys.getPublic))
 
   private def await[A](f: Future[A]): A = Await.result(f, 60.seconds)
 
@@ -72,7 +77,7 @@ class McpAuditSealsSuite extends munit.FunSuite {
     await(p.future)
   }
 
-  private val base = Instant.now().minusSeconds(3600).toEpochMilli
+  private val base = Instant.now().minusSeconds(1800).toEpochMilli
 
   private def call(id: String, tenant: String, at: Long): JsObject = Json.obj(
     "@id" -> id, "@timestamp" -> at, "@type" -> "AuditEvent", "@product" -> "otoroshi", "@env" -> "prod", "audit" -> "McpAudit",
@@ -124,33 +129,50 @@ class McpAuditSealsSuite extends munit.FunSuite {
   }
 
   private val now = () => OffsetDateTime.now(ZoneOffset.UTC).plusSeconds(1)
-  private def verify(tenant: String = "default", algorithm: Algorithm = key): JsObject =
-    await(McpAuditSeals.verify(settings, pool, _ => Some(algorithm), tenant, Instant.EPOCH, Instant.now().plusSeconds(3600)))
+  private def verify(tenant: String = "default", keys: Map[String, McpAuditPublicKey] = publicKeys, trail: McpAuditSeals.Trail = McpAuditSeals.Calls): JsObject =
+    await(McpAuditSeals.verify(settings, pool, keys.get, tenant, Instant.EPOCH, Instant.now().plusSeconds(3600), trail))
+  // seals what is there, then signs the heads (`every`: how old the last signature must be, `later`: a time to come)
+  private def sealAndSign(trails: Seq[McpAuditSeals.Trail] = Seq(McpAuditSeals.Calls), batch: Int = 3, signer: McpAuditSigner = key, every: FiniteDuration = Duration.Zero, later: FiniteDuration = 1.minute): Seq[JsObject] = {
+    val made = await(McpAuditSeals.sealAll(settings, pool, now(), trails, batch = batch))
+    await(McpAuditSeals.signAll(settings, pool, signer, every, trails, Instant.now().plusMillis(later.toMillis)))
+    made
+  }
+  private def warningsOf(report: JsObject): Seq[(Long, Seq[String])] =
+    (report \ "seals").as[Seq[JsObject]].filter(s => (s \ "warnings").as[Seq[String]].nonEmpty).map(s => ((s \ "seq").as[Long], (s \ "warnings").as[Seq[String]]))
   private def issuesOf(report: JsObject): Seq[(Long, Seq[String])] =
     (report \ "seals").as[Seq[JsObject]].filterNot(s => (s \ "ok").as[Boolean]).map(s => ((s \ "seq").as[Long], (s \ "issues").as[Seq[String]]))
   private def table = McpAuditSeals.table(settings)
   private def calls = McpCallsProjection.table(settings)
 
-  test("the merkle root of RFC 6962, an odd level going up as it is") {
+  test("the merkle root of RFC 6962 with SHA-512, an odd level going up as it is") {
     val leaves = (1 to 3).map(i => McpAuditSeals.leafOf(s"c$i", i.toLong, "{}"))
-    val h = (b: Array[Byte]) => McpAuditSeals.sha256(b)
+    assertEquals(leaves.head.length, 64)
+    val h = (b: Array[Byte]) => McpAuditSeals.sha512(b)
     val expected = McpAuditSeals.hex(h(Array(1.toByte) ++ h(Array(1.toByte) ++ leaves(0) ++ leaves(1)) ++ leaves(2)))
     assertEquals(McpAuditSeals.merkleRoot(leaves), expected)
     assertEquals(McpAuditSeals.merkleRoot(leaves.take(1)), McpAuditSeals.hex(leaves.head))
   }
 
-  test("the calls of each tenant are sealed in chained, signed seals, and verify") {
-    val made = await(McpAuditSeals.sealAll(settings, pool, "kid-1", key, now(), batch = 3))
+  test("the calls of each tenant are sealed in chained seals, the head signed, and verify") {
+    val made = sealAndSign()
     assertEquals(made.count(s => (s \ "tenant").as[String] == "default"), 3)
     assertEquals(made.count(s => (s \ "tenant").as[String] == "acme"), 1)
     // nothing new: nothing sealed again
-    assertEquals(await(McpAuditSeals.sealAll(settings, pool, "kid-1", key, now(), batch = 3)).size, 0)
-    val seals = sql(s"SELECT seq, prev_hash, hash, row_count FROM $table WHERE tenant = 'default' ORDER BY seq")
+    assertEquals(sealAndSign().size, 0)
+    val seals = sql(s"SELECT seq, prev_hash, hash, row_count, signatures::text AS signatures FROM $table WHERE tenant = 'default' ORDER BY seq")
     assertEquals(seals.map(_.getInteger("row_count").intValue()), Seq(3, 3, 1))
     assertEquals(seals(1).getString("prev_hash"), seals(0).getString("hash"))
-    assertEquals(seals(0).getString("prev_hash"), "0" * 64)
+    assertEquals(seals(0).getString("prev_hash"), "0" * 128)
+    assertEquals(seals(0).getString("hash").length, 128)
+    // only the head is signed: its signature holds the seals before it
+    assertEquals(seals.map(r => Option(r.getString("signatures")).isDefined), Seq(false, false, true))
+    assertEquals(McpAuditSignatures.algsOf(Json.parse(seals(2).getString("signatures"))), Seq(McpAuditCrypto.RsaSha512))
     val report = verify()
     assertEquals((report \ "intact").as[Boolean], true, report.toString)
+    assertEquals((report \ "seals").as[Seq[JsObject]].map(s => (s \ "held").as[Boolean]), Seq(true, true, true))
+    assertEquals((report \ "unsigned_seals").as[Long], 0L)
+    assertEquals((report \ "algorithms").as[Seq[String]], Seq(McpAuditCrypto.RsaSha512))
+    assertEquals(warningsOf(report), Seq.empty)
     assertEquals((report \ "checked").as[Int], 3)
     assertEquals((report \ "rows").as[Int], 7)
     assertEquals((report \ "unsealed").as[Long], 0L)
@@ -185,7 +207,7 @@ class McpAuditSealsSuite extends munit.FunSuite {
   test("the new calls are sealed after the last seal, in the same chain") {
     insert(Seq(call("d8", "default", base + 8000L), call("d9", "default", base + 9000L)))
     assertEquals((verify() \ "unsealed").as[Long], 2L)
-    await(McpAuditSeals.sealAll(settings, pool, "kid-1", key, now(), batch = 3))
+    sealAndSign()
     val report = verify()
     assertEquals((report \ "intact").as[Boolean], true, report.toString)
     assertEquals((report \ "checked").as[Int], 4)
@@ -193,7 +215,9 @@ class McpAuditSealsSuite extends munit.FunSuite {
   }
 
   test("a seal changed, signed by another key, or removed is found") {
-    assertEquals(issuesOf(verify(algorithm = otherKey)).map(_._2.head).distinct, Seq("its signature is not valid"))
+    // the signed seals only carry a signature: the heads of each run
+    val signedSeqs = sql(s"SELECT seq FROM $table WHERE tenant = 'default' AND signatures IS NOT NULL ORDER BY seq").map(_.getLong("seq").longValue())
+    assertEquals(issuesOf(verify(keys = otherPublicKeys)), signedSeqs.map(_ -> Seq("its RSA-SHA512 signature is not valid")))
     val root = sql(s"SELECT merkle_root FROM $table WHERE tenant = 'default' AND seq = 2").head.getString("merkle_root")
     sql(s"UPDATE $table SET merkle_root = 'forged' WHERE tenant = 'default' AND seq = 2")
     assert(issuesOf(verify()).find(_._1 == 2L).exists(_._2.contains("the seal was changed: its hash is not the one of what it holds")), verify().toString)
@@ -201,6 +225,74 @@ class McpAuditSealsSuite extends munit.FunSuite {
     assertEquals((verify() \ "intact").as[Boolean], true)
     sql(s"DELETE FROM $table WHERE tenant = 'default' AND seq = 2")
     assertEquals(issuesOf(verify()), Seq(3L -> Seq("the seals 2 to 2 are missing")))
+  }
+
+  test("the head is signed when the last signature is old enough, and that signature holds the seals before it") {
+    insert((1 to 3).map(i => call(s"i$i", "initech", base + i * 1000L)))
+    sealAndSign(batch = 1, every = 15.minutes, later = Duration.Zero)
+    assertEquals(sql(s"SELECT seq FROM $table WHERE tenant = 'initech' AND signatures IS NOT NULL").map(_.getLong("seq").longValue()), Seq(3L))
+    // two more seals, the last signature is too recent: not signed yet
+    insert((4 to 5).map(i => call(s"i$i", "initech", base + i * 1000L)))
+    sealAndSign(batch = 1, every = 15.minutes, later = Duration.Zero)
+    val waiting = verify("initech")
+    assertEquals((waiting \ "intact").as[Boolean], true, waiting.toString)
+    assertEquals((waiting \ "unsigned_seals").as[Long], 2L)
+    assertEquals(warningsOf(waiting), Seq(4L -> Seq("not signed yet"), 5L -> Seq("not signed yet")))
+    // a quarter of an hour later the head is signed, and holds the two seals before it
+    sealAndSign(batch = 1, every = 15.minutes, later = 16.minutes)
+    assertEquals(sql(s"SELECT seq FROM $table WHERE tenant = 'initech' AND signatures IS NOT NULL ORDER BY seq").map(_.getLong("seq").longValue()), Seq(3L, 5L))
+    val signed = verify("initech")
+    assertEquals(warningsOf(signed), Seq.empty)
+    assertEquals((signed \ "seals").as[Seq[JsObject]].forall(s => (s \ "held").as[Boolean]), true, signed.toString)
+    // a seal changed between two signatures: no signature holds the seals before it anymore
+    val hash4 = sql(s"SELECT hash FROM $table WHERE tenant = 'initech' AND seq = 4").head.getString("hash")
+    sql(s"UPDATE $table SET hash = $$1 WHERE tenant = 'initech' AND seq = 4", Seq("f" * 128))
+    val broken = verify("initech")
+    assert(issuesOf(broken).exists(_._1 == 4L), broken.toString)
+    assertEquals(warningsOf(broken).find(_._1 == 4L), None)
+    sql(s"UPDATE $table SET hash = $$1 WHERE tenant = 'initech' AND seq = 4", Seq(hash4))
+    assertEquals((verify("initech") \ "intact").as[Boolean], true)
+  }
+
+  test("a seal made long after its rows says so") {
+    insert(Seq(call("old1", "hooli", Instant.now().minusSeconds(3 * 3600).toEpochMilli)))
+    sealAndSign()
+    assertEquals(warningsOf(verify("hooli")), Seq(1L -> Seq("sealed 3 hours after its last call")))
+  }
+
+  test("switched to post-quantum, the head is signed at once with ML-DSA-87 and SLH-DSA, holding the classic seals before it") {
+    insert(Seq(call("i6", "initech", base + 6000L)))
+    // the last signature is recent, but made with other algorithms: signed at once
+    sealAndSign(batch = 1, signer = pqKey, every = 15.minutes, later = Duration.Zero)
+    val head = sql(s"SELECT seq, prev_hash, signatures::text AS signatures FROM $table WHERE tenant = 'initech' ORDER BY seq DESC LIMIT 1").head
+    assertEquals(head.getLong("seq").longValue(), 6L)
+    assertEquals(McpAuditSignatures.algsOf(Json.parse(head.getString("signatures"))), Seq(McpAuditCrypto.MlDsa87, McpAuditCrypto.SlhDsa256s))
+    val report = verify("initech")
+    assertEquals((report \ "intact").as[Boolean], true, report.toString)
+    assertEquals((report \ "algorithms").as[Seq[String]], Seq(McpAuditCrypto.MlDsa87, McpAuditCrypto.SlhDsa256s))
+    assertEquals((report \ "period_algorithms").as[Seq[String]], Seq(McpAuditCrypto.MlDsa87, McpAuditCrypto.RsaSha512, McpAuditCrypto.SlhDsa256s))
+    // the same chain: the post-quantum seal follows the last classic one
+    assertEquals(head.getString("prev_hash"), sql(s"SELECT hash FROM $table WHERE tenant = 'initech' AND seq = 5").head.getString("hash"))
+    // a hybrid is never there by half
+    val sigs = Json.parse(head.getString("signatures")).as[Seq[JsObject]]
+    sql(s"UPDATE $table SET signatures = $$1::text::jsonb WHERE tenant = 'initech' AND seq = 6", Seq(Json.stringify(JsArray(sigs.filter(s => (s \ "alg").as[String] == McpAuditCrypto.MlDsa87)))))
+    assertEquals(issuesOf(verify("initech")), Seq(6L -> Seq("its signatures are not a whole set: ML-DSA-87")))
+    // a signature that is not the one of the seal
+    val forged = sigs.map(s => if ((s \ "alg").as[String] == McpAuditCrypto.MlDsa87) s ++ Json.obj("sig" -> McpAuditCrypto.b64(McpAuditCrypto.sign(McpAuditCrypto.MlDsa87, mlDsa.privateKey, "something else".getBytes))) else s)
+    sql(s"UPDATE $table SET signatures = $$1::text::jsonb WHERE tenant = 'initech' AND seq = 6", Seq(Json.stringify(JsArray(forged))))
+    assertEquals(issuesOf(verify("initech")), Seq(6L -> Seq("its ML-DSA-87 signature is not valid")))
+    // without its key
+    sql(s"UPDATE $table SET signatures = $$1::text::jsonb WHERE tenant = 'initech' AND seq = 6", Seq(head.getString("signatures")))
+    assert(issuesOf(verify("initech", keys = publicKeys - slhDsa.kid)).find(_._1 == 6L).exists(_._2.exists(_.startsWith(s"its key ${slhDsa.kid} is gone"))))
+    assertEquals((verify("initech") \ "intact").as[Boolean], true)
+    // a head signed in the classic mode, nothing new since: signed again at once, its first signature kept
+    sealAndSign(batch = 1, signer = pqKey, every = 15.minutes, later = Duration.Zero)
+    val acme = sql(s"SELECT seq, signatures::text AS signatures FROM $table WHERE tenant = 'acme' ORDER BY seq DESC LIMIT 1").head
+    assertEquals(McpAuditSignatures.algsOf(Json.parse(acme.getString("signatures"))), Seq(McpAuditCrypto.MlDsa87, McpAuditCrypto.RsaSha512, McpAuditCrypto.SlhDsa256s))
+    val acmeReport = verify("acme")
+    assertEquals((acmeReport \ "intact").as[Boolean], true, acmeReport.toString)
+    // and not again
+    assertEquals(await(McpAuditSeals.signAll(settings, pool, pqKey, 15.minutes, Seq(McpAuditSeals.Calls), Instant.now())).count(o => (o \ "tenant").as[String] == "acme"), 0)
   }
 
   /////////////////////////////////////////////////////////////////////////////////////////////////
@@ -300,18 +392,19 @@ class McpAuditSealsSuite extends munit.FunSuite {
     val r = http.send(b.build(), HttpResponse.BodyHandlers.ofByteArray())
     (r.statusCode(), r.body())
   }
-  private def tsa(url: String = tsaUrl) = McpAuditTsaConfig(url, Map.empty, Seq.empty, Seq.empty, 5.seconds)
-  private def stamp(url: String = tsaUrl): Int = await(McpAuditAnchors.stampPending(settings, pool, url, d => McpAuditTimestamps.stamp(tsa(url), d, post)))
+  private def tsa(url: String = tsaUrl) = McpAuditTsaConfig(Seq(url), false, Map.empty, Seq.empty, Seq.empty, 5.seconds)
+  private def external(url: String): (String, McpAuditTimestamps.Stamper) = url -> (d => McpAuditTimestamps.stamp(tsa(url), url, d, post))
+  private def stamp(url: String = tsaUrl): Int = await(McpAuditAnchors.stampPending(settings, pool, Seq(external(url))))
   private def copy(): Int = await(McpAuditAnchors.copyPending(settings, pool, copier, stamped = true, Future.successful(Json.obj("keys" -> Json.arr()))))
-  private def anchor(every: FiniteDuration = Duration.Zero): Seq[JsObject] =
-    await(McpAuditAnchors.makeAll(settings, pool, "kid-1", key, every)).filter(a => (a \ "tenant").as[String] == "globex")
-  private def anchors(trusted: Seq[X509Certificate] = Seq(rootCert), copies: Option[McpAuditCopier] = Some(copier)): JsObject =
-    await(McpAuditAnchors.verify(settings, pool, _ => Some(key), "globex", Instant.EPOCH, Instant.now().plusSeconds(3600), trusted, stamped = true, copies))
+  private def anchor(every: FiniteDuration = Duration.Zero, tenant: String = "globex"): Seq[JsObject] =
+    await(McpAuditAnchors.makeAll(settings, pool, key, every)).filter(a => (a \ "tenant").as[String] == tenant)
+  private def anchors(trusted: Seq[X509Certificate] = Seq(rootCert), copies: Option[McpAuditCopier] = Some(copier), tenant: String = "globex", internal: Seq[X509Certificate] = Seq.empty): JsObject =
+    await(McpAuditAnchors.verify(settings, pool, publicKeys.get, tenant, Instant.EPOCH, Instant.now().plusSeconds(3600), trusted, internal, stamped = true, copies))
   private def anchorIssues(report: JsObject): Seq[(Long, Seq[String])] =
     (report \ "anchors").as[Seq[JsObject]].filterNot(a => (a \ "ok").as[Boolean]).map(a => ((a \ "seq").as[Long], (a \ "issues").as[Seq[String]]))
   private def anchorsTable = McpAuditAnchors.table(settings)
   private def payloadsTable = McpPayloadsProjection.table(settings)
-  private def reseal(): Unit = await(McpAuditSeals.sealAll(settings, pool, "kid-1", key, now(), McpAuditSeals.Trails, batch = 3))
+  private def reseal(): Unit = sealAndSign(McpAuditSeals.Trails)
 
   private def payload(id: String, tenant: String, at: Long, answer: String): JsObject = Json.obj(
     "@id" -> id, "@timestamp" -> at, "@type" -> "AuditEvent", "@product" -> "otoroshi", "@env" -> "prod", "audit" -> "McpPayloadAudit",
@@ -332,42 +425,28 @@ class McpAuditSealsSuite extends munit.FunSuite {
     reseal()
     val trails = sql(s"SELECT trail, count(*) AS n FROM $table WHERE tenant = 'globex' GROUP BY trail ORDER BY trail").map(r => r.getString("trail") -> r.getLong("n").longValue())
     assertEquals(trails, Seq("calls" -> 2L, "payloads" -> 2L))
-    val payloads = await(McpAuditSeals.verify(settings, pool, _ => Some(key), "globex", Instant.EPOCH, Instant.now().plusSeconds(3600), McpAuditSeals.Payloads))
+    val payloads = verify("globex", trail = McpAuditSeals.Payloads)
     assertEquals((payloads \ "intact").as[Boolean], true, payloads.toString)
     assertEquals((payloads \ "rows").as[Int], 4)
     // what the tool answered, changed afterwards
     sql(s"CREATE TABLE ${settings.schema}.payload_backup AS SELECT id, raw FROM $payloadsTable WHERE id = 'g2'")
     sql(s"UPDATE $payloadsTable SET raw = to_jsonb(replace(raw #>> '{}', 'sunny 2', 'stormy')) WHERE id = 'g2'")
-    val altered = await(McpAuditSeals.verify(settings, pool, _ => Some(key), "globex", Instant.EPOCH, Instant.now().plusSeconds(3600), McpAuditSeals.Payloads))
+    val altered = verify("globex", trail = McpAuditSeals.Payloads)
     assertEquals(issuesOf(altered), Seq(1L -> Seq("payloads were changed since they were sealed")))
     assertEquals((verify("globex") \ "intact").as[Boolean], true)
     sql(s"UPDATE $payloadsTable p SET raw = b.raw FROM ${settings.schema}.payload_backup b WHERE p.id = b.id")
-    // a payload seal is not a call seal: the trail is in what is signed
-    val callSeal = sql(s"SELECT hash, signature FROM $table WHERE tenant = 'globex' AND trail = 'calls' AND seq = 1").head
-    sql(s"UPDATE $table SET hash = $$1, signature = $$2 WHERE tenant = 'globex' AND trail = 'payloads' AND seq = 1", Seq(callSeal.getString("hash"), callSeal.getString("signature")))
-    val swapped = await(McpAuditSeals.verify(settings, pool, _ => Some(key), "globex", Instant.EPOCH, Instant.now().plusSeconds(3600), McpAuditSeals.Payloads))
-    assert(issuesOf(swapped).find(_._1 == 1L).exists(_._2.contains("its signature is the one of another seal")), swapped.toString)
+    // a payload seal is not a call seal: the trail is in its hash, so in what is signed
+    val callSeal = sql(s"SELECT hash, signatures::text AS signatures FROM $table WHERE tenant = 'globex' AND trail = 'calls' AND seq = 2").head
+    sql(s"UPDATE $table SET hash = $$1, signatures = $$2::text::jsonb WHERE tenant = 'globex' AND trail = 'payloads' AND seq = 2", Seq(callSeal.getString("hash"), callSeal.getString("signatures")))
+    val swapped = verify("globex", trail = McpAuditSeals.Payloads)
+    assert(issuesOf(swapped).find(_._1 == 2L).exists(_._2.contains("the seal was changed: its hash is not the one of what it holds")), swapped.toString)
   }
 
   test("a payload seal put back as it was verifies again") {
     sql(s"DELETE FROM $table WHERE tenant = 'globex' AND trail = 'payloads'")
     reseal()
-    val payloads = await(McpAuditSeals.verify(settings, pool, _ => Some(key), "globex", Instant.EPOCH, Instant.now().plusSeconds(3600), McpAuditSeals.Payloads))
+    val payloads = verify("globex", trail = McpAuditSeals.Payloads)
     assertEquals((payloads \ "intact").as[Boolean], true, payloads.toString)
-  }
-
-  test("the seals of a table made before the trails are the seals of the calls") {
-    val legacy = settings.copy(tablePrefix = "legacy")
-    val t = McpAuditSeals.table(legacy)
-    sql(s"""CREATE TABLE $t (tenant TEXT NOT NULL, seq BIGINT NOT NULL, sealed_at TIMESTAMPTZ NOT NULL, from_ts TIMESTAMPTZ NOT NULL, from_us BIGINT NOT NULL,
-           |from_id TEXT NOT NULL, to_ts TIMESTAMPTZ NOT NULL, to_us BIGINT NOT NULL, to_id TEXT NOT NULL, row_count INTEGER NOT NULL, merkle_root TEXT NOT NULL,
-           |prev_hash TEXT NOT NULL, hash TEXT NOT NULL, kid TEXT NOT NULL, signature TEXT NOT NULL, PRIMARY KEY (tenant, seq))""".stripMargin)
-    sql(s"INSERT INTO $t VALUES ('default', 1, now(), now(), 1, 'a', now(), 2, 'b', 2, 'root', 'prev', 'hash', 'kid', 'sig')")
-    await(McpAuditSeals.ensureTable(legacy, pool))
-    assertEquals(sql(s"SELECT trail FROM $t").map(_.getString("trail")), Seq("calls"))
-    // the payloads have their own numbers
-    sql(s"INSERT INTO $t (tenant, trail, seq, sealed_at, from_ts, from_us, from_id, to_ts, to_us, to_id, row_count, merkle_root, prev_hash, hash, kid, signature) VALUES ('default', 'payloads', 1, now(), now(), 1, 'a', now(), 2, 'b', 2, 'root', 'prev', 'hash', 'kid', 'sig')")
-    assertEquals(sql(s"SELECT count(*) AS n FROM $t").head.getLong("n").longValue(), 2L)
   }
 
   test("an anchor holds the heads of the trails, and is made again only when something new was sealed") {
@@ -398,17 +477,22 @@ class McpAuditSealsSuite extends munit.FunSuite {
     assertEquals(first.headers.get("content-md5"), Some(Base64.getEncoder.encodeToString(MessageDigest.getInstance("MD5").digest(first.body))))
     val doc = Json.parse(first.body)
     assertEquals((doc \ "seq").as[Long], 1L)
-    assert((doc \ "timestamp" \ "token").asOpt[String].isDefined)
-    assertEquals((doc \ "hash").as[String], McpAuditSeals.hex(McpAuditSeals.sha256((doc \ "canonical").as[String].getBytes("UTF-8"))))
+    assert((doc \ "timestamps").as[Seq[JsObject]].headOption.flatMap(t => (t \ "token").asOpt[String]).isDefined, doc.toString)
+    assertEquals((doc \ "hash").as[String], McpAuditSeals.hex(McpAuditSeals.sha512((doc \ "canonical").as[String].getBytes("UTF-8"))))
+    assertEquals((doc \ "v").as[Int], 2)
+    assertEquals(McpAuditSignatures.algsOf((doc \ "signatures").as[JsValue]), Seq(McpAuditCrypto.RsaSha512))
     assert(objects.containsKey("mcp-audit/globex/latest.json"))
     assert(objects.containsKey("mcp-audit/keys.json"))
     assertEquals(objects.get("mcp-audit/globex/latest.json").headers.get("x-amz-object-lock-mode"), None)
     val report = anchors()
     assertEquals((report \ "intact").as[Boolean], true, report.toString)
     val a1 = (report \ "anchors").as[Seq[JsObject]].head
-    assertEquals((a1 \ "authority_trusted").asOpt[Boolean], Some(true), a1.toString)
+    val ts1 = (a1 \ "timestamps").as[Seq[JsObject]]
+    assertEquals(ts1.size, 1)
+    assertEquals((ts1.head \ "trusted").asOpt[Boolean], Some(true), a1.toString)
+    assertEquals((ts1.head \ "internal").as[Boolean], false)
     assertEquals((a1 \ "warnings").as[Seq[String]], Seq.empty)
-    assert((a1 \ "authority").as[String].contains("Test TSA"))
+    assert((ts1.head \ "signer").as[String].contains("Test TSA"))
     // who signed the timestamps is checked against the trusted certificates
     val untrusted = anchorIssues(anchors(trusted = Seq(otherRoot)))
     assert(untrusted.nonEmpty && untrusted.forall(_._2.exists(_.startsWith("the timestamp authority is not a trusted one"))), untrusted.toString)
@@ -449,11 +533,11 @@ class McpAuditSealsSuite extends munit.FunSuite {
     sql(s"INSERT INTO $anchorsTable SELECT * FROM ${settings.schema}.anchors_backup")
     assertEquals((anchors() \ "intact").as[Boolean], true)
     // the timestamp of another anchor
-    val tokens = sql(s"SELECT seq, tsa_token FROM $anchorsTable WHERE tenant = 'globex' ORDER BY seq").map(r => r.getLong("seq").longValue() -> r.getString("tsa_token")).toMap
-    sql(s"UPDATE $anchorsTable SET tsa_token = $$1 WHERE tenant = 'globex' AND seq = 1", Seq(tokens(2L)))
+    val tokens = sql(s"SELECT seq, timestamps::text AS timestamps FROM $anchorsTable WHERE tenant = 'globex' ORDER BY seq").map(r => r.getLong("seq").longValue() -> r.getString("timestamps")).toMap
+    sql(s"UPDATE $anchorsTable SET timestamps = $$1::text::jsonb WHERE tenant = 'globex' AND seq = 1", Seq(tokens(2L)))
     val swapped = anchorIssues(anchors(copies = None))
-    assertEquals(swapped, Seq(1L -> Seq("the timestamp is the one of something else: it is not over the hash of the anchor")))
-    sql(s"UPDATE $anchorsTable SET tsa_token = $$1 WHERE tenant = 'globex' AND seq = 1", Seq(tokens(1L)))
+    assertEquals(swapped, Seq(1L -> Seq(s"the timestamp is the one of something else: it is not over the hash of the anchor ($tsaUrl)")))
+    sql(s"UPDATE $anchorsTable SET timestamps = $$1::text::jsonb WHERE tenant = 'globex' AND seq = 1", Seq(tokens(1L)))
     // an anchor changed in the table
     sql(s"UPDATE $anchorsTable SET heads = replace(heads, '\"seq\":2', '\"seq\":1') WHERE tenant = 'globex' AND seq = 1")
     assert(anchorIssues(anchors()).find(_._1 == 1L).exists(_._2.contains("the anchor was changed: its hash is not the one of what it holds")))
@@ -468,12 +552,12 @@ class McpAuditSealsSuite extends munit.FunSuite {
     assertEquals(anchor().size, 1)
     assertEquals(stamp(url = "http://127.0.0.1:1/tsr"), 0)
     val row = sql(s"SELECT tsa_error, tsa_attempts FROM $anchorsTable WHERE tenant = 'globex' AND seq = 3").head
-    assert(row.getString("tsa_error").startsWith("the timestamp authority could not be reached"), row.getString("tsa_error"))
+    assert(row.getString("tsa_error").startsWith("http://127.0.0.1:1/tsr could not be reached"), row.getString("tsa_error"))
     assertEquals(row.getInteger("tsa_attempts").intValue(), 1)
     copy()
     val waiting = (anchors() \ "anchors").as[Seq[JsObject]].find(a => (a \ "seq").as[Long] == 3L).get
     assertEquals((waiting \ "ok").as[Boolean], true)
-    assert((waiting \ "warnings").as[Seq[String]].exists(_.startsWith("not stamped yet: the timestamp authority could not be reached")), waiting.toString)
+    assert((waiting \ "warnings").as[Seq[String]].exists(_.startsWith("not stamped yet: http://127.0.0.1:1/tsr could not be reached")), waiting.toString)
     assert((waiting \ "warnings").as[Seq[String]].contains("not copied yet"), waiting.toString)
     // the next try waits a little
     assertEquals(stamp(), 0)
@@ -484,5 +568,45 @@ class McpAuditSealsSuite extends munit.FunSuite {
     assertEquals((report \ "intact").as[Boolean], true, report.toString)
     assert((report \ "anchors").as[Seq[JsObject]].forall(a => (a \ "warnings").as[Seq[String]].isEmpty), report.toString)
     assertEquals((report \ "anchored_until" \ "calls").as[Long], (base + 6000L))
+  }
+
+  // the authority of the gateway, as the in process one stamps: its keys and certificates made like the extension makes them
+  private val tsaMlDsa = McpAuditStoredKey.make(McpAuditCrypto.MlDsa87, McpAuditKeyStore.Tsa)
+  private val tsaSlhDsa = McpAuditStoredKey.make(McpAuditCrypto.SlhDsa256s, McpAuditKeyStore.Tsa)
+  private def internalStamper(key: McpAuditStoredKey): (String, McpAuditTimestamps.Stamper) =
+    McpAuditTimestampAuthority.nameOf(key.alg) -> (d => Future {
+      val req = McpAuditTimestamps.request(d)
+      McpAuditTimestamps.tokenOf(req, McpAuditTimestampAuthority.reply(key, req.getEncoded))
+    })
+  private def internalCerts = Seq(tsaMlDsa, tsaSlhDsa).flatMap(_.certificate)
+
+  test("an anchor is stamped by every authority, the one of the gateway too, and waits while one of them is missing") {
+    insert((1 to 2).map(i => call(s"u$i", "umbrella", base + i * 1000L)))
+    reseal()
+    assertEquals(anchor(tenant = "umbrella").size, 1)
+    val authorities = Seq(external(tsaUrl), external("http://127.0.0.1:1/tsr"), internalStamper(tsaMlDsa), internalStamper(tsaSlhDsa))
+    // one of them can not be reached: stamped by the others, not stamped yet
+    assertEquals(await(McpAuditAnchors.stampPending(settings, pool, authorities)), 0)
+    val row = sql(s"SELECT stamped, tsa_error, jsonb_array_length(timestamps) AS n FROM $anchorsTable WHERE tenant = 'umbrella'").head
+    assertEquals(row.getBoolean("stamped").booleanValue(), false)
+    assertEquals(row.getInteger("n").intValue(), 3)
+    assert(row.getString("tsa_error").startsWith("http://127.0.0.1:1/tsr could not be reached"), row.getString("tsa_error"))
+    // that authority is not one anymore: the anchor is stamped by the ones there are
+    sql(s"UPDATE $anchorsTable SET tsa_tried_at = NULL WHERE tenant = 'umbrella'")
+    assertEquals(await(McpAuditAnchors.stampPending(settings, pool, authorities.filterNot(_._1.contains(":1/")))), 1)
+    val report = anchors(copies = None, tenant = "umbrella", internal = internalCerts)
+    assertEquals((report \ "intact").as[Boolean], true, report.toString)
+    val stamps = ((report \ "anchors").as[Seq[JsObject]].head \ "timestamps").as[Seq[JsObject]]
+    assertEquals(stamps.map(t => (t \ "authority").as[String]), Seq(tsaUrl, "internal:ML-DSA-87", "internal:SLH-DSA-SHA2-256s"))
+    assertEquals(stamps.map(t => (t \ "internal").as[Boolean]), Seq(false, true, true))
+    assertEquals(stamps.map(t => (t \ "trusted").asOpt[Boolean]), Seq(Some(true), Some(true), Some(true)))
+    assert(stamps.drop(1).forall(t => (t \ "algorithm").asOpt[String].exists(a => a.startsWith("ML-DSA") || a.startsWith("SLH-DSA"))), stamps.toString)
+    // the gateway stamping itself is said
+    val warnings = ((report \ "anchors").as[Seq[JsObject]].head \ "warnings").as[Seq[String]]
+    assertEquals(warnings, Seq("stamped by the timestamp authority of the gateway: not a third party (internal:ML-DSA-87)", "stamped by the timestamp authority of the gateway: not a third party (internal:SLH-DSA-SHA2-256s)"))
+    // another gateway's authority is not this one: not trusted
+    val other = McpAuditStoredKey.make(McpAuditCrypto.MlDsa87, McpAuditKeyStore.Tsa)
+    val untrusted = anchorIssues(anchors(copies = None, tenant = "umbrella", internal = other.certificate.toSeq))
+    assert(untrusted.head._2.count(_.startsWith("the timestamp authority is not a trusted one")) == 2, untrusted.toString)
   }
 }

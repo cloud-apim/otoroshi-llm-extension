@@ -328,17 +328,33 @@ you as the user.
 
 Turn on **Seal the audit trail** in the danger zone (MCP Studio) and the audit trail can be proven
 untouched. Every minute or so, the gateway seals the calls of the trail that are a little older than
-now: each seal holds the Merkle root of its calls, their count, and the hash of the seal before it, so
-the seals form a chain, and it is signed with a key pair of Otoroshi (created for the seals, or the one
-you name), whose public key is published as a JWKS. With **Seal the payloads too**, the arguments and
-results kept for the calls are sealed the same way, in a chain of their own.
+now: each seal holds the Merkle root of its calls (SHA-512), their count, and the hash of the seal
+before it, so the seals form a chain. The head of each chain is then signed with a key pair of
+Otoroshi (created for the seals, or the one you name): one signature holds every seal before it,
+through the chain. With **Seal the payloads too**, the arguments and results kept for the calls are
+sealed the same way, in a chain of their own.
 
-The audit trail says up to when it is sealed. **Verify the period** checks the seals of the period
-again — their signatures, their chain — and reads their calls and payloads again: a call changed (even
-one column, the tool or the status), an answer of a tool rewritten, a row removed, or added afterwards
-in a sealed period shows, with the seal it breaks.
+The audit trail says up to when it is sealed and signed. **Verify the period** checks the seals of the
+period again — their chain, the signatures that hold them — and reads their calls and payloads again:
+a call changed (even one column, the tool or the status), an answer of a tool rewritten, a row removed,
+or added afterwards in a sealed period shows, with the seal it breaks. A trail sealed long after its
+calls (sealing turned on later, or stopped for a while) says so too.
 
-![The audit trail: calls and payloads sealed, anchored with a timestamp authority and a locked bucket, and the period verified intact](/img/mcp-studio-audit.png)
+#### Post-quantum signatures
+
+Turn on **Post-quantum signatures** and the seals and the anchors are signed with **ML-DSA-87** and
+**SLH-DSA-SHA2-256s** together, the highest levels of the NIST standards (FIPS 204 and 205), as CNSA 2.0
+asks: one rests on lattices, the other on hash functions only, so a seal holds as long as either does.
+The gateway makes their keys the first time and keeps them; a seal always says which keys and which
+algorithms signed it. A SLH-DSA signature weighs 30 KB, so the head of a chain is signed every 15
+minutes in this mode (**Sign every**, at each run in the classic one): between two signatures, the
+newest seals are chained, and wait for the next signature, which the audit trail shows.
+
+Turned on for a trail sealed for months, the next signature is made at once, and it holds every seal
+before it: forging an old seal later, even with a quantum computer, would take another chain ending on
+the same SHA-512 hash. Nothing before is signed again.
+
+![The audit trail: calls and payloads sealed and signed post-quantum, anchored with a timestamp authority and a locked bucket, and the period verified intact](/img/mcp-studio-audit.png)
 
 #### Anchored with third parties
 
@@ -348,23 +364,31 @@ seals**. Every hour (or what you set), the gateway writes, for each organization
 the last seal of each chain — whose hash holds every seal before it — chained and signed like the
 seals, then:
 
-- has it **stamped by a timestamp authority** (RFC 3161): a third party signs that this hash existed
-  at that time. Any public or qualified authority works (FreeTSA, DigiCert, Sectigo, a qualified eIDAS
-  provider…), with the headers it wants (an API key) and the certificates you trust it for;
+- has it **stamped by timestamp authorities** (RFC 3161): third parties sign that this hash existed at
+  that time. Any public or qualified authority works (FreeTSA, DigiCert, Sectigo, a qualified eIDAS
+  provider…), with the headers it wants (an API key) and the certificates you trust it for. List
+  several and each one stamps every anchor;
 - **copies it to a bucket** (S3, or any server speaking its API) under
   `<prefix>/<organization>/anchors/<number>.json`, with the public keys (`keys.json`). With object lock
   in compliance mode, no one — the gateway included — can remove or rewrite a copy before its
   retention ends, and a copy is never written twice.
 
-Each step is optional, and an anchor waits for its timestamp while the authority can not be reached.
+Each step is optional, and an anchor waits for its timestamps while an authority can not be reached.
 The audit trail then says up to when it is anchored, and **Verify the period** also checks the anchors
 that hold the period: their timestamps (over the right hash, signed by a trusted authority) and their
 copies, read back from the bucket.
 
+For post-quantum timestamps, add the **MCP audit timestamp authority** plugin to a route of another
+Otoroshi — one you do not run with the same hands — once with ML-DSA-87 and once with
+SLH-DSA-SHA2-256s, and list both routes as authorities: a GET gives the certificate to trust. To start
+without a second Otoroshi, **Timestamp in process** has the gateway stamp its anchors itself, with both
+algorithms. It is not a third party — whoever holds the gateway holds its authority too — so the audit
+trail and the proof say so, and the copies of the bucket are what stays out of its reach.
+
 | Someone… | Found by |
 | --- | --- |
 | changes, removes or adds a call or a payload | its seal: Merkle root, count |
-| changes or removes a seal | its hash, its signature, the chain |
+| changes or removes a seal | its hash, the chain, the signature that holds it |
 | holds the key, and seals the trail again from scratch | the anchors: they hold the seals of before |
 | holds the key, and anchors again | the timestamps (over other hashes) and the copies of the bucket |
 | removes the last anchors | the bucket holds anchors the database does not |
@@ -372,17 +396,19 @@ copies, read back from the bucket.
 #### Proof for an auditor
 
 **Proof** downloads the seals of the period, their rows, the anchors that hold them, the public keys
-and the certificates of the timestamp authority. An auditor checks it away from the gateway, with node
-and openssl only, against the copies of the bucket and the root certificate of the authority they
-trust:
+and the certificates of the timestamp authorities. An auditor checks it away from the gateway, with
+node 24 and openssl only (3.5 or later for the post-quantum timestamps), against the copies of the
+bucket and the root certificate of the authority they trust:
 
 ```bash
 aws s3 sync s3://<bucket>/<prefix> ./copies
 node scripts/mcp-audit-verify.mjs audit-proof.json --keys ./copies/keys.json --copies ./copies --tsa-ca tsa-root.pem
 ```
 
-The script recomputes every Merkle root from the rows, every hash, checks every signature and chain,
-has openssl verify every timestamp (`openssl ts -verify`), and compares every anchor to its copy.
+The script recomputes every Merkle root from the rows, every hash, checks every signature (RSA, ECDSA,
+ML-DSA, SLH-DSA) and chain, has openssl verify every timestamp and its chain to the trusted
+certificates (`openssl cms -verify`, which knows the post-quantum algorithms), checks that each one is
+over the hash of its anchor, and compares every anchor to its copy.
 
 ## Publish in ChatGPT
 
@@ -462,8 +488,10 @@ MCP Studio is configured in the danger zone of Otoroshi, under the **MCP Studio*
 - **Default quotas** of the API keys it creates;
 - **Seal the audit trail**, **Key pair of the seals**, **Seal every** and **Seal the payloads too**:
   the seals of the audit trail (a user analytics exporter must be running);
+- **Post-quantum signatures** and **Sign every**: how the seals and the anchors are signed, and how
+  often the head of a chain is;
 - **Anchor the seals** and **Anchor every**: the anchors of the seals;
-- **Timestamp authority**, its **trusted certificates** (ids of certificates of Otoroshi, or PEM) and
-  its **headers**: where the anchors are stamped;
+- **Timestamp authorities**, their **trusted certificates** (ids of certificates of Otoroshi, or PEM)
+  and their **headers**, and **Timestamp in process**: where the anchors are stamped;
 - **Copies bucket**, **endpoint**, **region**, **access** and **secret keys** (vault references work),
   **prefix**, **path style access**, **object lock** and **retention**: where the anchors are copied.

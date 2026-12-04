@@ -99,12 +99,14 @@ trait McpStudioObserve extends McpStudioIdentity {
             anchors  <- McpAuditAnchors.status(s, pool, ws.tenant, config.timestamps.isDefined, config.copies.isDefined)
           } yield calls ++ Json.obj(
             "enabled" -> config.sealsEnabled,
-            "kid" -> McpAuditSealKeys.certIdOf(environment),
+            "post_quantum" -> config.sealsPostQuantum,
+            "sign_every_minutes" -> config.sealsSignEvery.toMinutes,
             "trails" -> Json.arr(calls, payloads ++ Json.obj("enabled" -> config.sealsPayloads)),
             "anchoring" -> (anchors ++ Json.obj(
               "enabled" -> config.anchoringEnabled,
               "every_minutes" -> config.anchorEvery.toMinutes,
-              "authority" -> config.timestamps.map(t => JsString(t.url)).getOrElse(JsNull).as[JsValue],
+              "authorities" -> config.timestamps.map(_.urls).getOrElse(Seq.empty[String]),
+              "internal_authority" -> config.timestamps.exists(_.internal),
               "copies" -> config.copies.map(c => JsString(c.describe)).getOrElse(JsNull).as[JsValue],
               "object_lock" -> config.copies.flatMap(_.lockMode).map(JsString.apply).getOrElse(JsNull).as[JsValue],
             )),
@@ -119,14 +121,15 @@ trait McpStudioObserve extends McpStudioIdentity {
         val to = call.form.select("to").asOpt[Long].map(java.time.Instant.ofEpochMilli).getOrElse(java.time.Instant.now())
         val from = call.form.select("from").asOpt[Long].map(java.time.Instant.ofEpochMilli).getOrElse(to.minusSeconds(24 * 3600))
         val config = McpStudioConfig.current(environment)
-        val algorithmOf = (kid: String) => McpAuditSealKeys.algorithmOf(kid)(using environment)
         withAnalyticsDb { (s, pool) =>
           for {
-            calls    <- McpAuditSeals.verify(s, pool, algorithmOf, ws.tenant, from, to, McpAuditSeals.Calls)
-            payloads <- McpAuditSeals.verify(s, pool, algorithmOf, ws.tenant, from, to, McpAuditSeals.Payloads)
+            keyOf    <- McpAuditSigners.lookup(environment)
+            internal <- McpAuditSigners.timestampCertificates(environment)
+            calls    <- McpAuditSeals.verify(s, pool, keyOf, ws.tenant, from, to, McpAuditSeals.Calls)
+            payloads <- McpAuditSeals.verify(s, pool, keyOf, ws.tenant, from, to, McpAuditSeals.Payloads)
             copier   <- McpAuditAnchoring.copier(environment, config)
             // the anchors made during the period, and the day after it: the ones that hold its seals
-            anchors  <- McpAuditAnchors.verify(s, pool, algorithmOf, ws.tenant, from, to.plusSeconds(24 * 3600), config.timestamps.map(_.trusted).getOrElse(Seq.empty), config.timestamps.isDefined, copier)
+            anchors  <- McpAuditAnchors.verify(s, pool, keyOf, ws.tenant, from, to.plusSeconds(24 * 3600), config.timestamps.map(_.trusted).getOrElse(Seq.empty), internal, config.timestamps.isDefined, copier)
           } yield {
             val trails = Seq(calls) ++ (if (config.sealsPayloads || payloads.select("last_seq").asOpt[Long].exists(_ > 0)) Seq(payloads) else Seq.empty)
             Json.obj(
@@ -139,14 +142,17 @@ trait McpStudioObserve extends McpStudioIdentity {
         }
       }
     },
-    // the public keys of the seals and of the anchors, to check them anywhere
+    // the public keys of the seals and of the anchors (PEM), and the certificates of the timestamp authority of the
+    // gateway, to check them anywhere
     route("GET", "/workspaces/:id/audit/_seal-keys") {
       withWorkspace { ws =>
         withAnalyticsDb { (s, pool) =>
           for {
-            seals   <- McpAuditSeals.kids(s, pool, ws.tenant)
-            anchors <- McpAuditAnchors.kids(s, pool, ws.tenant)
-          } yield McpAuditSealKeys.jwks(seals ++ anchors :+ McpAuditSealKeys.certIdOf(environment))
+            seals    <- McpAuditSeals.kids(s, pool, ws.tenant)
+            anchors  <- McpAuditAnchors.kids(s, pool, ws.tenant)
+            keyOf    <- McpAuditSigners.lookup(environment)
+            internal <- McpAuditSigners.timestampCertificates(environment)
+          } yield Json.obj("keys" -> McpAuditSealKeys.publicKeys(keyOf, seals ++ anchors), "internal_timestamp_authority" -> internal.map(McpAuditProof.pemOf))
         }
       }
     },
@@ -166,18 +172,22 @@ trait McpStudioObserve extends McpStudioIdentity {
             count    = plain.flatMap(_._2).map(_.select("count").asOpt[Int].getOrElse(0)).sum
             _        = if (withRows && count > McpAuditProof.MaxRows) throw badRequest(s"$count rows are sealed in this period, ${McpAuditProof.MaxRows} at most go with their seals: narrow the period")
             trails  <- if (withRows) Future.sequence(McpAuditSeals.Trails.map(t => McpAuditSeals.exportSeals(s, pool, ws.tenant, t, from, to, upTo(t.name), withRows = true).map(t -> _))) else Future.successful(plain)
-            kids     = (trails.flatMap(_._2) ++ anchors).flatMap(_.select("kid").asOpt[String]).distinct
+            kids     = (trails.flatMap(_._2) ++ anchors).flatMap(o => McpAuditSignatures.listOf(o.select("signatures").asOpt[JsValue].getOrElse(JsNull))).flatMap(_.select("kid").asOpt[String]).distinct
+            keyOf   <- McpAuditSigners.lookup(environment)
+            internal <- McpAuditSigners.timestampCertificates(environment)
           } yield Json.obj(
             "type" -> "mcp-audit-proof",
-            "v" -> 1,
+            "v" -> 2,
             "tenant" -> ws.tenant,
             "generated_at" -> java.time.Instant.now().toString,
             "from" -> from.toString,
             "to" -> to.toString,
-            "keys" -> McpAuditSealKeys.jwks(kids),
+            "keys" -> McpAuditSealKeys.publicKeys(keyOf, kids),
             "trails" -> JsArray(trails.filter(_._2.nonEmpty).map { case (t, seals) => Json.obj("trail" -> t.name, "columns" -> t.columns, "with_rows" -> withRows, "seals" -> seals) }),
             "anchors" -> anchors,
-            "timestamp_authority" -> config.timestamps.map(t => Json.obj("url" -> t.url, "trusted_certs" -> t.trusted.map(McpAuditProof.pemOf))).getOrElse(JsNull).as[JsValue],
+            "timestamp_authority" -> config.timestamps.map(t => Json.obj("urls" -> t.urls, "internal" -> t.internal, "trusted_certs" -> t.trusted.map(McpAuditProof.pemOf))).getOrElse(JsNull).as[JsValue],
+            // the timestamps of the authority of the gateway are checked against its own certificates: not a third party
+            "internal_timestamp_authority" -> internal.map(McpAuditProof.pemOf),
             "copies" -> config.copies.map(c => JsString(c.describe)).getOrElse(JsNull).as[JsValue],
           )
         }

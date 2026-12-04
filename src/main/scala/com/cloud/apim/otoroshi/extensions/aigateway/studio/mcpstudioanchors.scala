@@ -1,8 +1,6 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.studio
 
-import com.auth0.jwt.JWT
-import com.auth0.jwt.algorithms.Algorithm
-import com.cloud.apim.otoroshi.extensions.aigateway.studio.McpAuditSeals.{hex, run, sha256, unhex}
+import com.cloud.apim.otoroshi.extensions.aigateway.studio.McpAuditSeals.{hex, run, sha512, unhex}
 import io.vertx.sqlclient.{Pool, Row}
 import org.apache.pekko.http.scaladsl.model.{ContentTypes, StatusCodes}
 import org.apache.pekko.stream.Materializer
@@ -15,6 +13,7 @@ import org.bouncycastle.cert.X509CertificateHolder
 import org.bouncycastle.cert.jcajce.{JcaX509CertificateConverter, JcaX509CertificateHolder}
 import org.bouncycastle.cms.CMSSignedData
 import org.bouncycastle.cms.jcajce.JcaSimpleSignerInfoVerifierBuilder
+import org.bouncycastle.operator.DefaultAlgorithmNameFinder
 import org.bouncycastle.tsp.{TSPAlgorithms, TimeStampRequest, TimeStampRequestGenerator, TimeStampResponse, TimeStampToken}
 import otoroshi.env.Env
 import otoroshi.next.analytics.exporter.UserAnalyticsExporterSettings
@@ -44,25 +43,32 @@ import scala.util.{Failure, Success, Try}
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 /**
- * The timestamp authority of the anchors (RFC 3161 over http): its url, the headers it wants (an api key), and the
- * certificates it is trusted for, written in PEM or as ids of certificates of Otoroshi.
+ * The timestamp authorities of the anchors: RFC 3161 authorities over http (their urls, the headers they want, an api
+ * key, and the certificates they are trusted for, in PEM or as ids of certificates of Otoroshi), and the one of the
+ * gateway, in process (`internal`), which is not a third party.
  */
-final case class McpAuditTsaConfig(url: String, headers: Map[String, String], trustedPems: Seq[String], trustedRefs: Seq[String], timeout: FiniteDuration) {
+final case class McpAuditTsaConfig(urls: Seq[String], internal: Boolean, headers: Map[String, String], trustedPems: Seq[String], trustedRefs: Seq[String], timeout: FiniteDuration) {
   def trusted: Seq[X509Certificate] =
     (trustedPems.flatMap(McpAuditTimestamps.certificatesOf) ++ trustedRefs.flatMap(id => DynamicSSLEngineProvider.certificates.get(id).toSeq.flatMap(_.certificates))).distinct
+  /** the names of the authorities every anchor is stamped by */
+  def authorities: Seq[String] = urls ++ (if (internal) McpAuditCrypto.PostQuantum.map(McpAuditTimestampAuthority.nameOf) else Seq.empty)
   def resolved(env: Env)(using ec: ExecutionContext): Future[McpAuditTsaConfig] =
     Future.sequence(headers.toSeq.map { case (k, v) => env.vaults.fillSecretsAsync("mcp-studio-audit-tsa", v).map(k -> _) }).map(h => copy(headers = h.toMap))
 }
 
 object McpAuditTsaConfig {
-  def from(json: JsObject): Option[McpAuditTsaConfig] = json.select("url").asOptString.map(_.trim).filter(_.nonEmpty).map { url =>
-    McpAuditTsaConfig(
-      url = url,
+  def from(json: JsObject): Option[McpAuditTsaConfig] = {
+    val urls = (json.select("urls").asOpt[Seq[String]].getOrElse(Seq.empty) ++ json.select("url").asOptString.toSeq).map(_.trim).filter(_.nonEmpty).distinct
+    val internal = json.select("internal").asOptBoolean.getOrElse(false)
+    if (urls.isEmpty && !internal) None
+    else Some(McpAuditTsaConfig(
+      urls = urls,
+      internal = internal,
       headers = json.select("headers").asOpt[Map[String, String]].getOrElse(Map.empty),
       trustedPems = json.select("trusted_certs").asOpt[Seq[String]].getOrElse(json.select("trusted_certs").asOptString.toSeq).filter(_.trim.nonEmpty),
       trustedRefs = json.select("trusted_cert_refs").asOpt[Seq[String]].getOrElse(Seq.empty).map(_.trim).filter(_.nonEmpty),
       timeout = json.select("timeout_ms").asOpt[Long].filter(_ > 0).getOrElse(10000L).millis,
-    )
+    ))
   }
 }
 
@@ -104,10 +110,14 @@ object McpAuditTimestamps {
 
   final case class Stamp(token: Array[Byte], time: Instant)
 
-  /** what was found checking a token: its time, who signed it, whether they are trusted, and what is wrong */
-  final case class Check(time: Option[Instant], authority: Option[String], trusted: Option[Boolean], issues: Seq[String], warnings: Seq[String])
+  /**
+   * What was found checking a token: its time, who signed it and with what, whether they are trusted, whether it is the
+   * authority of the gateway itself, and what is wrong
+   */
+  final case class Check(time: Option[Instant], authority: Option[String], algorithm: Option[String], trusted: Option[Boolean], internal: Boolean, issues: Seq[String], warnings: Seq[String])
 
   type Post = (String, Seq[(String, String)], Array[Byte], FiniteDuration) => Future[(Int, Array[Byte])]
+  type Stamper = Array[Byte] => Future[Either[String, Stamp]]
 
   def certificatesOf(pem: String): Seq[X509Certificate] =
     Try(CertificateFactory.getInstance("X.509").generateCertificates(new ByteArrayInputStream(pem.trim.getBytes(StandardCharsets.UTF_8))).asScala.toSeq.collect { case c: X509Certificate => c })
@@ -116,7 +126,7 @@ object McpAuditTimestamps {
   def request(digest: Array[Byte]): TimeStampRequest = {
     val gen = new TimeStampRequestGenerator()
     gen.setCertReq(true)
-    gen.generate(TSPAlgorithms.SHA256, digest, new java.math.BigInteger(64, new SecureRandom()))
+    gen.generate(TSPAlgorithms.SHA512, digest, new java.math.BigInteger(64, new SecureRandom()))
   }
 
   /** the token of an answer of a timestamp authority, checked against the request (imprint, nonce) */
@@ -134,15 +144,20 @@ object McpAuditTimestamps {
     }
 
   /** asks a timestamp authority for a token over a digest */
-  def stamp(config: McpAuditTsaConfig, digest: Array[Byte], post: Post)(using ec: ExecutionContext): Future[Either[String, Stamp]] = {
+  def stamp(config: McpAuditTsaConfig, url: String, digest: Array[Byte], post: Post)(using ec: ExecutionContext): Future[Either[String, Stamp]] = {
     val req = request(digest)
-    post(config.url, ("Content-Type" -> "application/timestamp-query") +: config.headers.toSeq, req.getEncoded, config.timeout)
-      .map { case (status, body) => if (status != 200) Left(s"the timestamp authority answered with the status $status") else tokenOf(req, body) }
-      .recover { case e: Throwable => Left(s"the timestamp authority could not be reached: ${Option(e.getMessage).getOrElse(e.getClass.getSimpleName)}") }
+    post(url, ("Content-Type" -> "application/timestamp-query") +: config.headers.toSeq, req.getEncoded, config.timeout)
+      .map { case (status, body) => if (status != 200) Left(s"$url answered with the status $status") else tokenOf(req, body) }
+      .recover { case e: Throwable => Left(s"$url could not be reached: ${Option(e.getMessage).getOrElse(e.getClass.getSimpleName)}") }
   }
 
   def wsPost(env: Env): Post = (url, headers, body, timeout) =>
     env.Ws.url(url).withRequestTimeout(timeout).withHttpHeaders(headers*).post(body).map(r => (r.status, r.bodyAsBytes.toArray))(using env.otoroshiExecutionContext)
+
+  /** the authorities of the danger zone, each with how it stamps */
+  def stampers(env: Env, config: McpAuditTsaConfig)(using ec: ExecutionContext): Seq[(String, Stamper)] =
+    config.urls.map(url => url -> ((digest: Array[Byte]) => stamp(config, url, digest, wsPost(env)))) ++
+      (if (config.internal) McpAuditCrypto.PostQuantum.map(alg => McpAuditTimestampAuthority.nameOf(alg) -> McpAuditTimestampAuthority.stamper(env, alg)) else Seq.empty)
 
   private def trustedPath(signer: X509Certificate, others: Seq[X509Certificate], trusted: Seq[X509Certificate], at: java.util.Date): Either[String, Unit] =
     if (trusted.contains(signer)) Right(())
@@ -158,39 +173,48 @@ object McpAuditTimestamps {
     }.toEither.left.map(e => Option(e.getMessage).getOrElse(e.getClass.getSimpleName))
 
   /**
-   * Checks a token: it is over `digest` (SHA-256), it is signed by the certificate it names, and that certificate
-   * is one of `trusted` or chains to one of them (at the time of the token).
+   * Checks a token: it is over `digest` (SHA-512), it is signed by the certificate it names, and that certificate is
+   * one of `trusted` or chains to one of them (at the time of the token), or is one of the authority of the gateway
+   * (`internal`, trusted, with a warning: it is not a third party).
    */
-  def check(token: Array[Byte], digest: Array[Byte], trusted: Seq[X509Certificate]): Check =
+  def check(token: Array[Byte], digest: Array[Byte], trusted: Seq[X509Certificate], internal: Seq[X509Certificate] = Seq.empty): Check =
     Try {
       val tst = new TimeStampToken(new CMSSignedData(token))
       val info = tst.getTimeStampInfo
       val time = info.getGenTime.toInstant
       val issues = Seq.newBuilder[String]
       val warnings = Seq.newBuilder[String]
-      if (info.getMessageImprintAlgOID != TSPAlgorithms.SHA256) issues += "the timestamp is not over a SHA-256 hash"
+      if (info.getMessageImprintAlgOID != TSPAlgorithms.SHA512) issues += "the timestamp is not over a SHA-512 hash"
       if (!java.util.Arrays.equals(info.getMessageImprintDigest, digest)) issues += "the timestamp is the one of something else: it is not over the hash of the anchor"
-      val converter = new JcaX509CertificateConverter()
+      val converter = new JcaX509CertificateConverter().setProvider(McpAuditCrypto.provider)
       val inToken = tst.getCertificates.getMatches(null).asScala.toSeq.collect { case h: X509CertificateHolder => h }
-      val signer = (inToken ++ trusted.map(c => new JcaX509CertificateHolder(c))).find(h => tst.getSID.`match`(h))
+      val signer = (inToken ++ (trusted ++ internal).map(c => new JcaX509CertificateHolder(c))).find(h => tst.getSID.`match`(h))
+      val algorithm = Try(tst.toCMSSignedData.getSignerInfos.getSigners.asScala.head.getEncryptionAlgOID)
+        .toOption.map(oid => new DefaultAlgorithmNameFinder().getAlgorithmName(new org.bouncycastle.asn1.ASN1ObjectIdentifier(oid)))
       var trust: Option[Boolean] = None
+      var ours = false
       signer match {
         case None => issues += "the certificate of the timestamp authority is not in the token: its signature can not be checked"
         case Some(holder) =>
-          Try(tst.validate(new JcaSimpleSignerInfoVerifierBuilder().build(holder))) match {
+          Try(tst.validate(new JcaSimpleSignerInfoVerifierBuilder().setProvider(McpAuditCrypto.provider).build(holder))) match {
             case Failure(e) => issues += s"the signature of the timestamp is not valid: ${e.getMessage}"
             case Success(_) =>
           }
-          if (trusted.isEmpty) warnings += "no certificate is trusted for the timestamp authority: who signed the timestamp is not checked"
-          else trustedPath(converter.getCertificate(holder), inToken.map(converter.getCertificate), trusted, java.util.Date.from(time)) match {
+          val cert = converter.getCertificate(holder)
+          ours = internal.contains(cert)
+          if (ours) {
+            trust = Some(true)
+            warnings += "stamped by the timestamp authority of the gateway: not a third party"
+          } else if (trusted.isEmpty) warnings += "no certificate is trusted for the timestamp authority: who signed the timestamp is not checked"
+          else trustedPath(cert, inToken.map(converter.getCertificate), trusted, java.util.Date.from(time)) match {
             case Left(err) => trust = Some(false); issues += s"the timestamp authority is not a trusted one ($err)"
             case Right(_)  => trust = Some(true)
           }
       }
-      Check(Some(time), signer.map(_.getSubject.toString), trust, issues.result(), warnings.result())
+      Check(Some(time), signer.map(_.getSubject.toString), algorithm, trust, ours, issues.result(), warnings.result())
     } match {
       case Success(c) => c
-      case Failure(e) => Check(None, None, None, Seq(s"the timestamp is not a valid token: ${e.getMessage}"), Seq.empty)
+      case Failure(e) => Check(None, None, None, None, false, Seq(s"the timestamp is not a valid token: ${e.getMessage}"), Seq.empty)
     }
 }
 
@@ -276,18 +300,20 @@ final class S3AuditCopier(config: McpAuditCopiesConfig)(using ec: ExecutionConte
  * leader writes, for each tenant, the heads of its chains of seals (the last seal of each trail, whose hash holds all
  * the seals before it) in an anchor, itself chained and signed like the seals. An anchor is then
  *
- *  - stamped by a timestamp authority (RFC 3161): a third party signs that its hash existed at a given time;
+ *  - stamped by timestamp authorities (RFC 3161): third parties sign that its hash existed at a given time (the
+ *    authority of the gateway, in process, is not one: a warning says so);
  *  - copied to a bucket (S3, object lock): a third party keeps it out of reach of the gateway.
  *
  * Someone holding the key of the seals can seal a trail again from scratch, the seals then verify; what they can not
  * do is change what was stamped and copied: the seals sealed again are not the ones the anchors hold, the anchors made
  * again are not the ones stamped (their timestamps are for other hashes) nor the ones in the bucket.
  *
- * Both are optional, apart: an anchor waits for its timestamp before being copied, so the copy holds it.
+ * Both are optional, apart: an anchor waits for the timestamps of all the authorities before being copied, so the copy
+ * holds them.
  */
 object McpAuditAnchors {
 
-  val Version = 1
+  val Version = 2
   private val logger = Logger("otoroshi-extension-mcp-studio-audit-seals")
 
   final case class TrailHead(trail: String, seq: Long, toUs: Long, hash: String) {
@@ -303,9 +329,11 @@ object McpAuditAnchors {
     s"mcp-audit-anchor|v$Version|$tenant|$seq|$anchoredUs|${heads.sortBy(_.trail).map(h => s"${h.trail}:${h.seq}:${h.toUs}:${h.hash}").mkString(",")}|$prev"
 
   def hashOf(tenant: String, seq: Long, anchoredUs: Long, heads: Seq[TrailHead], prev: String): String =
-    hex(sha256(canonical(tenant, seq, anchoredUs, heads, prev).getBytes(StandardCharsets.UTF_8)))
+    hex(sha512(canonical(tenant, seq, anchoredUs, heads, prev).getBytes(StandardCharsets.UTF_8)))
 
-  def table(s: UserAnalyticsExporterSettings): String = s.prefixedTable("cloudapim_mcp_audit_anchors")
+  def messageOf(hash: String): Array[Byte] = McpAuditCrypto.messageOf("anchor", hash)
+
+  def table(s: UserAnalyticsExporterSettings): String = s.prefixedTable("cloudapim_mcp_anchors")
   private def seals(s: UserAnalyticsExporterSettings): String = McpAuditSeals.table(s)
 
   def createSql(s: UserAnalyticsExporterSettings): Seq[String] = Seq(
@@ -317,11 +345,9 @@ object McpAuditAnchors {
        |  heads          TEXT        NOT NULL,
        |  prev_hash      TEXT        NOT NULL,
        |  hash           TEXT        NOT NULL,
-       |  kid            TEXT        NOT NULL,
-       |  signature      TEXT        NOT NULL,
-       |  tsa_url        TEXT,
-       |  tsa_token      TEXT,
-       |  tsa_time       TIMESTAMPTZ,
+       |  signatures     JSONB       NOT NULL,
+       |  timestamps     JSONB       NOT NULL DEFAULT '[]'::jsonb,
+       |  stamped        BOOLEAN     NOT NULL DEFAULT false,
        |  tsa_attempts   INTEGER     NOT NULL DEFAULT 0,
        |  tsa_tried_at   TIMESTAMPTZ,
        |  tsa_error      TEXT,
@@ -333,12 +359,14 @@ object McpAuditAnchors {
        |  copy_error     TEXT,
        |  PRIMARY KEY (tenant, seq)
        |);""".stripMargin,
-    s"CREATE INDEX IF NOT EXISTS idx_${s.tablePrefix}_camanchor_at ON ${table(s)} (tenant, anchored_at);",
-    s"CREATE INDEX IF NOT EXISTS idx_${s.tablePrefix}_camanchor_pending ON ${table(s)} (anchored_at) WHERE tsa_token IS NULL OR copied_at IS NULL;",
+    s"CREATE INDEX IF NOT EXISTS idx_${s.tablePrefix}_camanchors_at ON ${table(s)} (tenant, anchored_at);",
+    s"CREATE INDEX IF NOT EXISTS idx_${s.tablePrefix}_camanchors_pending ON ${table(s)} (anchored_at) WHERE NOT stamped OR copied_at IS NULL;",
   )
 
   def ensureTables(s: UserAnalyticsExporterSettings, pool: Pool)(using ec: ExecutionContext): Future[Unit] =
     McpAuditSeals.ensureTable(s, pool).flatMap(_ => McpAuditSeals.ensure(table(s), createSql(s), pool))
+
+  private val Columns = "tenant, seq, anchored_at, anchored_us, heads, prev_hash, hash, signatures::text AS signatures, timestamps::text AS timestamps, stamped, tsa_attempts, tsa_tried_at, tsa_error, copy_key, copy_version, copied_at, copy_error"
 
   private def micros(i: Instant): Long = i.getEpochSecond * 1000000L + i.getNano / 1000L
   private def instantOf(us: Long): Instant = Instant.ofEpochSecond(us / 1000000L, (us % 1000000L) * 1000L)
@@ -348,40 +376,28 @@ object McpAuditAnchors {
   def latestPathOf(tenant: String): String = s"${safe(tenant)}/latest.json"
   val KeysPath = "keys.json"
 
+  private def signaturesOf(r: Row): JsValue = Option(r.getString("signatures")).flatMap(t => Try(Json.parse(t)).toOption).getOrElse(JsArray())
+  private def timestampsOf(r: Row): Seq[JsObject] = Option(r.getString("timestamps")).flatMap(t => Try(Json.parse(t).as[Seq[JsObject]]).toOption).getOrElse(Seq.empty)
+
   /** the last seal of each trail of a tenant */
   def headsNow(s: UserAnalyticsExporterSettings, pool: Pool, tenant: String)(using ec: ExecutionContext): Future[Seq[TrailHead]] =
     run(pool, s"SELECT DISTINCT ON (trail) trail, seq, to_us, hash FROM ${seals(s)} WHERE tenant = $$1 ORDER BY trail, seq DESC", Seq(tenant))
       .map(_.map(r => TrailHead(r.getString("trail"), r.getLong("seq").longValue(), r.getLong("to_us").longValue(), r.getString("hash"))))
 
   private def lastOf(s: UserAnalyticsExporterSettings, pool: Pool, tenant: String)(using ec: ExecutionContext): Future[Option[Row]] =
-    run(pool, s"SELECT * FROM ${table(s)} WHERE tenant = $$1 ORDER BY seq DESC LIMIT 1", Seq(tenant)).map(_.headOption)
-
-  def sign(algorithm: Algorithm, kid: String, tenant: String, seq: Long, anchoredUs: Long, heads: Seq[TrailHead], prev: String, hash: String): String =
-    JWT.create()
-      .withKeyId(kid)
-      .withIssuer(McpAuditSeals.Issuer)
-      .withIssuedAt(java.util.Date.from(Instant.now()))
-      .withClaim("kind", "anchor")
-      .withClaim("v", Integer.valueOf(Version))
-      .withClaim("tenant", tenant)
-      .withClaim("seq", java.lang.Long.valueOf(seq))
-      .withClaim("at_us", java.lang.Long.valueOf(anchoredUs))
-      .withClaim("heads", headsText(heads))
-      .withClaim("prev", prev)
-      .withClaim("hash", hash)
-      .sign(algorithm)
+    run(pool, s"SELECT $Columns FROM ${table(s)} WHERE tenant = $$1 ORDER BY seq DESC LIMIT 1", Seq(tenant)).map(_.headOption)
 
   /** anchors the heads of every tenant whose last anchor is older than `every` and something was sealed since */
-  def makeAll(s: UserAnalyticsExporterSettings, pool: Pool, kid: String, algorithm: Algorithm, every: FiniteDuration, now: Instant = Instant.now())(using ec: ExecutionContext): Future[Seq[JsObject]] =
+  def makeAll(s: UserAnalyticsExporterSettings, pool: Pool, signer: McpAuditSigner, every: FiniteDuration, now: Instant = Instant.now())(using ec: ExecutionContext): Future[Seq[JsObject]] =
     for {
       _       <- ensureTables(s, pool)
       tenants <- McpAuditSeals.tenantsOf(pool, seals(s))
       made    <- tenants.foldLeft(Future.successful(Seq.empty[JsObject])) { (acc, tenant) =>
-        acc.flatMap(done => makeFor(s, pool, kid, algorithm, tenant, every, now).map(done ++ _))
+        acc.flatMap(done => makeFor(s, pool, signer, tenant, every, now).map(done ++ _))
       }
     } yield made
 
-  def makeFor(s: UserAnalyticsExporterSettings, pool: Pool, kid: String, algorithm: Algorithm, tenant: String, every: FiniteDuration, now: Instant)(using ec: ExecutionContext): Future[Option[JsObject]] =
+  def makeFor(s: UserAnalyticsExporterSettings, pool: Pool, signer: McpAuditSigner, tenant: String, every: FiniteDuration, now: Instant)(using ec: ExecutionContext): Future[Option[JsObject]] =
     for {
       heads <- headsNow(s, pool, tenant)
       last  <- lastOf(s, pool, tenant)
@@ -391,14 +407,16 @@ object McpAuditAnchors {
         if (heads.isEmpty || same || !due) Future.successful(None)
         else {
           val seq = last.map(_.getLong("seq").longValue() + 1).getOrElse(1L)
-          val prev = last.map(_.getString("hash")).getOrElse(McpAuditSeals.Genesis.hash)
+          val prev = last.map(_.getString("hash")).getOrElse(McpAuditSeals.Zero)
           val us = micros(now)
           val hash = hashOf(tenant, seq, us, heads, prev)
-          run(pool,
-            s"""INSERT INTO ${table(s)} (tenant, seq, anchored_at, anchored_us, heads, prev_hash, hash, kid, signature)
-               |VALUES ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8, $$9) ON CONFLICT DO NOTHING RETURNING seq""".stripMargin,
-            Seq(tenant, java.lang.Long.valueOf(seq), odt(instantOf(us)), java.lang.Long.valueOf(us), headsText(heads), prev, hash, kid, sign(algorithm, kid, tenant, seq, us, heads, prev, hash))
-          ).map(inserted => inserted.headOption.map(_ => Json.obj("tenant" -> tenant, "seq" -> seq, "hash" -> hash, "heads" -> JsArray(heads.map(_.json)))))
+          Future(signer.sign(messageOf(hash))).flatMap { signatures =>
+            run(pool,
+              s"""INSERT INTO ${table(s)} (tenant, seq, anchored_at, anchored_us, heads, prev_hash, hash, signatures)
+                 |VALUES ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8::text::jsonb) ON CONFLICT DO NOTHING RETURNING seq""".stripMargin,
+              Seq(tenant, java.lang.Long.valueOf(seq), odt(instantOf(us)), java.lang.Long.valueOf(us), headsText(heads), prev, hash, Json.stringify(signatures))
+            ).map(inserted => inserted.headOption.map(_ => Json.obj("tenant" -> tenant, "seq" -> seq, "hash" -> hash, "heads" -> JsArray(heads.map(_.json)))))
+          }
         }
       }
     } yield made
@@ -406,23 +424,34 @@ object McpAuditAnchors {
   // a step failed, its next try waits a little longer each time, an hour at most
   private val Backoff = "least(60, power(2, ATTEMPTS)) * interval '1 minute'"
 
-  /** stamps the anchors that have no timestamp yet, `limit` at most: gives how many were stamped */
-  def stampPending(s: UserAnalyticsExporterSettings, pool: Pool, url: String, stamp: Array[Byte] => Future[Either[String, McpAuditTimestamps.Stamp]], limit: Int = 10)(using ec: ExecutionContext): Future[Int] =
-    ensureTables(s, pool).flatMap { _ =>
+  /**
+   * Has the anchors not stamped yet stamped by the authorities that did not stamp them yet, `limit` anchors at most: an
+   * anchor is stamped once every authority did. Gives how many anchors were stamped.
+   */
+  def stampPending(s: UserAnalyticsExporterSettings, pool: Pool, authorities: Seq[(String, McpAuditTimestamps.Stamper)], limit: Int = 10)(using ec: ExecutionContext): Future[Int] =
+    if (authorities.isEmpty) Future.successful(0)
+    else ensureTables(s, pool).flatMap { _ =>
       run(pool,
-        s"""SELECT tenant, seq, hash FROM ${table(s)} WHERE tsa_token IS NULL
+        s"""SELECT tenant, seq, hash, timestamps::text AS timestamps FROM ${table(s)} WHERE NOT stamped
            |AND (tsa_tried_at IS NULL OR tsa_tried_at < now() - ${Backoff.replace("ATTEMPTS", "tsa_attempts")}) ORDER BY anchored_at LIMIT $limit""".stripMargin)
     }.flatMap { rows =>
       rows.foldLeft(Future.successful(0)) { (acc, row) =>
         acc.flatMap { done =>
           val key: Seq[AnyRef] = Seq(row.getString("tenant"), row.getLong("seq"))
-          stamp(unhex(row.getString("hash"))).flatMap {
-            case Right(st) =>
-              run(pool, s"UPDATE ${table(s)} SET tsa_url = $$3, tsa_token = $$4, tsa_time = $$5, tsa_error = NULL, tsa_tried_at = now(), tsa_attempts = tsa_attempts + 1 WHERE tenant = $$1 AND seq = $$2",
-                key ++ Seq(url, Base64.getEncoder.encodeToString(st.token), odt(st.time))).map(_ => done + 1)
-            case Left(err) =>
-              logger.warn(s"the anchor ${row.getLong("seq")} of ${row.getString("tenant")} could not be stamped: $err")
-              run(pool, s"UPDATE ${table(s)} SET tsa_error = $$3, tsa_tried_at = now(), tsa_attempts = tsa_attempts + 1 WHERE tenant = $$1 AND seq = $$2", key :+ err).map(_ => done)
+          val existing = timestampsOf(row)
+          val missing = authorities.filterNot { case (name, _) => existing.exists(_.select("authority").asOpt[String].contains(name)) }
+          missing.foldLeft(Future.successful((existing, Seq.empty[String]))) { case (acc2, (name, stamper)) =>
+            acc2.flatMap { case (stamps, errors) =>
+              stamper(unhex(row.getString("hash"))).map {
+                case Right(st) => (stamps :+ Json.obj("authority" -> name, "time" -> st.time.toString, "token" -> Base64.getEncoder.encodeToString(st.token)), errors)
+                case Left(err) => (stamps, errors :+ err)
+              }
+            }
+          }.flatMap { case (stamps, errors) =>
+            if (errors.nonEmpty) logger.warn(s"the anchor ${row.getLong("seq")} of ${row.getString("tenant")} could not be stamped: ${errors.mkString(", ")}")
+            val complete = errors.isEmpty
+            run(pool, s"UPDATE ${table(s)} SET timestamps = $$3::text::jsonb, stamped = $$4, tsa_error = $$5, tsa_tried_at = now(), tsa_attempts = tsa_attempts + 1 WHERE tenant = $$1 AND seq = $$2",
+              key ++ Seq(Json.stringify(JsArray(stamps)), java.lang.Boolean.valueOf(complete), (if (complete) null else errors.mkString(", ")))).map(_ => if (complete) done + 1 else done)
           }
         }
       }
@@ -445,23 +474,20 @@ object McpAuditAnchors {
       "prev_hash" -> r.getString("prev_hash"),
       "hash" -> r.getString("hash"),
       "canonical" -> canonical(tenant, seq, us, heads, r.getString("prev_hash")),
-      "kid" -> r.getString("kid"),
-      "signature" -> r.getString("signature"),
-      "timestamp" -> Option(r.getString("tsa_token")).map { token =>
-        Json.obj("authority" -> r.getString("tsa_url"), "time" -> Option(r.getOffsetDateTime("tsa_time")).map(t => JsString(t.toInstant.toString)).getOrElse(JsNull).as[JsValue], "token" -> token)
-      }.getOrElse(JsNull).as[JsValue],
+      "signatures" -> signaturesOf(r),
+      "timestamps" -> JsArray(timestampsOf(r)),
     )
   }
 
   /**
-   * Copies the anchors not copied yet, `limit` at most, the ones stamped only when `stamped` (a timestamp authority
-   * is set), then the last anchor of each tenant copied (`latest.json`) and the public keys of the seals
-   * (`keys.json`). Gives how many were copied.
+   * Copies the anchors not copied yet, `limit` at most, the ones stamped only when `stamped` (timestamp authorities are
+   * set), then the last anchor of each tenant copied (`latest.json`) and the public keys (`keys.json`). Gives how many
+   * were copied.
    */
   def copyPending(s: UserAnalyticsExporterSettings, pool: Pool, copier: McpAuditCopier, stamped: Boolean, keys: => Future[JsObject], limit: Int = 10)(using ec: ExecutionContext): Future[Int] =
     ensureTables(s, pool).flatMap { _ =>
       run(pool,
-        s"""SELECT * FROM ${table(s)} WHERE copied_at IS NULL AND (NOT $$1::boolean OR tsa_token IS NOT NULL)
+        s"""SELECT $Columns FROM ${table(s)} WHERE copied_at IS NULL AND (NOT $$1::boolean OR stamped)
            |AND (copy_tried_at IS NULL OR copy_tried_at < now() - ${Backoff.replace("ATTEMPTS", "copy_attempts")}) ORDER BY anchored_at LIMIT $limit""".stripMargin,
         Seq(java.lang.Boolean.valueOf(stamped)))
     }.flatMap { rows =>
@@ -494,7 +520,7 @@ object McpAuditAnchors {
         else {
           val latest = tenants.toSeq.foldLeft(Future.successful(())) { (acc, tenant) =>
             acc.flatMap { _ =>
-              run(pool, s"SELECT * FROM ${table(s)} WHERE tenant = $$1 AND copied_at IS NOT NULL ORDER BY seq DESC LIMIT 1", Seq(tenant)).flatMap {
+              run(pool, s"SELECT $Columns FROM ${table(s)} WHERE tenant = $$1 AND copied_at IS NOT NULL ORDER BY seq DESC LIMIT 1", Seq(tenant)).flatMap {
                 case Seq(row) => copier.put(latestPathOf(tenant), ByteString(Json.prettyPrint(documentOf(row))), locked = false).map(_ => ())
                 case _        => Future.successful(())
               }
@@ -505,24 +531,29 @@ object McpAuditAnchors {
       }
     }
 
+  private val KidsOf = "SELECT DISTINCT jsonb_array_elements(signatures)->>'kid' AS kid FROM"
+
   /** the keys that signed the seals and the anchors */
   def allKids(s: UserAnalyticsExporterSettings, pool: Pool)(using ec: ExecutionContext): Future[Seq[String]] =
-    ensureTables(s, pool).flatMap(_ => run(pool, s"SELECT DISTINCT kid FROM ${seals(s)} UNION SELECT DISTINCT kid FROM ${table(s)}").map(_.map(_.getString("kid"))))
+    ensureTables(s, pool).flatMap(_ => run(pool, s"$KidsOf ${seals(s)} WHERE signatures IS NOT NULL UNION $KidsOf ${table(s)}").map(_.flatMap(r => Option(r.getString("kid")))))
 
   def kids(s: UserAnalyticsExporterSettings, pool: Pool, tenant: String)(using ec: ExecutionContext): Future[Seq[String]] =
-    ensureTables(s, pool).flatMap(_ => run(pool, s"SELECT DISTINCT kid FROM ${table(s)} WHERE tenant = $$1", Seq(tenant)).map(_.map(_.getString("kid"))))
+    ensureTables(s, pool).flatMap(_ => run(pool, s"$KidsOf ${table(s)} WHERE tenant = $$1", Seq(tenant)).map(_.flatMap(r => Option(r.getString("kid")))))
 
   private def doneOf(r: Row, stamped: Boolean, copied: Boolean): Boolean =
-    (!stamped || r.getString("tsa_token") != null) && (!copied || r.getOffsetDateTime("copied_at") != null)
+    (!stamped || r.getBoolean("stamped").booleanValue()) && (!copied || r.getOffsetDateTime("copied_at") != null)
 
   private def anchoredUntil(r: Option[Row]): JsObject =
     Json.obj("anchored_until" -> r.map(row => JsObject(headsOf(row.getString("heads")).map(h => h.trail -> JsNumber(h.toUs / 1000L)))).getOrElse(JsNull).as[JsValue])
+
+  private def stampedAt(r: Row): JsValue =
+    timestampsOf(r).flatMap(_.select("time").asOpt[String]).flatMap(t => Try(Instant.parse(t)).toOption).maxOption.map(t => JsNumber(t.toEpochMilli)).getOrElse(JsNull)
 
   /** the last anchor of a tenant, the last one done (stamped and copied when they are set), and what is waiting */
   def status(s: UserAnalyticsExporterSettings, pool: Pool, tenant: String, stamped: Boolean, copied: Boolean)(using ec: ExecutionContext): Future[JsObject] =
     for {
       _       <- ensureTables(s, pool)
-      rows    <- run(pool, s"SELECT * FROM ${table(s)} WHERE tenant = $$1 ORDER BY seq DESC LIMIT 200", Seq(tenant))
+      rows    <- run(pool, s"SELECT $Columns FROM ${table(s)} WHERE tenant = $$1 ORDER BY seq DESC LIMIT 200", Seq(tenant))
     } yield {
       val done = rows.find(r => doneOf(r, stamped, copied))
       val last = rows.headOption
@@ -530,45 +561,48 @@ object McpAuditAnchors {
         "last" -> last.map(r => Json.obj(
           "seq" -> r.getLong("seq").longValue(),
           "anchored_at" -> r.getOffsetDateTime("anchored_at").toInstant.toEpochMilli,
-          "stamped_at" -> Option(r.getOffsetDateTime("tsa_time")).map(t => JsNumber(t.toInstant.toEpochMilli)).getOrElse(JsNull).as[JsValue],
+          "stamped_at" -> (if (r.getBoolean("stamped").booleanValue()) stampedAt(r) else JsNull),
           "copied_at" -> Option(r.getOffsetDateTime("copied_at")).map(t => JsNumber(t.toInstant.toEpochMilli)).getOrElse(JsNull).as[JsValue],
           "tsa_error" -> Option(r.getString("tsa_error")).map(JsString.apply).getOrElse(JsNull).as[JsValue],
           "copy_error" -> Option(r.getString("copy_error")).map(JsString.apply).getOrElse(JsNull).as[JsValue],
+          "algorithms" -> McpAuditSignatures.algsOf(signaturesOf(r)),
+          "authorities" -> timestampsOf(r).flatMap(_.select("authority").asOpt[String]),
         )).getOrElse(JsNull).as[JsValue],
-        "waiting_stamp" -> (if (stamped) rows.count(_.getString("tsa_token") == null) else 0),
+        "waiting_stamp" -> (if (stamped) rows.count(r => !r.getBoolean("stamped").booleanValue()) else 0),
         "waiting_copy" -> (if (copied) rows.count(_.getOffsetDateTime("copied_at") == null) else 0),
       ) ++ anchoredUntil(done)
     }
 
   private def same(doc: JsValue, r: Row): Boolean =
     doc.select("hash").asOpt[String].contains(r.getString("hash")) &&
-      doc.select("signature").asOpt[String].contains(r.getString("signature")) &&
+      doc.select("signatures").asOpt[JsValue].contains(signaturesOf(r)) &&
       doc.select("prev_hash").asOpt[String].contains(r.getString("prev_hash")) &&
-      doc.select("timestamp").select("token").asOpt[String] == Option(r.getString("tsa_token"))
+      doc.select("timestamps").asOpt[Seq[JsObject]].getOrElse(Seq.empty).flatMap(_.select("token").asOpt[String]) == timestampsOf(r).flatMap(_.select("token").asOpt[String])
 
   /**
-   * Checks the anchors of a tenant made from `from` to `to` (`maxAnchors` at most): their hash, signature and chain,
-   * the seals they hold against the seals of the table, their timestamp, and their copy in the bucket.
+   * Checks the anchors of a tenant made from `from` to `to` (`maxAnchors` at most): their hash, signatures and chain,
+   * the seals they hold against the seals of the table, their timestamps, and their copy in the bucket.
    */
   def verify(
       s: UserAnalyticsExporterSettings,
       pool: Pool,
-      algorithmOf: String => Option[Algorithm],
+      keyOf: String => Option[McpAuditPublicKey],
       tenant: String,
       from: Instant,
       to: Instant,
       trusted: Seq[X509Certificate],
+      internal: Seq[X509Certificate],
       stamped: Boolean,
       copier: Option[McpAuditCopier],
       maxAnchors: Int = 100
   )(using ec: ExecutionContext): Future[JsObject] =
     for {
       _       <- ensureTables(s, pool)
-      rows    <- run(pool, s"SELECT * FROM ${table(s)} WHERE tenant = $$1 AND anchored_at >= $$2 AND anchored_at <= $$3 ORDER BY seq LIMIT $maxAnchors",
+      rows    <- run(pool, s"SELECT $Columns FROM ${table(s)} WHERE tenant = $$1 AND anchored_at >= $$2 AND anchored_at <= $$3 ORDER BY seq LIMIT $maxAnchors",
         Seq(tenant, odt(from), odt(to)))
       before  <- rows.headOption.map(_.getLong("seq").longValue()).filter(_ > 1) match {
         case Some(seq) => run(pool, s"SELECT seq, hash FROM ${table(s)} WHERE tenant = $$1 AND seq = $$2", Seq(tenant, java.lang.Long.valueOf(seq - 1))).map(_.headOption.map(r => (r.getLong("seq").longValue(), r.getString("hash"))).orElse(Some((-1L, ""))))
-        case None      => Future.successful(Some((0L, McpAuditSeals.Genesis.hash)))
+        case None      => Future.successful(Some((0L, McpAuditSeals.Zero)))
       }
       heads    = rows.flatMap(r => headsOf(r.getString("heads")))
       stored  <- if (heads.isEmpty) Future.successful(Map.empty[(String, Long), String])
@@ -600,16 +634,7 @@ object McpAuditAnchors {
         val hash = r.getString("hash")
         val prevHash = r.getString("prev_hash")
         if (hashOf(tenant, seq, us, anchorHeads, prevHash) != hash) issues += "the anchor was changed: its hash is not the one of what it holds"
-        algorithmOf(r.getString("kid")) match {
-          case None => issues += s"its key ${r.getString("kid")} is gone: its signature can not be checked"
-          case Some(algorithm) =>
-            Try(JWT.require(algorithm).withIssuer(McpAuditSeals.Issuer).build().verify(r.getString("signature"))).toOption match {
-              case None => issues += "its signature is not valid"
-              case Some(jwt) =>
-                if (jwt.getClaim("hash").asString() != hash || jwt.getClaim("tenant").asString() != tenant || jwt.getClaim("seq").asLong() != seq || jwt.getClaim("kind").asString() != "anchor")
-                  issues += "its signature is the one of another anchor"
-            }
-        }
+        issues ++= McpAuditSignatures.check(signaturesOf(r), messageOf(hash), keyOf)
         prev match {
           case Some((p, _)) if p < 0              => issues += "the anchor before it is missing"
           case Some((p, _)) if p != seq - 1       => issues += s"the anchors ${p + 1} to ${seq - 1} are missing"
@@ -624,18 +649,29 @@ object McpAuditAnchors {
             case _                         =>
           }
         }
-        val check = Option(r.getString("tsa_token")).map { token =>
-          val c = McpAuditTimestamps.check(Base64.getDecoder.decode(token), unhex(hash), trusted)
-          issues ++= c.issues
-          warnings ++= c.warnings
-          c.time.foreach { t =>
-            val made = instantOf(us)
-            if (t.isBefore(made.minusSeconds(300))) issues += "it was stamped before it was made"
-            else if (t.isAfter(made.plus(1, ChronoUnit.DAYS))) warnings += s"it was stamped ${java.time.Duration.between(made, t).toHours} hours after it was made"
+        val made = instantOf(us)
+        val checks = timestampsOf(r).map { ts =>
+          val name = ts.select("authority").asOpt[String].getOrElse("?")
+          val c = ts.select("token").asOpt[String].flatMap(t => Try(Base64.getDecoder.decode(t)).toOption) match {
+            case None        => McpAuditTimestamps.Check(None, None, None, None, false, Seq("its token is not readable"), Seq.empty)
+            case Some(token) => McpAuditTimestamps.check(token, unhex(hash), trusted, internal)
           }
-          c
+          issues ++= c.issues.map(i => s"$i ($name)")
+          warnings ++= c.warnings.map(w => s"$w ($name)")
+          c.time.foreach { t =>
+            if (t.isBefore(made.minusSeconds(300))) issues += s"it was stamped before it was made ($name)"
+            else if (t.isAfter(made.plus(1, ChronoUnit.DAYS))) warnings += s"it was stamped ${java.time.Duration.between(made, t).toHours} hours after it was made ($name)"
+          }
+          Json.obj(
+            "authority" -> name,
+            "time" -> c.time.map(t => JsNumber(t.toEpochMilli)).getOrElse(JsNull).as[JsValue],
+            "signer" -> c.authority.map(JsString.apply).getOrElse(JsNull).as[JsValue],
+            "algorithm" -> c.algorithm.map(JsString.apply).getOrElse(JsNull).as[JsValue],
+            "trusted" -> c.trusted.map(JsBoolean.apply).getOrElse(JsNull).as[JsValue],
+            "internal" -> c.internal,
+          )
         }
-        if (check.isEmpty && stamped) warnings += Option(r.getString("tsa_error")).map(e => s"not stamped yet: $e").getOrElse("not stamped yet")
+        if (stamped && !r.getBoolean("stamped").booleanValue()) warnings += Option(r.getString("tsa_error")).map(e => s"not stamped yet: $e").getOrElse("not stamped yet")
         copier.foreach { c =>
           val copied = r.getString("copy_key") != null
           copies.get(seq) match {
@@ -655,17 +691,17 @@ object McpAuditAnchors {
         val all = issues.result()
         Json.obj(
           "seq" -> seq,
-          "anchored_at" -> instantOf(us).toEpochMilli,
+          "anchored_at" -> made.toEpochMilli,
           "heads" -> JsArray(anchorHeads.map(_.json)),
           "hash" -> hash,
-          "stamped_at" -> check.flatMap(_.time).map(t => JsNumber(t.toEpochMilli)).getOrElse(JsNull).as[JsValue],
-          "authority" -> check.flatMap(_.authority).map(JsString.apply).getOrElse(JsNull).as[JsValue],
-          "authority_trusted" -> check.flatMap(_.trusted).map(JsBoolean.apply).getOrElse(JsNull).as[JsValue],
+          "signatures" -> McpAuditSignatures.describe(signaturesOf(r)),
+          "timestamps" -> checks,
+          "stamped_at" -> stampedAt(r),
           "copied_at" -> Option(r.getOffsetDateTime("copied_at")).map(t => JsNumber(t.toInstant.toEpochMilli)).getOrElse(JsNull).as[JsValue],
           "copy" -> Option(r.getString("copy_key")).map(k => JsString(copier.map(c => s"${c.describe}/$k").getOrElse(k))).getOrElse(JsNull).as[JsValue],
           "ok" -> all.isEmpty,
           "issues" -> all,
-          "warnings" -> warnings.result(),
+          "warnings" -> warnings.result().distinct,
         )
       }
       val generalIssues = next match {
@@ -689,7 +725,7 @@ object McpAuditAnchors {
   /** the anchors of a tenant made from `from` to `to`, as documents, for the auditors */
   def exportAnchors(s: UserAnalyticsExporterSettings, pool: Pool, tenant: String, from: Instant, to: Instant, maxAnchors: Int = 500)(using ec: ExecutionContext): Future[Seq[JsObject]] =
     ensureTables(s, pool).flatMap { _ =>
-      run(pool, s"SELECT * FROM ${table(s)} WHERE tenant = $$1 AND anchored_at >= $$2 AND anchored_at <= $$3 ORDER BY seq LIMIT $maxAnchors", Seq(tenant, odt(from), odt(to)))
+      run(pool, s"SELECT $Columns FROM ${table(s)} WHERE tenant = $$1 AND anchored_at >= $$2 AND anchored_at <= $$3 ORDER BY seq LIMIT $maxAnchors", Seq(tenant, odt(from), odt(to)))
         .map(_.map(documentOf))
     }
 }
@@ -697,8 +733,7 @@ object McpAuditAnchors {
 object McpAuditProof {
   // the rows that go with their seals in a proof, at most: past them, a shorter period
   val MaxRows = 50000
-  def pemOf(cert: X509Certificate): String =
-    s"-----BEGIN CERTIFICATE-----\n${Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII)).encodeToString(cert.getEncoded)}\n-----END CERTIFICATE-----"
+  def pemOf(cert: X509Certificate): String = McpAuditCrypto.pem("CERTIFICATE", cert.getEncoded)
 }
 
 /**
@@ -706,22 +741,30 @@ object McpAuditProof {
  */
 object McpAuditAnchoring {
 
-  def run(env: Env, s: UserAnalyticsExporterSettings, pool: Pool, kid: String, algorithm: Algorithm, config: McpStudioConfig)(using ec: ExecutionContext): Future[Unit] = {
+  def run(env: Env, s: UserAnalyticsExporterSettings, pool: Pool, signer: McpAuditSigner, config: McpStudioConfig)(using ec: ExecutionContext): Future[Unit] = {
     given Materializer = env.otoroshiMaterializer
     for {
-      _      <- McpAuditAnchors.makeAll(s, pool, kid, algorithm, config.anchorEvery)
+      _      <- McpAuditAnchors.makeAll(s, pool, signer, config.anchorEvery)
       tsa    <- config.timestamps.map(_.resolved(env).map(Some(_))).getOrElse(Future.successful(None))
       _      <- tsa match {
         case None    => Future.successful(0)
-        case Some(t) => McpAuditAnchors.stampPending(s, pool, t.url, digest => McpAuditTimestamps.stamp(t, digest, McpAuditTimestamps.wsPost(env)))
+        case Some(t) => McpAuditAnchors.stampPending(s, pool, McpAuditTimestamps.stampers(env, t))
       }
       copies <- config.copies.map(_.resolved(env).map(Some(_))).getOrElse(Future.successful(None))
       _      <- copies match {
         case None    => Future.successful(0)
-        case Some(c) => McpAuditAnchors.copyPending(s, pool, new S3AuditCopier(c), stamped = tsa.isDefined, McpAuditAnchors.allKids(s, pool).map(McpAuditSealKeys.jwks))
+        case Some(c) => McpAuditAnchors.copyPending(s, pool, new S3AuditCopier(c), stamped = tsa.isDefined, keysDocument(env, s, pool))
       }
     } yield ()
   }
+
+  /** what the bucket keeps next to the anchors: the public keys that signed them, the certificates of the authority of the gateway */
+  def keysDocument(env: Env, s: UserAnalyticsExporterSettings, pool: Pool)(using ec: ExecutionContext): Future[JsObject] =
+    for {
+      kids  <- McpAuditAnchors.allKids(s, pool)
+      keyOf <- McpAuditSigners.lookup(env)
+      certs <- McpAuditSigners.timestampCertificates(env)
+    } yield Json.obj("keys" -> McpAuditSealKeys.publicKeys(keyOf, kids), "internal_timestamp_authority" -> certs.map(McpAuditProof.pemOf))
 
   /** the copier of the danger zone, to read the copies back */
   def copier(env: Env, config: McpStudioConfig)(using ec: ExecutionContext): Future[Option[McpAuditCopier]] = {

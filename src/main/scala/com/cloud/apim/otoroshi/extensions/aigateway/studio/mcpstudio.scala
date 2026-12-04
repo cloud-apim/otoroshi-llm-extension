@@ -41,6 +41,12 @@ case class McpStudioConfig(raw: JsObject) {
   // the arguments and results captured for the calls, sealed in a chain of their own, off by default
   def sealsPayloads: Boolean = seals.select("payloads").asOptBoolean.getOrElse(false)
   def sealedTrails: Seq[McpAuditSeals.Trail] = if (sealsPayloads) McpAuditSeals.Trails else Seq(McpAuditSeals.Calls)
+  // the seals and the anchors signed with ML-DSA-87 and SLH-DSA-SHA2-256s together rather than with the key pair
+  def sealsPostQuantum: Boolean = seals.select("post_quantum").asOptBoolean.getOrElse(false)
+  // the head of a chain is signed at most this often: at each run in the classic mode, every 15 minutes in the
+  // post-quantum one (a SLH-DSA signature weighs 30 KB)
+  def sealsSignEvery: scala.concurrent.duration.FiniteDuration =
+    scala.concurrent.duration.FiniteDuration(seals.select("sign_every_minutes").asOpt[Long].filter(_ >= 0).getOrElse(if (sealsPostQuantum) 15L else 0L), java.util.concurrent.TimeUnit.MINUTES)
   // the anchors of the seals (see McpAuditAnchors): stamped by a timestamp authority, copied to a bucket, off by default
   private def anchoring: JsObject = seals.select("anchoring").asOpt[JsObject].getOrElse(Json.obj())
   def anchoringEnabled: Boolean = anchoring.select("enabled").asOptBoolean.getOrElse(false)
@@ -96,9 +102,12 @@ object McpStudioBackofficeJs {
       |    KEY.audit_seals.keypair_ref`,
       |    KEY.audit_seals.interval_seconds`,
       |    KEY.audit_seals.payloads`,
+      |    KEY.audit_seals.post_quantum`,
+      |    KEY.audit_seals.sign_every_minutes`,
       |    KEY.audit_seals.anchoring.enabled`,
       |    KEY.audit_seals.anchoring.interval_minutes`,
-      |    KEY.audit_seals.anchoring.tsa.url`,
+      |    KEY.audit_seals.anchoring.tsa.urls`,
+      |    KEY.audit_seals.anchoring.tsa.internal`,
       |    KEY.audit_seals.anchoring.tsa.trusted_cert_refs`,
       |    KEY.audit_seals.anchoring.tsa.trusted_certs`,
       |    KEY.audit_seals.anchoring.tsa.headers`,
@@ -157,11 +166,11 @@ object McpStudioBackofficeJs {
       |    },
       |    [KEY.audit_seals.enabled`]: {
       |      type: 'bool',
-      |      props: { label: 'Seal the audit trail', help: 'The leader seals the MCP calls of the user analytics: hash chain, Merkle roots, signed seals. Needs a user analytics exporter' },
+      |      props: { label: 'Seal the audit trail', help: 'The leader seals the MCP calls of the user analytics: SHA-512 hash chain, Merkle roots, signed heads. Needs a user analytics exporter' },
       |    },
       |    [KEY.audit_seals.keypair_ref`]: {
       |      type: 'string',
-      |      props: { label: 'Key pair of the seals', placeholder: 'mcp-studio-audit-seals', help: 'The id of an RSA key pair certificate. Empty: one is created for the seals' },
+      |      props: { label: 'Key pair of the seals', placeholder: 'mcp-studio-audit-seals', help: 'The id of an RSA or EC key pair certificate, the key of the classic mode. Empty: one is created for the seals' },
       |    },
       |    [KEY.audit_seals.interval_seconds`]: {
       |      type: 'number',
@@ -171,6 +180,14 @@ object McpStudioBackofficeJs {
       |      type: 'bool',
       |      props: { label: 'Seal the payloads too', help: 'The arguments and results captured for the calls, sealed in a chain of their own' },
       |    },
+      |    [KEY.audit_seals.post_quantum`]: {
+      |      type: 'bool',
+      |      props: { label: 'Post-quantum signatures', help: 'The seals and the anchors are signed with ML-DSA-87 and SLH-DSA-SHA2-256s together, keys the extension makes and keeps, instead of the key pair. Turned on later, the next signature holds all the seals before it' },
+      |    },
+      |    [KEY.audit_seals.sign_every_minutes`]: {
+      |      type: 'number',
+      |      props: { label: 'Sign every (minutes)', placeholder: '0 classic, 15 post-quantum', help: 'The head of a chain is signed when it moved and the last signature is that old: a signature holds every seal before it. 0: at each run' },
+      |    },
       |    [KEY.audit_seals.anchoring.enabled`]: {
       |      type: 'bool',
       |      props: { label: 'Anchor the seals', help: 'Every so often, the last seals of each organization go in a signed anchor, stamped by a timestamp authority and copied to a bucket, out of reach of the gateway' },
@@ -179,9 +196,13 @@ object McpStudioBackofficeJs {
       |      type: 'number',
       |      props: { label: 'Anchor every (minutes)', placeholder: '60' },
       |    },
-      |    [KEY.audit_seals.anchoring.tsa.url`]: {
-      |      type: 'string',
-      |      props: { label: 'Timestamp authority', placeholder: 'https://freetsa.org/tsr', help: 'The url of an RFC 3161 timestamp authority. Empty: the anchors are not stamped' },
+      |    [KEY.audit_seals.anchoring.tsa.urls`]: {
+      |      type: 'array',
+      |      props: { label: 'Timestamp authorities', placeholder: 'https://freetsa.org/tsr', help: 'The urls of RFC 3161 timestamp authorities, each one stamps every anchor (the timestamp authority plugin of another Otoroshi is one). Empty: the anchors are not stamped by a third party' },
+      |    },
+      |    [KEY.audit_seals.anchoring.tsa.internal`]: {
+      |      type: 'bool',
+      |      props: { label: 'Timestamp in process (post-quantum)', help: 'The gateway stamps the anchors itself, with ML-DSA-87 and SLH-DSA-SHA2-256s. Warning: it is not a third party, whoever holds the gateway holds it too. Only the bucket copies stay out of reach' },
       |    },
       |    [KEY.audit_seals.anchoring.tsa.trusted_cert_refs`]: {
       |      type: 'array',
