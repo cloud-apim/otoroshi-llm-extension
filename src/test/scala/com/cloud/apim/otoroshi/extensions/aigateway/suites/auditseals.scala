@@ -609,4 +609,94 @@ class McpAuditSealsSuite extends munit.FunSuite {
     val untrusted = anchorIssues(anchors(copies = None, tenant = "umbrella", internal = other.certificate.toSeq))
     assert(untrusted.head._2.count(_.startsWith("the timestamp authority is not a trusted one")) == 2, untrusted.toString)
   }
+
+  test("an authority that is down is asked again once per while, by one anchor, not once per anchor waiting for it") {
+    (1 to 3).foreach { i =>
+      insert(Seq(call(s"c$i", "cyberdyne", base + i * 1000L)))
+      reseal()
+      assertEquals(anchor(tenant = "cyberdyne").size, 1)
+    }
+    val name = "https://tsa.down.test/tsr"
+    val error = s"$name answered with the status 500"
+    val calls = new java.util.concurrent.atomic.AtomicInteger(0)
+    val up = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val clock = new java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+    val known = McpAuditOutages.ofAuthorities(() => clock.get())
+    val flaky: (String, McpAuditTimestamps.Stamper) = name -> { d =>
+      calls.incrementAndGet()
+      if (up.get()) external(tsaUrl)._2(d) else Future.successful(Left(error))
+    }
+    def stampAll(): Int = await(McpAuditAnchors.stampPending(settings, pool, Seq(flaky), known = known))
+    def tried(): Seq[Row] = sql(s"SELECT tenant, seq FROM $anchorsTable WHERE tsa_error = $$1", Seq(error))
+    // down: asked by the first anchor waiting for it, the others are not tried
+    assertEquals(stampAll(), 0)
+    assertEquals(calls.get(), 1)
+    assertEquals(tried().map(r => (r.getString("tenant"), r.getLong("seq").longValue())), Seq(("cyberdyne", 1L)))
+    // the anchors waiting say why, even the last ones that were not tried
+    val status = await(McpAuditAnchors.status(settings, pool, "cyberdyne", stamped = true, copied = false))
+    assertEquals((status \ "waiting_stamp").as[Int], 3, status.toString)
+    assertEquals((status \ "last" \ "seq").as[Long], 3L, status.toString)
+    assertEquals((status \ "last" \ "tsa_error").asOpt[String], Some(error), status.toString)
+    // not asked again before its wait is over, then asked again once
+    assertEquals(stampAll(), 0)
+    assertEquals(calls.get(), 1)
+    clock.addAndGet(McpAuditOutages.waitOf(1).toMillis + 1000L)
+    assertEquals(stampAll(), 0)
+    assertEquals(calls.get(), 2)
+    assertEquals(tried().size, 2)
+    // up again: the anchors waiting for it are stamped
+    up.set(true)
+    clock.addAndGet(McpAuditOutages.waitOf(2).toMillis + 1000L)
+    assert(stampAll() > 0)
+    assert(known.available(name))
+    sql(s"UPDATE $anchorsTable SET tsa_tried_at = NULL WHERE NOT stamped")
+    while (stampAll() > 0) {}
+    assertEquals(sql(s"SELECT seq FROM $anchorsTable WHERE tenant = 'cyberdyne' AND NOT stamped").size, 0)
+  }
+
+  test("a bucket that is down is tried again once per while, by one anchor, not once per anchor waiting for it") {
+    val bucket = "s3://flaky/mcp-audit"
+    val error = s"$bucket answered 503: Slow Down"
+    val puts = new java.util.concurrent.atomic.AtomicInteger(0)
+    val up = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val clock = new java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+    val known = McpAuditOutages.ofBuckets(() => clock.get())
+    val flaky = new McpAuditCopier {
+      private val real = copier
+      def describe: String = bucket
+      def put(path: String, body: org.apache.pekko.util.ByteString, locked: Boolean): Future[McpAuditCopier.Written] = {
+        puts.incrementAndGet()
+        if (up.get()) real.put(path, body, locked) else Future.successful(McpAuditCopier.Failed(error))
+      }
+      def get(path: String): Future[Either[String, Option[org.apache.pekko.util.ByteString]]] = real.get(path)
+    }
+    def copyAll(): Int = await(McpAuditAnchors.copyPending(settings, pool, flaky, stamped = true, Future.successful(Json.obj("keys" -> Json.arr())), known = known))
+    def tried(): Seq[Row] = sql(s"SELECT tenant, seq FROM $anchorsTable WHERE copy_error = $$1", Seq(error))
+    val waiting = sql(s"SELECT tenant, seq FROM $anchorsTable WHERE stamped AND copied_at IS NULL ORDER BY anchored_at")
+    assert(waiting.size >= 3, waiting.toString)
+    // down: tried by the first anchor waiting for it, the others are not tried
+    assertEquals(copyAll(), 0)
+    assertEquals(puts.get(), 1)
+    assertEquals(tried().map(r => (r.getString("tenant"), r.getLong("seq").longValue())), waiting.take(1).map(r => (r.getString("tenant"), r.getLong("seq").longValue())))
+    // not tried again before its wait is over, then tried again once
+    assertEquals(copyAll(), 0)
+    assertEquals(puts.get(), 1)
+    clock.addAndGet(McpAuditOutages.waitOf(1).toMillis + 1000L)
+    assertEquals(copyAll(), 0)
+    assertEquals(puts.get(), 2)
+    assertEquals(tried().map(r => (r.getString("tenant"), r.getLong("seq").longValue())).toSet, waiting.take(2).map(r => (r.getString("tenant"), r.getLong("seq").longValue())).toSet)
+    // the anchors waiting say why, even the last ones that were not tried
+    val status = await(McpAuditAnchors.status(settings, pool, "cyberdyne", stamped = true, copied = true))
+    assertEquals((status \ "waiting_copy").as[Int], 3, status.toString)
+    assertEquals((status \ "last" \ "seq").as[Long], 3L, status.toString)
+    assertEquals((status \ "last" \ "copy_error").asOpt[String], Some(error), status.toString)
+    // up again: the anchors waiting for it are copied
+    up.set(true)
+    clock.addAndGet(McpAuditOutages.waitOf(2).toMillis + 1000L)
+    assert(copyAll() > 0)
+    assert(known.available(bucket))
+    sql(s"UPDATE $anchorsTable SET copy_tried_at = NULL WHERE copied_at IS NULL")
+    while (copyAll() > 0) {}
+    assertEquals(sql(s"SELECT seq FROM $anchorsTable WHERE tenant = 'cyberdyne' AND copied_at IS NULL").size, 0)
+  }
 }

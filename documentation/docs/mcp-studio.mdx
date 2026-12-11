@@ -373,8 +373,10 @@ seals, then:
   in compliance mode, no one — the gateway included — can remove or rewrite a copy before its
   retention ends, and a copy is never written twice.
 
-Each step is optional, and an anchor waits for its timestamps while an authority can not be reached.
-The audit trail then says up to when it is anchored, and **Verify the period** also checks the anchors
+Each step is optional, and an anchor waits for its timestamps while an authority can not be reached,
+and for its copy while the bucket can not: the gateway tries them again after a while, longer each
+time (an hour at most), and catches up on the anchors that waited as soon as they answer. The audit
+trail then says up to when it is anchored, and **Verify the period** also checks the anchors
 that hold the period: their timestamps (over the right hash, signed by a trusted authority) and their
 copies, read back from the bucket.
 

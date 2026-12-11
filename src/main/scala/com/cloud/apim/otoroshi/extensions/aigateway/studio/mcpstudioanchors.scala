@@ -218,6 +218,53 @@ object McpAuditTimestamps {
     }
 }
 
+/**
+ * The third parties of the anchors that failed (timestamp authorities, buckets), as the leader knows them. One that
+ * failed is not tried again before a while, longer each time (an hour at most): one that is down is tried once per
+ * while, not once per anchor waiting for it, and the logs say so when it fails, again when its error changes or every
+ * hour it stays down, and when it is back.
+ */
+final class McpAuditOutages(waiting: String, back: String, clock: () => Long = () => System.currentTimeMillis()) {
+
+  import McpAuditOutages.*
+
+  private val down = new scala.collection.concurrent.TrieMap[String, Down]()
+
+  /** the last error of one that failed */
+  def error(name: String): Option[String] = down.get(name).map(_.error)
+
+  /** one that did not fail, or whose wait is over */
+  def available(name: String): Boolean = down.get(name).forall(_.retryAt <= clock())
+
+  def failed(name: String, error: String): Unit = {
+    val now = clock()
+    val before = down.get(name)
+    val failures = before.map(_.failures + 1).getOrElse(1)
+    val wait = waitOf(failures)
+    val warn = before.forall(b => b.error != error || now - b.warnedAt >= 1.hour.toMillis)
+    down.put(name, Down(before.map(_.since).getOrElse(now), failures, error, now + wait.toMillis, if (warn) now else before.map(_.warnedAt).getOrElse(now)))
+    val since = before.map(b => s", failing since ${Instant.ofEpochMilli(b.since)}").getOrElse("")
+    val message = s"${if (error.contains(name)) error else s"$name: $error"}: $waiting$since, it is tried again in ${wait.toMinutes} min"
+    if (warn) logger.warn(message) else logger.debug(message)
+  }
+
+  def succeeded(name: String): Unit = down.remove(name).foreach { d =>
+    logger.info(s"$name $back, after failing for ${(clock() - d.since) / 60000L} min")
+  }
+}
+
+object McpAuditOutages {
+  private val logger = Logger("otoroshi-extension-mcp-studio-audit-seals")
+  private final case class Down(since: Long, failures: Int, error: String, retryAt: Long, warnedAt: Long)
+  /** the wait after failures in a row, the one of the anchors that failed: 2, 4, 8 … 60 minutes */
+  def waitOf(failures: Int): FiniteDuration = math.min(60L, 1L << math.min(failures, 6)).minutes
+  def ofAuthorities(clock: () => Long = () => System.currentTimeMillis()) = new McpAuditOutages("the anchors wait for its timestamps", "stamps the anchors again", clock)
+  def ofBuckets(clock: () => Long = () => System.currentTimeMillis()) = new McpAuditOutages("the anchors wait for their copies", "takes the copies of the anchors again", clock)
+  /** the timestamp authorities and the buckets as the leader, which stamps and copies the anchors, knows them */
+  val authorities: McpAuditOutages = ofAuthorities()
+  val buckets: McpAuditOutages = ofBuckets()
+}
+
 /////////////////////////////////////////////////////////////////////////////////////////////////
 // copies
 /////////////////////////////////////////////////////////////////////////////////////////////////
@@ -426,36 +473,51 @@ object McpAuditAnchors {
 
   /**
    * Has the anchors not stamped yet stamped by the authorities that did not stamp them yet, `limit` anchors at most: an
-   * anchor is stamped once every authority did. Gives how many anchors were stamped.
+   * anchor is stamped once every authority did. An authority that failed waits (`known`) before being asked again,
+   * by the first anchor missing its timestamp: the anchors after it are left as they are, not tried. Gives how many
+   * anchors were stamped.
    */
-  def stampPending(s: UserAnalyticsExporterSettings, pool: Pool, authorities: Seq[(String, McpAuditTimestamps.Stamper)], limit: Int = 10)(using ec: ExecutionContext): Future[Int] =
+  def stampPending(s: UserAnalyticsExporterSettings, pool: Pool, authorities: Seq[(String, McpAuditTimestamps.Stamper)], limit: Int = 10, known: McpAuditOutages = McpAuditOutages.authorities)(using ec: ExecutionContext): Future[Int] = {
+    def stampsOf(names: Seq[String]): String = Json.stringify(JsArray(names.map(name => Json.obj("authority" -> name))))
     if (authorities.isEmpty) Future.successful(0)
     else ensureTables(s, pool).flatMap { _ =>
+      // not the anchors that only miss the timestamps of authorities that failed and wait: they are not tried. The ones
+      // that miss none (an authority is not one anymore) are stamped as they are
       run(pool,
         s"""SELECT tenant, seq, hash, timestamps::text AS timestamps FROM ${table(s)} WHERE NOT stamped
-           |AND (tsa_tried_at IS NULL OR tsa_tried_at < now() - ${Backoff.replace("ATTEMPTS", "tsa_attempts")}) ORDER BY anchored_at LIMIT $limit""".stripMargin)
+           |AND NOT (timestamps @> $$1::text::jsonb AND NOT timestamps @> $$2::text::jsonb)
+           |AND (tsa_tried_at IS NULL OR tsa_tried_at < now() - ${Backoff.replace("ATTEMPTS", "tsa_attempts")}) ORDER BY anchored_at LIMIT $limit""".stripMargin,
+        Seq(stampsOf(authorities.map(_._1).filter(known.available)), stampsOf(authorities.map(_._1))))
     }.flatMap { rows =>
       rows.foldLeft(Future.successful(0)) { (acc, row) =>
         acc.flatMap { done =>
           val key: Seq[AnyRef] = Seq(row.getString("tenant"), row.getLong("seq"))
           val existing = timestampsOf(row)
           val missing = authorities.filterNot { case (name, _) => existing.exists(_.select("authority").asOpt[String].contains(name)) }
-          missing.foldLeft(Future.successful((existing, Seq.empty[String]))) { case (acc2, (name, stamper)) =>
-            acc2.flatMap { case (stamps, errors) =>
-              stamper(unhex(row.getString("hash"))).map {
-                case Right(st) => (stamps :+ Json.obj("authority" -> name, "time" -> st.time.toString, "token" -> Base64.getEncoder.encodeToString(st.token)), errors)
-                case Left(err) => (stamps, errors :+ err)
+          missing.foldLeft(Future.successful((existing, Seq.empty[String], false))) { case (acc2, (name, stamper)) =>
+            acc2.flatMap { case (stamps, errors, tried) =>
+              if (!known.available(name)) Future.successful((stamps, errors :+ known.error(name).getOrElse(name), tried))
+              else stamper(unhex(row.getString("hash"))).map {
+                case Right(st) =>
+                  known.succeeded(name)
+                  (stamps :+ Json.obj("authority" -> name, "time" -> st.time.toString, "token" -> Base64.getEncoder.encodeToString(st.token)), errors, true)
+                case Left(err) =>
+                  known.failed(name, err)
+                  (stamps, errors :+ err, true)
               }
             }
-          }.flatMap { case (stamps, errors) =>
-            if (errors.nonEmpty) logger.warn(s"the anchor ${row.getLong("seq")} of ${row.getString("tenant")} could not be stamped: ${errors.mkString(", ")}")
-            val complete = errors.isEmpty
-            run(pool, s"UPDATE ${table(s)} SET timestamps = $$3::text::jsonb, stamped = $$4, tsa_error = $$5, tsa_tried_at = now(), tsa_attempts = tsa_attempts + 1 WHERE tenant = $$1 AND seq = $$2",
-              key ++ Seq(Json.stringify(JsArray(stamps)), java.lang.Boolean.valueOf(complete), (if (complete) null else errors.mkString(", ")))).map(_ => if (complete) done + 1 else done)
+          }.flatMap {
+            // every authority it misses failed on an anchor before it: not tried
+            case (_, errors, false) if errors.nonEmpty => Future.successful(done)
+            case (stamps, errors, _) =>
+              val complete = errors.isEmpty
+              run(pool, s"UPDATE ${table(s)} SET timestamps = $$3::text::jsonb, stamped = $$4, tsa_error = $$5, tsa_tried_at = now(), tsa_attempts = tsa_attempts + 1 WHERE tenant = $$1 AND seq = $$2",
+                key ++ Seq(Json.stringify(JsArray(stamps)), java.lang.Boolean.valueOf(complete), (if (complete) null else errors.mkString(", ")))).map(_ => if (complete) done + 1 else done)
           }
         }
       }
     }
+  }
 
   /** an anchor as it is copied, and as it is given to the auditors: everything needed to check it elsewhere */
   def documentOf(r: Row): JsObject = {
@@ -481,41 +543,53 @@ object McpAuditAnchors {
 
   /**
    * Copies the anchors not copied yet, `limit` at most, the ones stamped only when `stamped` (timestamp authorities are
-   * set), then the last anchor of each tenant copied (`latest.json`) and the public keys (`keys.json`). Gives how many
-   * were copied.
+   * set), then the last anchor of each tenant copied (`latest.json`) and the public keys (`keys.json`). A bucket that
+   * failed waits (`known`) before being tried again, by the first anchor not copied: the anchors after it are left as
+   * they are, not tried. Gives how many were copied.
    */
-  def copyPending(s: UserAnalyticsExporterSettings, pool: Pool, copier: McpAuditCopier, stamped: Boolean, keys: => Future[JsObject], limit: Int = 10)(using ec: ExecutionContext): Future[Int] =
-    ensureTables(s, pool).flatMap { _ =>
+  def copyPending(s: UserAnalyticsExporterSettings, pool: Pool, copier: McpAuditCopier, stamped: Boolean, keys: => Future[JsObject], limit: Int = 10, known: McpAuditOutages = McpAuditOutages.buckets)(using ec: ExecutionContext): Future[Int] = {
+    val bucket = copier.describe
+    if (!known.available(bucket)) Future.successful(0)
+    else ensureTables(s, pool).flatMap { _ =>
       run(pool,
         s"""SELECT $Columns FROM ${table(s)} WHERE copied_at IS NULL AND (NOT $$1::boolean OR stamped)
            |AND (copy_tried_at IS NULL OR copy_tried_at < now() - ${Backoff.replace("ATTEMPTS", "copy_attempts")}) ORDER BY anchored_at LIMIT $limit""".stripMargin,
         Seq(java.lang.Boolean.valueOf(stamped)))
     }.flatMap { rows =>
-      rows.foldLeft(Future.successful(Set.empty[String])) { (acc, row) =>
-        acc.flatMap { done =>
+      rows.foldLeft(Future.successful((Set.empty[String], 0))) { (acc, row) =>
+        acc.flatMap { case done @ (tenants, count) =>
           val tenant = row.getString("tenant")
           val key: Seq[AnyRef] = Seq(tenant, row.getLong("seq"))
           val path = pathOf(tenant, row.getLong("seq").longValue())
-          def copied(version: Option[String]) =
+          def copied(version: Option[String]) = {
+            known.succeeded(bucket)
             run(pool, s"UPDATE ${table(s)} SET copy_key = $$3, copy_version = $$4, copied_at = now(), copy_error = NULL, copy_tried_at = now(), copy_attempts = copy_attempts + 1 WHERE tenant = $$1 AND seq = $$2",
-              key ++ Seq(path, version.orNull)).map(_ => done + tenant)
-          def failed(err: String) = {
-            logger.warn(s"the anchor ${row.getLong("seq")} of $tenant could not be copied: $err")
+              key ++ Seq(path, version.orNull)).map(_ => (tenants + tenant, count + 1))
+          }
+          // the bucket failing is said once for all the anchors waiting for it, an anchor that can not be copied each time
+          def failed(err: String, bucketDown: Boolean) = {
+            if (bucketDown) known.failed(bucket, err)
+            else {
+              known.succeeded(bucket)
+              logger.warn(s"the anchor ${row.getLong("seq")} of $tenant could not be copied: $err")
+            }
             run(pool, s"UPDATE ${table(s)} SET copy_error = $$3, copy_tried_at = now(), copy_attempts = copy_attempts + 1 WHERE tenant = $$1 AND seq = $$2", key :+ err).map(_ => done)
           }
-          copier.put(path, ByteString(Json.prettyPrint(documentOf(row))), locked = true).flatMap {
+          // the bucket failed on an anchor before it: not tried
+          if (!known.available(bucket)) Future.successful(done)
+          else copier.put(path, ByteString(Json.prettyPrint(documentOf(row))), locked = true).flatMap {
             case McpAuditCopier.Done(version) => copied(version)
             // written before without the table knowing it (a step that failed after it), or another anchor
             case McpAuditCopier.AlreadyThere =>
               copier.get(path).flatMap {
                 case Right(Some(bytes)) if Try(Json.parse(bytes.utf8String)).toOption.exists(doc => same(doc, row)) => copied(None)
-                case Right(_)  => failed(s"another anchor ${row.getLong("seq")} is already in ${copier.describe}")
-                case Left(err) => failed(err)
+                case Right(_)  => failed(s"another anchor ${row.getLong("seq")} is already in $bucket", bucketDown = false)
+                case Left(err) => failed(err, bucketDown = true)
               }
-            case McpAuditCopier.Failed(err) => failed(err)
+            case McpAuditCopier.Failed(err) => failed(err, bucketDown = true)
           }
         }
-      }.flatMap { tenants =>
+      }.flatMap { case (tenants, count) =>
         if (tenants.isEmpty) Future.successful(0)
         else {
           val latest = tenants.toSeq.foldLeft(Future.successful(())) { (acc, tenant) =>
@@ -526,10 +600,11 @@ object McpAuditAnchors {
               }
             }
           }
-          latest.flatMap(_ => keys).flatMap(k => copier.put(KeysPath, ByteString(Json.prettyPrint(k)), locked = false)).map(_ => rows.size)
+          latest.flatMap(_ => keys).flatMap(k => copier.put(KeysPath, ByteString(Json.prettyPrint(k)), locked = false)).map(_ => count)
         }
       }
     }
+  }
 
   private val KidsOf = "SELECT DISTINCT jsonb_array_elements(signatures)->>'kid' AS kid FROM"
 
@@ -557,14 +632,17 @@ object McpAuditAnchors {
     } yield {
       val done = rows.find(r => doneOf(r, stamped, copied))
       val last = rows.headOption
+      // why the anchors wait: while an authority or the bucket is down, only one anchor tries it again, the last ones are not tried
+      val stampError = rows.iterator.filterNot(_.getBoolean("stamped").booleanValue()).flatMap(r => Option(r.getString("tsa_error"))).nextOption()
+      val copyError = rows.iterator.filter(_.getOffsetDateTime("copied_at") == null).flatMap(r => Option(r.getString("copy_error"))).nextOption()
       Json.obj(
         "last" -> last.map(r => Json.obj(
           "seq" -> r.getLong("seq").longValue(),
           "anchored_at" -> r.getOffsetDateTime("anchored_at").toInstant.toEpochMilli,
           "stamped_at" -> (if (r.getBoolean("stamped").booleanValue()) stampedAt(r) else JsNull),
           "copied_at" -> Option(r.getOffsetDateTime("copied_at")).map(t => JsNumber(t.toInstant.toEpochMilli)).getOrElse(JsNull).as[JsValue],
-          "tsa_error" -> Option(r.getString("tsa_error")).map(JsString.apply).getOrElse(JsNull).as[JsValue],
-          "copy_error" -> Option(r.getString("copy_error")).map(JsString.apply).getOrElse(JsNull).as[JsValue],
+          "tsa_error" -> Option(r.getString("tsa_error")).orElse(stampError).map(JsString.apply).getOrElse(JsNull).as[JsValue],
+          "copy_error" -> Option(r.getString("copy_error")).orElse(copyError).map(JsString.apply).getOrElse(JsNull).as[JsValue],
           "algorithms" -> McpAuditSignatures.algsOf(signaturesOf(r)),
           "authorities" -> timestampsOf(r).flatMap(_.select("authority").asOpt[String]),
         )).getOrElse(JsNull).as[JsValue],
