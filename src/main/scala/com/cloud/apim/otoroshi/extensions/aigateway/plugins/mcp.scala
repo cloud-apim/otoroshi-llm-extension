@@ -2094,7 +2094,11 @@ object McpProxyLogic {
         val redactedArgs = if (z.redactArguments && z.redactionActive) McpRedaction.redactJson(arguments, z).asOpt[JsObject].getOrElse(arguments) else arguments
         rateLimitAllows(config, name, attrs).flatMap {
           case false => Future.successful(Left(s"rate limit exceeded for tool '$name'"))
-          case true  => cachedCallTool(config, name, redactedArgs, attrs)
+          // the quotas of the tool calls of the consumer, when a plugin of the route says them (McpToolsQuota)
+          case true  => McpToolsQuota.allows(attrs).flatMap {
+            case Some(reason) => Future.successful(Left(reason))
+            case None         => cachedCallTool(config, name, redactedArgs, attrs)
+          }
         }
     }
   }
