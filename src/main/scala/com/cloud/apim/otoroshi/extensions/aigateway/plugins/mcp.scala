@@ -813,6 +813,24 @@ object McpAppBinding {
   }
 }
 
+// The tools an api key may use, whatever the server it calls: its `mcp_tools_include` and `mcp_tools_exclude` metadata,
+// regular expressions on the name of the tool, comma separated. A blank or absent value restricts nothing; a tool has to
+// match one of the included expressions (when there are some) and none of the excluded ones. It adds to the scopes and to
+// the filters of the server: every one of them must allow the tool. An expression that does not compile matches nothing.
+object McpKeyTools {
+  val IncludeKey = "mcp_tools_include"
+  val ExcludeKey = "mcp_tools_exclude"
+
+  def patterns(metadata: Map[String, String], key: String): Seq[String] =
+    metadata.get(key).toSeq.flatMap(_.split(",")).map(_.trim).filter(_.nonEmpty)
+
+  def allows(metadata: Map[String, String], name: String): Boolean = {
+    def matches(pattern: String): Boolean = Try(otoroshi.utils.RegexPool.regex(pattern).matches(name)).getOrElse(false)
+    val include = patterns(metadata, IncludeKey)
+    (include.isEmpty || include.exists(matches)) && !patterns(metadata, ExcludeKey).exists(matches)
+  }
+}
+
 case class McpProxyEndpointConfig(
   serverRef: Option[String] = None,
   name: Option[String],
@@ -961,6 +979,10 @@ case class McpProxyEndpointConfig(
   // whether a caller can call a tool: its scopes, or, signed out of a hybrid server, the tool being open
   def toolAllowedFor(name: String, attrs: TypedMap): Boolean =
     if (anonymous(attrs)) isPublicTool(name) else toolAllowedForScopes(name, grantedScopes(attrs))
+
+  // whether the api key of the caller may use a tool (see McpKeyTools): a caller without one is not restricted
+  def keyAllowsTool(name: String, attrs: TypedMap): Boolean =
+    attrs.get(otoroshi.plugins.Keys.ApiKeyKey).forall(key => McpKeyTools.allows(key.metadata, name))
 
   // the scopes a tool needs: its own entry, or the "*" default
   def requiredScopes(toolName: String): Seq[String] = toolScopes.getOrElse(toolName, toolScopes.getOrElse("*", Seq.empty))
@@ -1940,8 +1962,11 @@ object McpProxyLogic {
     }).flatMap { perConnector =>
       val granted = config.grantedScopes(attrs)
       // for ChatGPT, every tool is listed with the scopes it needs: calling one without them asks for them
+      // a tool the api key of the caller may not use is not listed at all: no scope would open it
       val afterScope = (localThunks ++ perConnector.flatten).filter {
-        case o: JsObject => config.chatgptCompat || config.toolAllowedFor((o \ "name").asOpt[String].getOrElse(""), attrs)
+        case o: JsObject =>
+          val name = (o \ "name").asOpt[String].getOrElse("")
+          config.keyAllowsTool(name, attrs) && (config.chatgptCompat || config.toolAllowedFor(name, attrs))
         case _           => true
       }
       // Zero-Trust: anti-rug-pull pinning + description guardrail scan, before overlays are applied.
@@ -2086,7 +2111,9 @@ object McpProxyLogic {
   def callTool(config: McpProxyEndpointConfig, name: String, arguments: JsObject, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Either[String, JsObject]] = {
     val z = config.zeroTrust
     val granted = config.grantedScopes(attrs)
-    if (!config.toolAllowedFor(name, attrs)) Future.successful(if (config.chatgptCompat) Right(config.copy(authPrmUrl = config.authPrmUrl.map(u =>
+    // a tool the api key may not use is unknown to it, as a tool hidden by scopes is
+    if (!config.keyAllowsTool(name, attrs)) Future.successful(Left(name))
+    else if (!config.toolAllowedFor(name, attrs)) Future.successful(if (config.chatgptCompat) Right(config.copy(authPrmUrl = config.authPrmUrl.map(u =>
       attrs.get(otoroshi.plugins.Keys.RequestKey).map(r => McpHostTemplate.resolve(u, r.theProtocol, r.theHost)).getOrElse(u))).insufficientScope(name, signedIn = !config.anonymous(attrs))) else Left(name))
     else pinningCallCheck(config, name, attrs).flatMap {
       case Some(deny) => Future.successful(Left(deny))

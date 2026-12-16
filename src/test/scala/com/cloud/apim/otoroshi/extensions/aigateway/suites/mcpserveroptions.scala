@@ -310,6 +310,30 @@ class McpServerOptionsSuite extends munit.FunSuite {
     assertEquals(config.grantedScopes(TypedMap.empty.put(otoroshi.plugins.Keys.ApiKeyKey -> key)), Set("flights:read", "flights:write", "admin"))
     assertEquals(config.grantedScopes(TypedMap.empty.put(otoroshi.plugins.Keys.ApiKeyKey -> key).put(McpOAuthFilterUtils.McpGrantedScopesKey -> Set("oauth"))), Set("oauth"))
   }
+
+  test("the tools an api key may use: its mcp_tools_include and mcp_tools_exclude, full matches, the excluded ones never") {
+    import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.McpKeyTools
+    assert(McpKeyTools.allows(Map.empty, "search"))
+    assert(McpKeyTools.allows(Map("mcp_tools_include" -> " ", "mcp_tools_exclude" -> ""), "search"))
+    val some = Map("mcp_tools_include" -> "search, get_.*")
+    assert(McpKeyTools.allows(some, "search"))
+    assert(McpKeyTools.allows(some, "get_forecast"))
+    assert(!McpKeyTools.allows(some, "research"))
+    assert(!McpKeyTools.allows(some, "delete_booking"))
+    val excluded = Map("mcp_tools_exclude" -> "delete_.*")
+    assert(McpKeyTools.allows(excluded, "search"))
+    assert(!McpKeyTools.allows(excluded, "delete_booking"))
+    assert(!McpKeyTools.allows(some ++ Map("mcp_tools_exclude" -> "get_secret"), "get_secret"))
+    // an expression that does not compile matches nothing
+    assert(!McpKeyTools.allows(Map("mcp_tools_include" -> "(unclosed"), "search"))
+    assert(McpKeyTools.allows(Map("mcp_tools_exclude" -> "(unclosed"), "search"))
+    // the config reads the key of the call; a caller without one is not restricted
+    val config = McpProxyEndpointConfig.default
+    val key = ApiKey(clientId = "k", clientSecret = "s", clientName = "k", authorizedEntities = Seq.empty, metadata = some)
+    assert(config.keyAllowsTool("delete_booking", TypedMap.empty))
+    assert(!config.keyAllowsTool("delete_booking", TypedMap.empty.put(otoroshi.plugins.Keys.ApiKeyKey -> key)))
+    assert(config.keyAllowsTool("search", TypedMap.empty.put(otoroshi.plugins.Keys.ApiKeyKey -> key)))
+  }
 }
 
 // The same options through real MCP calls: a server exposed by Otoroshi, consumed by a connector of another one.
@@ -380,6 +404,9 @@ class McpServerOptionsIntegrationSuite extends LlmExtensionOneOtoroshiServerPerS
   val apikeyRouteId = "route_mcp_options_keys"
   val reader = ApiKey(clientId = "mcp_options_reader", clientSecret = "reader-secret", clientName = "reader", authorizedEntities = Seq(RouteIdentifier(apikeyRouteId)), metadata = Map("mcp_scopes" -> "flights:read"))
   val nobody = ApiKey(clientId = "mcp_options_nobody", clientSecret = "nobody-secret", clientName = "nobody", authorizedEntities = Seq(RouteIdentifier(apikeyRouteId)))
+  // granted the scope, but kept to some tools by name
+  val narrowed = ApiKey(clientId = "mcp_options_narrowed", clientSecret = "narrowed-secret", clientName = "narrowed", authorizedEntities = Seq(RouteIdentifier(apikeyRouteId)),
+    metadata = Map("mcp_scopes" -> "flights:read", "mcp_tools_include" -> "get_.*", "mcp_tools_exclude" -> "get_boarding_gate"))
 
   lazy val setup: Unit = {
     Seq(flight, gate, failing).foreach(f => client.forEntity("ai-gateway.extensions.cloud-apim.com", "v1", "tool-functions").upsertEntity(f).awaitf(10.seconds))
@@ -395,7 +422,7 @@ class McpServerOptionsIntegrationSuite extends LlmExtensionOneOtoroshiServerPerS
       route("/keys", Json.obj("refs" -> Json.arr(flight.id, gate.id), "tool_scopes" -> Json.obj("get_flight_times" -> Json.arr("flights:read"))), id = apikeyRouteId,
         before = Seq(NgPluginInstance(plugin = "cp:otoroshi.next.plugins.ApikeyCalls", config = NgPluginInstanceConfig(NgApikeyCallsConfig().json.asObject)))),
     ).foreach(r => client.forEntity("proxy.otoroshi.io", "v1", "routes").upsertEntity(r).awaitf(10.seconds))
-    Seq(reader, nobody).foreach(k => client.forEntity("apim.otoroshi.io", "v1", "apikeys").upsertEntity(k).awaitf(10.seconds))
+    Seq(reader, nobody, narrowed).foreach(k => client.forEntity("apim.otoroshi.io", "v1", "apikeys").upsertEntity(k).awaitf(10.seconds))
     await(4.seconds)
   }
 
@@ -463,6 +490,20 @@ class McpServerOptionsIntegrationSuite extends LlmExtensionOneOtoroshiServerPerS
     // a key without the metadata is granted no scope, as before
     assertEquals(toolNames(rpc("/keys", 3, "tools/list", headers = asKey(nobody))), Seq("get_boarding_gate"))
     assertEquals((rpc("/keys", 4, "tools/call", Json.obj("name" -> "get_flight_times", "arguments" -> Json.obj()), asKey(nobody)).json \ "error" \ "code").as[Int], -32602)
+  }
+
+  test("an api key kept to some tools by its mcp_tools_include and mcp_tools_exclude: the others are unknown to it") {
+    setup
+    def asKey(k: ApiKey) = Map("Otoroshi-Client-Id" -> k.clientId, "Otoroshi-Client-Secret" -> k.clientSecret)
+    val tools = rpc("/keys", 1, "tools/list", headers = asKey(narrowed))
+    assertEquals(tools.status, 200, tools.body)
+    assertEquals(toolNames(tools), Seq("get_flight_times"))
+    assert(rpc("/keys", 2, "tools/call", Json.obj("name" -> "get_flight_times", "arguments" -> Json.obj()), asKey(narrowed)).body.contains("13h"))
+    // excluded by name, though open to every key: refused as an unknown tool
+    val refused = rpc("/keys", 3, "tools/call", Json.obj("name" -> "get_boarding_gate", "arguments" -> Json.obj()), asKey(narrowed))
+    assertEquals((refused.json \ "error" \ "code").as[Int], -32602, refused.body)
+    // the other keys are not affected
+    assertEquals(toolNames(rpc("/keys", 4, "tools/list", headers = asKey(reader))).sorted, Seq("get_boarding_gate", "get_flight_times"))
   }
 
   test("the resources of an http connector keep their _meta only when the server relays them as they are") {
