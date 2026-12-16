@@ -25,14 +25,38 @@ import scala.util.*
  * The consumer is an expression of the otoroshi expression language (`${apikey.clientId}` by default, or a metadata of
  * the key: `${apikey.metadata.team}`). The windows are a minute, the current day and the current month,
  * in UTC; 0 is no limit. The counters are in the shared datastore: the quotas hold across a cluster.
+ *
+ * An api key may have quotas of its own: its `mcp_tools_quota` metadata, `per_minute=N,per_day=N,per_month=N` (any of
+ * them, comma or space separated, 0 for no limit), replaces the windows it names for its calls; the others stay the
+ * ones of the plugin.
  */
 case class McpToolsQuotaConfig(partitionBy: String = "${apikey.clientId}", perMinute: Long = 0L, perDay: Long = 0L, perMonth: Long = 0L) extends NgPluginConfig {
   def json: JsValue = McpToolsQuotaConfig.format.writes(this)
   def isEmpty: Boolean = perMinute <= 0L && perDay <= 0L && perMonth <= 0L
+  // the windows an api key names replace these ones
+  def overriddenBy(windows: Map[String, Long]): McpToolsQuotaConfig = copy(
+    perMinute = windows.getOrElse("per_minute", perMinute),
+    perDay = windows.getOrElse("per_day", perDay),
+    perMonth = windows.getOrElse("per_month", perMonth),
+  )
 }
 
 object McpToolsQuotaConfig {
   val default = McpToolsQuotaConfig()
+  // the metadata of an api key that holds quotas of its own
+  val MetadataKey = "mcp_tools_quota"
+  private val Windows = Set("per_minute", "per_day", "per_month")
+  // `per_minute=N,per_day=N,per_month=N`, any of them: what is not a window with a whole number of zero or more is ignored
+  def windowsOf(value: String): Map[String, Long] =
+    value.split("[,\\s]+").toSeq.map(_.trim).filter(_.nonEmpty).flatMap { entry =>
+      entry.split("=", 2) match {
+        case Array(k, v) if Windows.contains(k.trim.toLowerCase) => v.trim.toLongOption.filter(_ >= 0L).map(k.trim.toLowerCase -> _)
+        case _                                                   => None
+      }
+    }.toMap
+  // the quotas of the calls of an api key: the ones of the plugin, with the windows the key names
+  def forKey(config: McpToolsQuotaConfig, metadata: Map[String, String]): McpToolsQuotaConfig =
+    metadata.get(MetadataKey).map(v => config.overriddenBy(windowsOf(v))).getOrElse(config)
   val format = new Format[McpToolsQuotaConfig] {
     override def writes(o: McpToolsQuotaConfig): JsValue = Json.obj(
       "partition_by" -> o.partitionBy,
@@ -90,8 +114,9 @@ object McpToolsQuota {
       }).map(_.collectFirst { case (count, limit, label) if count > limit => s"the quota of tool calls is exceeded: $limit $label" })
   }
 
-  /** the scope of the call, from the configuration of the plugin */
-  def scopeOf(config: McpToolsQuotaConfig, ctx: NgAccessContext)(using env: Env): Option[McpToolsQuotaScope] =
+  /** the scope of the call, from the configuration of the plugin and the quotas of its api key */
+  def scopeOf(plugin: McpToolsQuotaConfig, ctx: NgAccessContext)(using env: Env): Option[McpToolsQuotaScope] = {
+    val config = McpToolsQuotaConfig.forKey(plugin, ctx.apikey.map(_.metadata).getOrElse(Map.empty))
     if (config.isEmpty) None
     else {
       val partition = GlobalExpressionLanguage.apply(
@@ -108,6 +133,7 @@ object McpToolsQuota {
       // a consumer the expression does not find counts with the others it does not find
       Some(McpToolsQuotaScope(config, if (found(partition)) partition.toLowerCase else "unknown"))
     }
+  }
 }
 
 class McpToolsQuota extends NgAccessValidator {
