@@ -6,6 +6,9 @@ ThisBuild / version          := "1.0.0-dev"
 ThisBuild / organization     := "com.cloud-apim"
 ThisBuild / organizationName := "Cloud-APIM"
 
+// backup repository of the otoroshi releases, for the ones Maven Central did not get because of its publishing limits
+ThisBuild / resolvers += "otoroshi" at "https://repository.cloud-apim.com"
+
 lazy val langchain4jVersion = "1.15.0" //"0.34.0"
 // kept in sync with otoroshi/build.sbt so the copy we ship in the assembly is the very same one
 // otoroshi already has on its classpath at runtime
