@@ -97,7 +97,7 @@ abstract class TokensRateLimitRoutes extends LlmExtensionOneOtoroshiServerPerSui
     assert(client.forLlmEntity(kind).upsertEntity(entity).awaitf(10.seconds).createdOrUpdated, s"${entity.theName} should be saved")
 
   // The unified api, with limits whose windows no test sees the end of
-  class LimitedRoute(name: String, limits: Seq[JsObject], refs: JsObject) {
+  class LimitedRoute(name: String, limits: Seq[JsObject], refs: JsObject, groups: Seq[String] = Seq("default")) {
 
     val id: String = UUID.randomUUID().toString
 
@@ -108,6 +108,7 @@ abstract class TokensRateLimitRoutes extends LlmExtensionOneOtoroshiServerPerSui
       description = s"tokens rate limit $name",
       tags = Seq.empty,
       metadata = Map.empty,
+      groups = groups,
       enabled = true,
       debugFlow = false,
       capture = false,
@@ -240,6 +241,25 @@ class ModelRateLimitSuite extends TokensRateLimitRoutes {
     assert(refused.header("Retry-After").exists(v => v.toLong > 0L && v.toLong <= 600L), s"unexpected Retry-After ${refused.header("Retry-After")}")
     assertEquals(route.chat(stream = true, model = "model-a").status, 429)
     assertOk(route.chat(model = "model-b"))
+  }
+
+  test("the routes of a service group share its quota, for each model") {
+    val target = provider("grouped", fakeApi("grouped"))
+    val limits = Seq(Json.obj("group_expr" -> "${service.groups['0']}-${ctx.ai.model}"), Json.obj("group_expr" -> "${service.groups['0']}", "throttling_quota" -> "1000"))
+    saved("providers", target)
+    loaded(_.states.provider(target.id).isDefined)
+    val group = s"group-${UUID.randomUUID()}"
+    def route(name: String, group: String) = new LimitedRoute(name, limits, Json.obj("language_model_refs" -> Json.arr(target.id)), Seq(group))
+    val (first, second, other) = (route("groupedfirst", group), route("groupedsecond", group), route("groupedother", s"other-$group"))
+    assertOk(first.chat(model = "model-a"))
+    assertOk(second.chat(model = "model-a"))
+    first.assertCounted(2 * callTokens, s"$group-model-a", counter("text"))
+    assertEquals(first.chat(model = "model-a").status, 429)
+    assertEquals(second.chat(model = "model-a").status, 429)
+    assertOk(second.chat(model = "model-b"))
+    assertOk(other.chat(model = "model-a"))
+    // without the model, checked before the request is read
+    first.assertCounted(3 * callTokens, group)
   }
 
   test("a provider that does not let callers choose the model counts the one it calls") {

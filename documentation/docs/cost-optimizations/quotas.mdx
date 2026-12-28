@@ -54,6 +54,8 @@ The `group_expr` parameter uses Otoroshi's [Expression Language](https://maif.gi
 | `${apikey.metadata.team}` | Per team (using API key metadata) |
 | `${req.header.X-User-Id}` | Per user (using a custom header) |
 | `${apikey.id}-${route.id}` | Per API key per route |
+| `${service.groups['0']}` | Per service group (the first group of the route), shared by all its routes |
+| `${service.groups['0']}-${ctx.ai.model}` | Per service group, for [each model](#limits-per-provider-and-model) |
 
 All three parameters support Expression Language, so you can even set different quotas per consumer:
 
@@ -198,6 +200,57 @@ The headers of a streamed answer are sent before its first token: they tell what
   "throttling_quota": "100000",
   "group_expr": "${route.id}"
 }
+```
+
+### 50,000 tokens per minute per service group, for each model
+
+```js
+{
+  "window_millis": "60000",
+  "throttling_quota": "50000",
+  "group_expr": "${service.groups['0']}-${ctx.ai.model}"
+}
+```
+
+`${service.groups['0']}` is the first service group of the route. All the routes of the group share the quota, and each
+model has its own: a group that used its 50,000 tokens on `gpt-4o` can still call `gpt-4o-mini`.
+
+Use `${service.groups['0']}-${ctx.ai.provider.id}` to share the quota between all the models of a provider instead.
+
+### Separate quotas per service group for inference, embeddings and moderation
+
+Add the plugin once for each type of model:
+
+```js
+[
+  {
+    "plugin": "cp:otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.LlmTokensRateLimitingValidator",
+    "config": {
+      "window_millis": "60000",
+      "throttling_quota": "50000",
+      "group_expr": "${service.groups['0']}-${ctx.ai.model}",
+      "model_types": ["text"]
+    }
+  },
+  {
+    "plugin": "cp:otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.LlmTokensRateLimitingValidator",
+    "config": {
+      "window_millis": "60000",
+      "throttling_quota": "200000",
+      "group_expr": "${service.groups['0']}-${ctx.ai.model}",
+      "model_types": ["embedding"]
+    }
+  },
+  {
+    "plugin": "cp:otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.LlmTokensRateLimitingValidator",
+    "config": {
+      "window_millis": "60000",
+      "throttling_quota": "100000",
+      "group_expr": "${service.groups['0']}-${ctx.ai.model}",
+      "model_types": ["moderation"]
+    }
+  }
+]
 ```
 
 ### Custom quota per consumer from API key metadata
