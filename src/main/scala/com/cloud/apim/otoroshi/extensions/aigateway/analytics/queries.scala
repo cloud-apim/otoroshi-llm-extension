@@ -493,8 +493,9 @@ object AiGatewayQueries {
       }
     }
 
-    // what the gateway refuses by itself, before any provider is called: not a failure of the provider
-    private val GatewayRefusal = "COALESCE(error_kind IN ('guardrail_denied', 'budget_exceeded', 'you_can''t_use_this_model', 'no_known_cost_for_this_model'), false)"
+    // what the gateway refuses by itself, before any provider is called: not a failure of the provider. The rate limits
+    // have names of their own: `rate_limit_exceeded` is what OpenAI answers
+    private val GatewayRefusal = "COALESCE(error_kind IN ('guardrail_denied', 'budget_exceeded', 'too_many_tokens_used', 'too_many_pages_used', 'the_usage_of_this_call_can_not_be_counted', 'you_can''t_use_this_model', 'no_known_cost_for_this_model'), false)"
     private val ProviderFailure = s"err AND NOT $GatewayRefusal"
 
     /**

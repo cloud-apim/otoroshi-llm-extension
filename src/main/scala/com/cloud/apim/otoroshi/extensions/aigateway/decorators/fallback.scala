@@ -8,6 +8,7 @@ import otoroshi.env.Env
 import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.LlmTokensRateLimits
 import play.api.libs.json.{JsObject, JsValue, Json}
 import play.api.libs.typedmap.TypedKey
 
@@ -116,6 +117,8 @@ class ChatClientWithProviderFallback(originalProvider: AiProvider, val chatClien
       op(chatClient, originalBody).transformWith {
         case Success(Left(err)) if ModelConstraints.isDenied(err) => err.leftf
         case Success(Left(err)) if TargetsChatClient.isNoTargetAvailable(err) => callFallback(err)
+        // a rate limit of the route on the provider the primary handed the call over to: the primary is fine
+        case Success(Left(err)) if LlmTokensRateLimits.isRefusal(err) => callFallback(err)
         case Success(Left(err)) =>
           recordFailure()
           callFallback(err)

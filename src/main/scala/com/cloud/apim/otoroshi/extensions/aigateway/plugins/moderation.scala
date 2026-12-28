@@ -117,7 +117,7 @@ object OpenAICompatModeration {
             case Some(client) => {
               val options = ModerationModelClientInputOptions.format.reads(jsonBody).getOrElse(ModerationModelClientInputOptions.text(""))
               client.moderate(options, jsonBody, ctx.attrs).map {
-                case Left(err) => NgProxyEngineError.NgResultProxyEngineError(Results.InternalServerError(Json.obj("error" -> "internal_error", "error_details" -> err))).left
+                case Left(err) => ModelErrorResults.of(err).left
                 case Right(moderation) => {
                   Right(BackendCallResponse.apply(NgPluginHttpResponse.fromResult(Results.Ok(moderation.toOpenAiJson(env))), None))
                 }

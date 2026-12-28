@@ -1,6 +1,7 @@
 package com.cloud.apim.otoroshi.extensions.aigateway
 
 import otoroshi.env.Env
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.LlmTokensRateLimits
 import play.api.libs.json.JsValue
 
 import java.util.concurrent.TimeUnit
@@ -80,6 +81,12 @@ object AiMetrics {
     env.metrics.counterInc("ai.budget.exceeded")
   }
 
+  // a model call refused by a rate limit of its route
+  def markRateLimited()(using env: Env): Unit = {
+    if (!env.metricsEnabled) return
+    env.metrics.counterInc("ai.rate_limit.exceeded")
+  }
+
   def markModelConstraintDenied()(using env: Env): Unit = {
     if (!env.metricsEnabled) return
     env.metrics.counterInc("ai.model_constraint.denied")
@@ -103,6 +110,7 @@ object AiMetrics {
       case Success(Left(err)) =>
         // a budget-blocked request never hit the provider: count it as budget-exceeded, not an op error
         if ((err \ "budget_exceeded").asOpt[Boolean].contains(true)) markBudgetExceeded()
+        else if (LlmTokensRateLimits.isRefusal(err)) markRateLimited()
         else markOperation(op, Some(providerKind), System.currentTimeMillis() - start, isError = true)
       case Failure(_) =>
         markOperation(op, Some(providerKind), System.currentTimeMillis() - start, isError = true)

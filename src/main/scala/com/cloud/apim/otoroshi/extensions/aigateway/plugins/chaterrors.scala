@@ -46,3 +46,13 @@ object ChatErrorResults {
     )), answer.retryAfter))
   }
 }
+
+/**
+ * The answer of the plugins of the other models (embeddings, images, audio...) to a call that failed: a 500 with the
+ * error in it, but for a call refused by a rate limit of the route, a 429 its caller knows how to wait for.
+ */
+object ModelErrorResults {
+  def of(err: JsValue): NgProxyEngineError =
+    if (LlmTokensRateLimits.isRefusal(err)) ChatErrorResults.openai(err)
+    else NgProxyEngineError.NgResultProxyEngineError(Results.InternalServerError(Json.obj("error" -> "internal_error", "error_details" -> err)))
+}

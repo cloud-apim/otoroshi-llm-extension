@@ -137,7 +137,7 @@ object OpenAICompatOcr {
             case None => baseOptions
           }
           AiMetrics.around("ocr.extract", model.provider.toLowerCase, System.currentTimeMillis(), client.ocr(options, jsonBody, ctx.attrs)) { _ => () }.map {
-            case Left(err) => NgProxyEngineError.NgResultProxyEngineError(Results.InternalServerError(Json.obj("error" -> "internal_error", "error_details" -> err))).left
+            case Left(err) => ModelErrorResults.of(err).left
             case Right(response) => Right(BackendCallResponse.apply(NgPluginHttpResponse.fromResult(Results.Status(200).apply(response.toJson)), None))
           }
         }

@@ -106,8 +106,8 @@ Pick what a consumer is with the expression:
 | `${user.email \|\| apikey.metadata.ai_studio_owner}/${ctx.ai.model}` | a person, for each model |
 
 Besides everything the expression language reads (the user, the API key and their metadata, the route), the
-provider and the model a call counts for are available as `${ctx.ai.provider.id}`, `${ctx.ai.provider.name}` and
-`${ctx.ai.model}`.
+provider and the model a call counts for are available as `${ctx.ai.provider.id}`, `${ctx.ai.provider.name}`,
+`${ctx.ai.provider.kind}` (`openai`, `anthropic`...), `${ctx.ai.model}` and `${ctx.ai.model.type}` (`text`, `embedding`, `image`...).
 
 A call the expression finds nothing for, like a call made with an API key that has no owner, is not counted by
 that budget: it stays under the other budgets of its scope. To count those calls together, give the expression a

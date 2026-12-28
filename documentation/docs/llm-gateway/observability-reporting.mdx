@@ -102,6 +102,7 @@ Like MCP, every AI operation also feeds Otoroshi's real-time metrics under the `
 | `ai.fallback.calls` | counter | Provider fallbacks triggered |
 | `ai.circuit.open` / `ai.circuit.close` | counter | Provider circuit-breaker transitions |
 | `ai.budget.exceeded` | counter | Requests blocked by a budget |
+| `ai.rate_limit.exceeded` | counter | Model calls refused by a [rate limit on models](/docs/cost-optimizations/quotas#limits-per-provider-and-model) |
 | `ai.model_constraint.denied` | counter | Requests denied by model allow-listing |
 
 ## Using data exporters

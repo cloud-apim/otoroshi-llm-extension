@@ -15,7 +15,7 @@ import otoroshi.utils.TypedMap
 import otoroshi.utils.http.RequestImplicits.*
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension
-import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.LlmTokensRateLimitingValidatorConfig
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{LlmTokensRateLimitingValidatorConfig, LlmTokensRateLimits}
 import play.api.libs.json.{JsArray, JsNull, JsNumber, JsObject, JsString, JsValue, Json}
 import play.api.libs.typedmap.TypedKey
 
@@ -137,6 +137,8 @@ class ChatClientWithAuditing(originalProvider: AiProvider, val chatClient: ChatC
     // usage is what tells a call from another, without one there is no telling what was already counted
     val usage = attrs.get(ChatClient.ApiUsageKey)
     val totalTokens = usage.map(_.usage.totalTokens)
+    // the rate limits count what a provider served: the one that handed the call over consumed nothing
+    if (!HandOver.by(attrs, originalProvider)) LlmTokensRateLimits.count(attrs, callOf(originalBody), totalTokens)
     val scope = (originalProvider, modelOf(originalBody))
     val counted = usage match {
       case Some(served) => ext.datastores.budgetsDataStore.updateUsage(totalCost, totalTokens, AiBudgetUsageKind.Inference, attrs, scope.some, HandOver.claims(attrs, served).some)
@@ -161,19 +163,26 @@ class ChatClientWithAuditing(originalProvider: AiProvider, val chatClient: ChatC
   private def modelOf(originalBody: JsValue): String =
     originalBody.select("model").asOptString.orElse(originalProvider.options.select("model").asOptString).getOrElse("--")
 
+  // the model this provider calls: the one of the request is ignored when the provider does not let callers choose it
+  private def callOf(originalBody: JsValue): ModelCall = {
+    val requested = originalBody.select("model").asOptString
+      .filter(_ => originalProvider.options.select("allow_config_override").asOptBoolean.getOrElse(true))
+    ModelCall.of(originalProvider, requested, chatClient.computeModel(Json.obj()).orElse(originalProvider.options.select("model").asOptString))
+  }
+
   // the budget check needs the provider and the model in the attrs
-  private def prepare(attrs: TypedMap, originalBody: JsValue): Unit = {
+  private def prepare(attrs: TypedMap, originalBody: JsValue): ModelCall = {
     HandOver.start(attrs, originalProvider)
     attrs.put(ChatClientWithAuding.ProviderKey -> originalProvider)
     attrs.put(ChatClientWithAuding.ModelKey -> modelOf(originalBody))
+    callOf(originalBody)
   }
 
   override def invoke(kind: ChatCallKind, prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     val consumedUsing = kind.consumedUsing(streaming = false)
     val start = System.currentTimeMillis()
-    prepare(attrs, originalBody)
-    AiBudgetsDataStore.handleWithinBudget(attrs)(
-      errStr => Json.obj("error" -> errStr, "budget_exceeded" -> true).leftf,
+    val call = prepare(attrs, originalBody)
+    ModelCallAdmission.admit(attrs, call)(
       chatClient.invoke(kind, prompt, attrs, originalBody).andThen {
         case Failure(exception) => auditError(consumedUsing, prompt, attrs, originalBody, start, Json.obj("exception" -> exception.getMessage))
         case Success(Left(err)) => auditError(consumedUsing, prompt, attrs, originalBody, start, err)
@@ -189,9 +198,8 @@ class ChatClientWithAuditing(originalProvider: AiProvider, val chatClient: ChatC
   override def invokeStream(kind: ChatCallKind, prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
     val consumedUsing = kind.consumedUsing(streaming = true)
     val start = System.currentTimeMillis()
-    prepare(attrs, originalBody)
-    AiBudgetsDataStore.handleWithinBudget(attrs)(
-      errStr => Json.obj("error" -> errStr, "budget_exceeded" -> true).leftf,
+    val call = prepare(attrs, originalBody)
+    ModelCallAdmission.admit(attrs, call)(
       chatClient.invokeStream(kind, prompt, attrs, originalBody).transformWith {
         case Failure(exception) =>
           auditError(consumedUsing, prompt, attrs, originalBody, start, Json.obj("exception" -> exception.getMessage))
@@ -310,8 +318,8 @@ class EmbeddingModelClientWithAuditing(originalModel: EmbeddingModel, val embedd
     val route = attrs.get(otoroshi.next.plugins.Keys.RouteKey)
     attrs.put(ChatClientWithAuding.ProviderKey -> originalModel)
     attrs.put(ChatClientWithAuding.ModelKey -> opts.model.getOrElse("--"))
-    AiBudgetsDataStore.handleWithinBudget(attrs)(
-      errStr => Json.obj("error" -> errStr, "budget_exceeded" -> true).leftf,
+    val call = ModelCall.of(originalModel, opts.model, originalModel.config.at("options.model").asOptString)
+    ModelCallAdmission.admit(attrs, call)(
       embeddingModelClient.embed(opts, rawBody, attrs).andThen {
         case Failure(exception) => {
           AuditEvent.generic("LLMUsageAudit") {
@@ -355,6 +363,7 @@ class EmbeddingModelClientWithAuditing(originalModel: EmbeddingModel, val embedd
           // read from the response, not from the attrs: the attr below is only set further down, so reading
           // it here always yielded None and the tokens never reached the budget
           val totalTokens: Option[Long] = Some(resp.metadata.tokenUsage).filter(_ > 0L)
+          LlmTokensRateLimits.count(attrs, call, totalTokens)
           ext.datastores.budgetsDataStore.updateUsage(totalCost, totalTokens, AiBudgetUsageKind.Embedding, attrs).map { budgetIds =>
             val _output = resp.toOpenAiJson("vector").asObject
             val slug = Json.obj(
@@ -412,8 +421,8 @@ class AudioModelClientWithAuditing(originalModel: AudioModel, val audioModelClie
     val route = attrs.get(otoroshi.next.plugins.Keys.RouteKey)
     attrs.put(ChatClientWithAuding.ProviderKey -> originalModel)
     attrs.put(ChatClientWithAuding.ModelKey -> opts.model.getOrElse("--"))
-    AiBudgetsDataStore.handleWithinBudget(attrs)(
-      errStr => Json.obj("error" -> errStr, "budget_exceeded" -> true).leftf,
+    val call = ModelCall.of(originalModel, opts.model, originalModel.config.at("translate.model").asOptString)
+    ModelCallAdmission.admit(attrs, call)(
       audioModelClient.translate(opts, rawBody, attrs).andThen {
         case Failure(exception) => {
           AuditEvent.generic("LLMUsageAudit") {
@@ -457,6 +466,7 @@ class AudioModelClientWithAuditing(originalModel: AudioModel, val audioModelClie
           // read from the response, not from the attrs: the attr below is only set further down, so reading
           // it here always yielded None and the tokens never reached the budget
           val totalTokens: Option[Long] = Some(resp.metadata.usage.total).filter(_ > 0L)
+          LlmTokensRateLimits.count(attrs, call, totalTokens)
           ext.datastores.budgetsDataStore.updateUsage(totalCost, totalTokens, AiBudgetUsageKind.Audio, attrs).map { budgetIds =>
             val _output = resp.toOpenAiJson(env).asObject
             val slug = Json.obj(
@@ -505,8 +515,8 @@ class AudioModelClientWithAuditing(originalModel: AudioModel, val audioModelClie
     val route = attrs.get(otoroshi.next.plugins.Keys.RouteKey)
     attrs.put(ChatClientWithAuding.ProviderKey -> originalModel)
     attrs.put(ChatClientWithAuding.ModelKey -> opts.model.getOrElse("--"))
-    AiBudgetsDataStore.handleWithinBudget(attrs)(
-      errStr => Json.obj("error" -> errStr, "budget_exceeded" -> true).leftf,
+    val call = ModelCall.of(originalModel, opts.model, originalModel.config.at("stt.model").asOptString)
+    ModelCallAdmission.admit(attrs, call)(
       audioModelClient.speechToText(opts, rawBody, attrs).andThen {
         case Failure(exception) => {
           AuditEvent.generic("LLMUsageAudit") {
@@ -550,6 +560,7 @@ class AudioModelClientWithAuditing(originalModel: AudioModel, val audioModelClie
           // read from the response, not from the attrs: the attr below is only set further down, so reading
           // it here always yielded None and the tokens never reached the budget
           val totalTokens: Option[Long] = Some(resp.metadata.usage.total).filter(_ > 0L)
+          LlmTokensRateLimits.count(attrs, call, totalTokens)
           ext.datastores.budgetsDataStore.updateUsage(totalCost, totalTokens, AiBudgetUsageKind.Audio, attrs).map { budgetIds =>
             val _output = resp.toOpenAiJson(env).asObject
             val slug = Json.obj(
@@ -601,6 +612,7 @@ class AudioModelClientWithAuditing(originalModel: AudioModel, val audioModelClie
     val route = attrs.get(otoroshi.next.plugins.Keys.RouteKey)
     attrs.put(ChatClientWithAuding.ProviderKey -> originalModel)
     attrs.put(ChatClientWithAuding.ModelKey -> opts.model.getOrElse("--"))
+    val call = ModelCall.of(originalModel, opts.model, originalModel.config.at("tts.model").asOptString)
     def failed(error: JsValue): Unit = {
       AuditEvent.generic("LLMUsageAudit") {
         Json.obj(
@@ -617,8 +629,7 @@ class AudioModelClientWithAuditing(originalModel: AudioModel, val audioModelClie
         ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
       }.toAnalytics()
     }
-    AiBudgetsDataStore.handleWithinBudget(attrs)(
-      errStr => Json.obj("error" -> errStr, "budget_exceeded" -> true).leftf,
+    ModelCallAdmission.admit(attrs, call, countable = false)(
       audioModelClient.textToSpeech(opts, rawBody, attrs).andThen {
         case Failure(exception) => failed(Json.obj("exception" -> exception.getMessage))
         case Success(Left(err)) => failed(err)
@@ -681,8 +692,8 @@ class ImageModelClientWithAuditing(originalModel: ImageModel, val imageModelClie
     val route = attrs.get(otoroshi.next.plugins.Keys.RouteKey)
     attrs.put(ChatClientWithAuding.ProviderKey -> originalModel)
     attrs.put(ChatClientWithAuding.ModelKey -> opts.model.getOrElse("--"))
-    AiBudgetsDataStore.handleWithinBudget(attrs)(
-      errStr => Json.obj("error" -> errStr, "budget_exceeded" -> true).leftf,
+    val call = ModelCall.of(originalModel, opts.model, originalModel.config.at("options.edition.model").asOptString)
+    ModelCallAdmission.admit(attrs, call)(
       imageModelClient.edit(opts, rawBody, attrs).andThen {
         case Failure(exception) => {
           AuditEvent.generic("LLMUsageAudit") {
@@ -726,6 +737,7 @@ class ImageModelClientWithAuditing(originalModel: ImageModel, val imageModelClie
           // read from the response, not from the attrs: the attr below is only set further down, so reading
           // it here always yielded None and the tokens never reached the budget
           val totalTokens: Option[Long] = Some(resp.metadata.usage.totalTokens).filter(_ > 0L)
+          LlmTokensRateLimits.count(attrs, call, totalTokens)
           ext.datastores.budgetsDataStore.updateUsage(totalCost, totalTokens, AiBudgetUsageKind.Image, attrs).map { budgetIds =>
             val _output = resp.toOpenAiJson(env).asObject
             val slug = Json.obj(
@@ -774,8 +786,8 @@ class ImageModelClientWithAuditing(originalModel: ImageModel, val imageModelClie
     val route = attrs.get(otoroshi.next.plugins.Keys.RouteKey)
     attrs.put(ChatClientWithAuding.ProviderKey -> originalModel)
     attrs.put(ChatClientWithAuding.ModelKey -> opts.model.getOrElse("--"))
-    AiBudgetsDataStore.handleWithinBudget(attrs)(
-      errStr => Json.obj("error" -> errStr, "budget_exceeded" -> true).leftf,
+    val call = ModelCall.of(originalModel, opts.model, originalModel.config.at("options.generation.model").asOptString)
+    ModelCallAdmission.admit(attrs, call)(
       imageModelClient.generate(opts, rawBody, attrs).andThen {
         case Failure(exception) => {
           AuditEvent.generic("LLMUsageAudit") {
@@ -819,6 +831,7 @@ class ImageModelClientWithAuditing(originalModel: ImageModel, val imageModelClie
           // read from the response, not from the attrs: the attr below is only set further down, so reading
           // it here always yielded None and the tokens never reached the budget
           val totalTokens: Option[Long] = Some(resp.metadata.usage.totalTokens).filter(_ > 0L)
+          LlmTokensRateLimits.count(attrs, call, totalTokens)
           ext.datastores.budgetsDataStore.updateUsage(totalCost, totalTokens, AiBudgetUsageKind.Image, attrs).map { budgetIds =>
             val _output = resp.toOpenAiJson(env).asObject
             val slug = Json.obj(
@@ -876,8 +889,8 @@ class ModerationModelClientWithAuditing(originalModel: ModerationModel, val mode
     val route = attrs.get(otoroshi.next.plugins.Keys.RouteKey)
     attrs.put(ChatClientWithAuding.ProviderKey -> originalModel)
     attrs.put(ChatClientWithAuding.ModelKey -> opts.model.getOrElse("--"))
-    AiBudgetsDataStore.handleWithinBudget(attrs)(
-      errStr => Json.obj("error" -> errStr, "budget_exceeded" -> true).leftf,
+    val call = ModelCall.of(originalModel, opts.model, originalModel.config.at("options.model").asOptString)
+    ModelCallAdmission.admit(attrs, call)(
       moderationModelClient.moderate(opts, rawBody, attrs).andThen {
         case Failure(exception) => {
           AuditEvent.generic("LLMUsageAudit") {
@@ -920,6 +933,7 @@ class ModerationModelClientWithAuditing(originalModel: ModerationModel, val mode
           val totalCost = costs.map(_.totalCost)
           // same as embeddings: the attr is only set below, so the tokens never reached the budget
           val totalTokens: Option[Long] = Some(resp.metadata.usage.total).filter(_ > 0L)
+          LlmTokensRateLimits.count(attrs, call, totalTokens)
           ext.datastores.budgetsDataStore.updateUsage(totalCost, totalTokens, AiBudgetUsageKind.Moderation, attrs).map { budgetIds =>
             val _output = resp.toOpenAiJson(env).asObject
             val slug = Json.obj(
@@ -987,6 +1001,7 @@ class DecisionModelClientWithAuditing(originalModel: DecisionModel, val decision
     val inputBody = DecisionModelClientWithAuditing.auditedBody(rawBody)
     attrs.put(ChatClientWithAuding.ProviderKey -> originalModel)
     attrs.put(ChatClientWithAuding.ModelKey -> opts.model.orElse(originalModel.defaultModel).getOrElse("--"))
+    val call = ModelCall.of(originalModel, opts.model.filter(_ => originalModel.allowConfigOverride), originalModel.defaultModel)
     def failure(error: JsValue): Unit = {
       AuditEvent.generic("LLMUsageAudit") {
         Json.obj(
@@ -1005,8 +1020,7 @@ class DecisionModelClientWithAuditing(originalModel: DecisionModel, val decision
         ) ++ ProviderTargetAttempts.auditOf(attrs, originalModel.id)
       }.toAnalytics()
     }
-    AiBudgetsDataStore.handleWithinBudget(attrs)(
-      errStr => Json.obj("error" -> errStr, "budget_exceeded" -> true).leftf,
+    ModelCallAdmission.admit(attrs, call)(
       decisionModelClient.decide(opts, rawBody, attrs).andThen {
         case Failure(exception) => failure(Json.obj("exception" -> exception.getMessage))
         case Success(Left(err)) => failure(err)
@@ -1017,6 +1031,8 @@ class DecisionModelClientWithAuditing(originalModel: DecisionModel, val decision
           val costs = if (resp.metadata.delegated) None else attrs.get(ChatClientWithCostsTracking.key)
           val totalCost = costs.map(_.totalCost)
           val totalTokens: Option[Long] = if (resp.metadata.delegated) None else Some(resp.metadata.usage.total).filter(_ > 0L)
+          // the text provider of an emulated decision was called on its behalf: the rate limits count the decision
+          LlmTokensRateLimits.count(attrs, call, Some(resp.metadata.usage.total).filter(_ > 0L))
           ext.datastores.budgetsDataStore.updateUsage(totalCost, totalTokens, AiBudgetUsageKind.Decision, attrs, claims = HandOver.claims(attrs, resp.metadata).some).map { budgetIds =>
             val _output = resp.toJson(env)
             val slug = Json.obj(
@@ -1074,8 +1090,8 @@ class VideoModelClientWithAuditing(originalModel: VideoModel, val videoModelClie
     val route = attrs.get(otoroshi.next.plugins.Keys.RouteKey)
     attrs.put(ChatClientWithAuding.ProviderKey -> originalModel)
     attrs.put(ChatClientWithAuding.ModelKey -> opts.model.getOrElse("--"))
-    AiBudgetsDataStore.handleWithinBudget(attrs)(
-      errStr => Json.obj("error" -> errStr, "budget_exceeded" -> true).leftf,
+    val call = ModelCall.of(originalModel, opts.model, originalModel.config.at("options.model").asOptString)
+    ModelCallAdmission.admit(attrs, call)(
       videoModelClient.generate(opts, rawBody, attrs).andThen {
         case Failure(exception) => {
           AuditEvent.generic("LLMUsageAudit") {
@@ -1119,6 +1135,7 @@ class VideoModelClientWithAuditing(originalModel: VideoModel, val videoModelClie
           // read from the response, not from the attrs: the attr below is only set further down, so reading
           // it here always yielded None and the tokens never reached the budget
           val totalTokens: Option[Long] = Some(resp.metadata.usage.totalTokens).filter(_ > 0L)
+          LlmTokensRateLimits.count(attrs, call, totalTokens)
           ext.datastores.budgetsDataStore.updateUsage(totalCost, totalTokens, AiBudgetUsageKind.Video, attrs).map { budgetIds =>
             val _output = resp.toOpenAiJson(env).asObject
             val slug = Json.obj(
@@ -1176,8 +1193,8 @@ class OcrModelClientWithAuditing(originalModel: OcrModel, val ocrModelClient: Oc
     val route = attrs.get(otoroshi.next.plugins.Keys.RouteKey)
     attrs.put(ChatClientWithAuding.ProviderKey -> originalModel)
     attrs.put(ChatClientWithAuding.ModelKey -> opts.model.getOrElse("--"))
-    AiBudgetsDataStore.handleWithinBudget(attrs)(
-      errStr => Json.obj("error" -> errStr, "budget_exceeded" -> true).leftf,
+    val call = ModelCall.of(originalModel, opts.model, originalModel.config.at("options.model").asOptString)
+    ModelCallAdmission.admit(attrs, call)(
       ocrModelClient.ocr(opts, rawBody, attrs).andThen {
         case Failure(exception) => {
           AuditEvent.generic("LLMUsageAudit") {
@@ -1219,6 +1236,7 @@ class OcrModelClientWithAuditing(originalModel: OcrModel, val ocrModelClient: Oc
           val ext = env.adminExtensions.extension[AiExtension].get
           val totalCost = costs.map(_.totalCost)
           val totalPages: Option[Long] = Some(resp.usage.pagesProcessed.toLong).filter(_ > 0L) // OCR is billed per page, not per token
+          LlmTokensRateLimits.count(attrs, call, totalPages)
           ext.datastores.budgetsDataStore.updateUsage(totalCost, totalPages, AiBudgetUsageKind.Ocr, attrs).map { budgetIds =>
             val _output = resp.toJson.asObject
             val slug = Json.obj(

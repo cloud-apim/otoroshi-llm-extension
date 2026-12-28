@@ -158,6 +158,7 @@ A client written for the System One API gets the errors it expects, with the sta
 | `413`, `415` | A body over 32 MiB, or compressed with something else than `gzip` or `zstd` |
 | `401`, `422`, `429`, `529`... | What the provider answered, body included. A `Retry-After` header is passed along, so SDK retries behave as they do against the provider |
 | `402` | A [budget](/docs/cost-optimizations/budgets) is exhausted |
+| `429` | A [rate limit](/docs/cost-optimizations/quotas#limits-per-type-of-model) of the route is reached (`rate_limit_exceeded`), and no fallback took over. `Retry-After` tells when it ends |
 | `403` | The model is not one the consumer may use, or it has no known price while the decision model requires one |
 | `504`, `502` | The provider did not answer in time, or could not be reached, and no [fallback](/docs/decision-models/providers#fallback) took over |
 

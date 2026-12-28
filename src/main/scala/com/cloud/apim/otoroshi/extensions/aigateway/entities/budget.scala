@@ -2,7 +2,7 @@ package com.cloud.apim.otoroshi.extensions.aigateway.entities
 
 import org.apache.pekko.actor.Cancellable
 import org.apache.pekko.http.scaladsl.util.FastFuture
-import com.cloud.apim.otoroshi.extensions.aigateway.decorators.ChatClientWithAuding
+import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{ChatClientWithAuding, ModelCall}
 import org.joda.time.DateTime
 import otoroshi.api.*
 import otoroshi.cluster.Cluster
@@ -1490,8 +1490,7 @@ object BudgetPartition {
     // the attributes of the call are never changed: the expression reads a copy, with the provider and the model in its context
     val copy = TypedMap.empty
     attrs.toMap.foreach { case (key, value) => copy.put(TypedEntry(key.asInstanceOf[TypedKey[Any]], value)) }
-    val ai = provider.map(p => Map("ai.provider.id" -> p.theId, "ai.provider.name" -> p.theName)).getOrElse(Map.empty[String, String]) ++
-      model.map(m => Map("ai.model" -> m)).getOrElse(Map.empty[String, String])
+    val ai = ModelCall.contextOf(provider, model)
     copy.put(otoroshi.plugins.Keys.ElCtxKey -> (attrs.get(otoroshi.plugins.Keys.ElCtxKey).getOrElse(Map.empty[String, String]) ++ ai))
     val values = parts(template).map {
       case Left(text)  => Some(text)
