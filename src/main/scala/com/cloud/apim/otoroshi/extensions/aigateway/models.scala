@@ -2017,6 +2017,9 @@ object DecisionErrors {
   def classify(err: JsValue): Kind = {
     if (err.select("budget_exceeded").asOpt[Boolean].contains(true)) {
       Kind.Budget(err.select("error").asOptString.getOrElse("budget exceeded"))
+    } else if (err.select("rate_limit_exceeded").asOpt[Boolean].contains(true)) {
+      // a limit of the gateway on this model: a 429 like the one of a provider, another model may take over
+      Kind.Upstream(429, detail("rate_limit_exceeded", err.select("error").asOptString.getOrElse("rate limit exceeded")), err.select("retry_after").asOptString)
     } else if (ModelConstraints.isDenied(err)) {
       Kind.Denied
     } else err.select("error").asOptString match {
@@ -2059,7 +2062,7 @@ object ChatErrors {
   /**
    * How a chat error is answered. What the provider answered goes back as it answered it, with `callerStatus`, its
    * text in the envelope when it is not json. An error of the gateway that tells its status (no target available,
-   * a first token too late) is answered with it, any other one with a 400.
+   * a first token too late, a rate limit) is answered with it, any other one with a 400.
    */
   def answer(err: JsValue): Answer = (err.select("status").asOpt[Int], err.select("body").asOpt[JsValue]) match {
     case (Some(status), Some(body)) =>
@@ -2068,7 +2071,7 @@ object ChatErrors {
         case _ => err
       }
       Answer(callerStatus(status), shown, err.select("retry_after").asOptString)
-    case (Some(status), None) if status >= 400 && status < 600 => Answer(status, err, None)
+    case (Some(status), None) if status >= 400 && status < 600 => Answer(status, err, err.select("retry_after").asOptString)
     case _ => Answer(400, err, None)
   }
 }

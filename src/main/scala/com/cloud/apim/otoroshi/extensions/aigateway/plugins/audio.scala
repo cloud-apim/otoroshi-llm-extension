@@ -122,7 +122,7 @@ object OpenAICompatTextToSpeech {
             case Some(client) => {
               val options = AudioModelClientTextToSpeechInputOptions.format.reads(jsonBody).getOrElse(AudioModelClientTextToSpeechInputOptions(""))
               client.textToSpeech(options, jsonBody, ctx.attrs).map {
-                case Left(err) => NgProxyEngineError.NgResultProxyEngineError(Results.InternalServerError(Json.obj("error" -> "internal_error", "error_details" -> err))).left
+                case Left(err) => ModelErrorResults.of(err).left
                 case Right((source, contentType)) => {
                   val result = Results.Status(200).streamed(source, None, Some(contentType))
                   Right(BackendCallResponse.apply(NgPluginHttpResponse.fromResult(result), None))
@@ -305,7 +305,7 @@ object OpenAICompatSpeechToText {
                       fileName = file.filename.some,
                     )
                     client.speechToText(options, jsonBody, ctx.attrs).map {
-                      case Left(err) => NgProxyEngineError.NgResultProxyEngineError(Results.InternalServerError(Json.obj("error" -> "internal_error", "error_details" -> err))).left
+                      case Left(err) => ModelErrorResults.of(err).left
                       case Right(transcription) => {
                         val result = Results.Status(200).apply(Json.obj(
                           "text" -> transcription.transcribedText
@@ -407,7 +407,7 @@ object OpenAICompatTranslation {
                       fileName = file.filename.some,
                     )
                     client.translate(options, jsonBody, ctx.attrs).map {
-                      case Left(err) => NgProxyEngineError.NgResultProxyEngineError(Results.InternalServerError(Json.obj("error" -> "internal_error", "error_details" -> err))).left
+                      case Left(err) => ModelErrorResults.of(err).left
                       case Right(transcription) => {
                         val result = Results.Status(200).apply(Json.obj(
                           "text" -> transcription.transcribedText

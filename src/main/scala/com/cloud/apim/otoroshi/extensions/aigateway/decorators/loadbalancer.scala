@@ -9,6 +9,7 @@ import otoroshi.utils.TypedMap
 import otoroshi.utils.cache.types.UnboundedTrieMap
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.LlmTokensRateLimits
 import play.api.libs.json.{JsBoolean, JsDefined, JsLookupResult, JsNull, JsNumber, JsObject, JsString, JsUndefined, JsValue, Json}
 
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
@@ -219,6 +220,8 @@ class LoadBalancerChatClient(provider: AiProvider, clientEnv: Env) extends KindB
           if (settings.enabled) {
             result.andThen {
               case Success(Right(_)) => ProviderCircuitBreaker.recordSuccess(selectedProvider.id)
+              // a rate limit of the route is the one of a consumer, the target is fine
+              case Success(Left(err)) if LlmTokensRateLimits.isRefusal(err) => ()
               case Success(Left(_))  => ProviderCircuitBreaker.recordFailure(selectedProvider.id, System.currentTimeMillis(), settings)
               case Failure(_)        => ProviderCircuitBreaker.recordFailure(selectedProvider.id, System.currentTimeMillis(), settings)
             }

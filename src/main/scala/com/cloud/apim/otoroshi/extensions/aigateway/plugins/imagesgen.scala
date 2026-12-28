@@ -134,7 +134,7 @@ object OpenAICompatImagesGen {
             case Some(client) => {
               val options = ImageModelClientGenerationInputOptions.format.reads(jsonBody).getOrElse(ImageModelClientGenerationInputOptions(""))
               client.generate(options, jsonBody, ctx.attrs).map {
-                case Left(err) => NgProxyEngineError.NgResultProxyEngineError(Results.InternalServerError(Json.obj("error" -> "internal_error", "error_details" -> err))).left
+                case Left(err) => ModelErrorResults.of(err).left
                 case Right(imageGen) => {
                   if (config.decode && imageGen.images.length == 1 && imageGen.images.head.b64Json.isDefined) {
                     val bytes = imageGen.images.head.b64Json.get.byteString.decodeBase64
@@ -319,7 +319,7 @@ object OpenAICompatImagesEdit {
                   )).toList
                 )
                 client.edit(options, jsonBody, ctx.attrs).map {
-                  case Left(err) => NgProxyEngineError.NgResultProxyEngineError(Results.InternalServerError(Json.obj("error" -> "internal_error", "error_details" -> err))).left
+                  case Left(err) => ModelErrorResults.of(err).left
                   case Right(edition) => {
                     val result = Results.Status(200).apply(edition.toOpenAiJson(env))
                     Right(BackendCallResponse.apply(NgPluginHttpResponse.fromResult(result), None))
