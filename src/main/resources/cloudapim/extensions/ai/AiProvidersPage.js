@@ -506,7 +506,7 @@ class ProviderRefWithModel extends Component {
 }
 
 // a candidate of the code, auto and smart routers: a provider, the model it serves, and optionally the score and the
-// cost it is ranked on, instead of the coding quality index and the price list
+// cost it is ranked on, instead of the quality index and the price list
 class RouterCandidateRef extends Component {
   render() {
     const raw = this.props.itemValue;
@@ -522,7 +522,7 @@ class RouterCandidateRef extends Component {
             transformer: (a) => ({ value: a.id, label: a.name }),
           } },
           model: { type: 'string', props: { label: 'Model', placeholder: 'Default model of the provider' } },
-          score: { type: 'string', props: { label: 'Score', placeholder: 'Coding quality index (about 0 to 100)' } },
+          score: { type: 'string', props: { label: 'Score', placeholder: 'Quality index (about 0 to 100)' } },
           cost: { type: 'string', props: { label: 'Cost', placeholder: 'Dollars per token (input + 3 x output)' } },
         },
         value: { ...item, model: item.model || '', score: item.score === undefined || item.score === null ? '' : String(item.score), cost: item.cost === undefined || item.cost === null ? '' : String(item.cost) },
@@ -1281,7 +1281,7 @@ class AiProvidersPage extends Component {
       type: 'array',
       props: {
         label: 'Code Router Providers',
-        help: 'each candidate uses the model set here, or the default model of its provider. A score and a cost rank it instead of the coding quality index and the price list',
+        help: 'each candidate uses the model set here, or the default model of its provider. A score and a cost rank it instead of the quality index and the price list',
         defaultValue: '',
         component: RouterCandidateRef,
       }

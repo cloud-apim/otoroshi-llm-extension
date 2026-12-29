@@ -6,24 +6,21 @@
 // - catalog.json        the models.dev catalog (models metadata, costs tracking fallback)
 // - eg-models.json      the EcoLogits models (environmental impacts)
 // - eg-elec.json        the EcoLogits electricity mixes (environmental impacts)
-// - coding-index.json   the Coding Index of Artificial Analysis (code router)
+// - coding-index.json   the Epoch Capabilities Index of Epoch AI (code router)
 //
 // Every file is downloaded, parsed and checked before it replaces the bundled one, and a file that lost more
 // than 20% of its entries is refused: an upstream breakage should not silently empty a price table.
 //
-// usage: node scripts/update-data-files.mjs [--only litellm,openrouter,models.dev,ecologits,artificialanalysis] [--check] [--force] [--out <dir>]
+// usage: node scripts/update-data-files.mjs [--only litellm,openrouter,models.dev,ecologits,epoch] [--check] [--force] [--out <dir>]
 //
 //   --only   the sources to refresh (default: all of them)
 //   --check  downloads and checks everything, writes nothing
 //   --force  writes a file even when it lost more than 20% of its entries
 //   --out    writes the files in another directory than src/main/resources/data
 //
-// The Coding Index comes from the data api of Artificial Analysis (https://artificialanalysis.ai/data-api), which needs
-// a key: set ARTIFICIAL_ANALYSIS_API_KEY. Without it that file is left as it is, and the other ones are refreshed.
-// Since November 2026 only its Pro tier gives the index: its legacy /api/v2/data endpoints answer 410, and its free tier
-// lists the models with the index left null. With a free key the file is left as it is too. Their data must be
-// attributed to https://artificialanalysis.ai/, which the documentation of the router does, and their terms decide what
-// may be redistributed: read them before committing a refreshed file.
+// The data of Epoch AI is under CC BY 4.0 (https://epoch.ai/benchmarks/use-this-data): it can be redistributed with
+// credit, given in the bundled file, in NOTICE and in the documentation of the router. Only the index is read: the other
+// files of their archive have results taken from others (`*_external.csv`), which keep the license of their source.
 //
 // Requires node 18 or later (global fetch), no dependency.
 
@@ -43,86 +40,49 @@ function invalid(message) {
   throw new Error(`unexpected content: ${message}`);
 }
 
-// a source that can not be refreshed for a reason that is not a failure (a key without access to it): its file is left
-// as it is, and the run only fails when that source was asked for by name
-class Skipped extends Error {}
-
-// an answer of an upstream api that is not a 2xx, with what it said
-class HttpError extends Error {
-  constructor(status, body) {
-    super(`HTTP ${status}${status === 401 || status === 403 ? ', the api key was refused' : ''}`);
-    this.status = status;
-    this.body = body;
-  }
-}
-
 const MODELS_DEV_URL = 'https://models.dev/catalog.json';
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/models';
-// the language models of the Pro tier, paginated (`pagination.has_more`, `?page=`). The free tier is the same list at
-// `/free`, without the coding index
-const ARTIFICIAL_ANALYSIS_URL = 'https://artificialanalysis.ai/api/v2/language/models';
-const ARTIFICIAL_ANALYSIS_KEY = 'ARTIFICIAL_ANALYSIS_API_KEY';
-const ARTIFICIAL_ANALYSIS_MAX_PAGES = 50;
-const CODING_INDEX = 'artificial_analysis_coding_index';
+// the scores of the index, also in https://epoch.ai/data/benchmark_data.zip
+const EPOCH_URL = 'https://epoch.ai/data/eci_scores.csv';
+const EPOCH_CREDIT = "Epoch AI, 'Capabilities & benchmarking'. Published online at epoch.ai. Retrieved from https://epoch.ai/benchmarks. CC BY 4.0.";
+// The models Epoch sets the scale of its index with, and may set again. The router reads the index on a fixed scale
+// (`CodingIndex.scoreOf`): with other values here, that scale has to be worked out again before the file is refreshed
+const EPOCH_SCALE = { 'Claude 3.5 Sonnet': 130, 'GPT-5': 150 };
 
-// every page of the models of Artificial Analysis, as one answer with all of them in `data`
-async function artificialAnalysisModels(entry) {
-  const headers = entry.headers();
-  let first;
-  const data = [];
-  for (let page = 1; page <= ARTIFICIAL_ANALYSIS_MAX_PAGES; page++) {
-    const url = new URL(entry.url);
-    if (page > 1) url.searchParams.set('page', String(page));
-    let text;
-    try {
-      text = await download(url.toString(), headers);
-    } catch (e) {
-      if (e.cause instanceof HttpError && e.cause.status === 403) {
-        let said = '';
-        try {
-          said = JSON.parse(e.cause.body).error || '';
-        } catch (_) {}
-        throw new Skipped(`the key has no access to the coding index, only given by the Pro tier of the api${said ? ` (${said})` : ''}`);
-      }
-      throw e;
-    }
-    let json;
-    try {
-      json = JSON.parse(text);
-    } catch (e) {
-      throw new Error(`not json: ${e.message}`);
-    }
-    if (!isObject(json) || !Array.isArray(json.data)) invalid(`no \`data\` array on page ${page}`);
-    first = first || json;
-    data.push(...json.data);
-    if (!isObject(json.pagination) || !json.pagination.has_more || json.data.length === 0) {
-      const all = { ...first, data };
-      delete all.pagination;
-      if (all.tier && all.tier !== 'pro' && codingIndexed(all).length === 0) {
-        throw new Skipped(`the ${all.tier} tier of the api gives no coding index, only its Pro tier does`);
-      }
-      return all;
+// the rows of a csv file, as objects keyed by its header: a quoted field may hold commas, line breaks and doubled quotes
+function parseCsv(text) {
+  const rows = [];
+  let row = [];
+  const field = /(?:"((?:[^"]|"")*)"|([^",\r\n]*))(,|\r?\n|$)/y;
+  while (field.lastIndex < text.length) {
+    const at = field.lastIndex;
+    const match = field.exec(text);
+    if (!match) invalid(`not a csv, at character ${at}`);
+    row.push(match[1] !== undefined ? match[1].replaceAll('""', '"') : match[2]);
+    if (match[3] !== ',') {
+      rows.push(row);
+      row = [];
     }
   }
-  throw new Error(`more than ${ARTIFICIAL_ANALYSIS_MAX_PAGES} pages`);
+  // a last line ending with an empty field and no line break
+  if (row.length) rows.push(row);
+  const [header = [], ...lines] = rows;
+  return lines.filter((l) => l.length > 1).map((l) => Object.fromEntries(header.map((name, i) => [name, l[i] ?? ''])));
 }
 
-// The models Artificial Analysis gave a coding index, as the bundled file keeps them: its api answers with
-// `data`, a list of models with their `evaluations`, the bundled file is `{ models: [{ slug, coding_index }] }`
-function codingIndexed(json) {
-  if (!isObject(json)) invalid('not an object');
-  if (Array.isArray(json.models)) return json.models.filter((m) => isObject(m) && typeof m.slug === 'string' && typeof m.coding_index === 'number');
-  if (!Array.isArray(json.data)) invalid('no `data` array');
-  if (json.data.some((m) => !isObject(m) || typeof m.slug !== 'string')) invalid('a model has no slug');
-  return json.data
-    .filter((m) => isObject(m.evaluations) && typeof m.evaluations[CODING_INDEX] === 'number')
-    .map((m) => ({
-      slug: m.slug,
-      name: m.name,
-      // informative, the router does not read it: the free tier of the api has no slug for a creator, only its name
-      creator: isObject(m.model_creator) ? m.model_creator.slug ?? m.model_creator.name : undefined,
-      coding_index: m.evaluations[CODING_INDEX],
-    }));
+// the scores of the index, as the bundled file keeps them: `{ models: [{ name, organization, date, eci }] }`
+function epochScores(text) {
+  const models = parseCsv(text).map((row) => {
+    if (!row.Model || !/^\d{4}-\d{2}-\d{2}$/.test(row.date) || !row.eci || !Number.isFinite(Number(row.eci))) {
+      invalid(`a model has no name, date or index: ${JSON.stringify(row)}`);
+    }
+    return { name: row.Model, organization: row.Organization, date: row.date, eci: Number(row.eci) };
+  });
+  for (const [name, eci] of Object.entries(EPOCH_SCALE)) {
+    const found = models.find((m) => m.name === name);
+    if (!found || found.eci !== eci) invalid(`the scale of the index changed, ${name} is at ${found ? found.eci : 'nothing'} instead of ${eci}`);
+  }
+  return { models };
 }
 
 // The models OpenRouter prices, as the bundled file keeps them: its public api answers with `data`, a list of
@@ -203,18 +163,18 @@ const SOURCES = [
     },
   },
   {
-    source: 'artificialanalysis',
+    source: 'epoch',
     file: 'coding-index.json',
-    url: process.env.ARTIFICIAL_ANALYSIS_API_URL || ARTIFICIAL_ANALYSIS_URL,
-    // the name of the environment variable holding the api key this source cannot be read without
-    key: ARTIFICIAL_ANALYSIS_KEY,
-    headers: () => ({ 'x-api-key': process.env[ARTIFICIAL_ANALYSIS_KEY] }),
-    load: artificialAnalysisModels,
-    count: (json) => codingIndexed(json).length,
-    // the scores alone, the best coders first: what the router reads, in an order that does not move for nothing
+    url: EPOCH_URL,
+    parse: epochScores,
+    count: (json) => {
+      if (!isObject(json) || !Array.isArray(json.models)) invalid('no `models` array');
+      return json.models.length;
+    },
+    // one model a line, the best ones first: a score change is a one line diff
     format: (json) => {
-      const models = codingIndexed(json).sort((a, b) => b.coding_index - a.coding_index || a.slug.localeCompare(b.slug));
-      return JSON.stringify({ origin: 'https://artificialanalysis.ai/', index: CODING_INDEX, models }, null, 2) + '\n';
+      const models = json.models.sort((a, b) => b.eci - a.eci || a.name.localeCompare(b.name));
+      return `{\n  "origin": ${JSON.stringify(EPOCH_URL)},\n  "credit": ${JSON.stringify(EPOCH_CREDIT)},\n  "models": [\n${models.map((m) => `    ${JSON.stringify(m)}`).join(',\n')}\n  ]\n}\n`;
     },
   },
 ];
@@ -228,7 +188,7 @@ function parseArgs(argv) {
     else if (arg === '--only') args.only = (argv[++i] || '').split(',').map((s) => s.trim()).filter(Boolean);
     else if (arg === '--out') args.out = resolve(argv[++i] || '');
     else if (arg === '-h' || arg === '--help') {
-      console.log('usage: node scripts/update-data-files.mjs [--only litellm,openrouter,models.dev,ecologits,artificialanalysis] [--check] [--force] [--out <dir>]');
+      console.log('usage: node scripts/update-data-files.mjs [--only litellm,openrouter,models.dev,ecologits,epoch] [--check] [--force] [--out <dir>]');
       process.exit(0);
     } else {
       console.error(`unknown argument: ${arg}`);
@@ -244,27 +204,19 @@ function parseArgs(argv) {
   return args;
 }
 
-async function download(url, headers = {}) {
+async function download(url) {
   let lastError;
   for (let attempt = 0; attempt <= RETRIES; attempt++) {
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS), headers: { 'User-Agent': 'otoroshi-llm-extension-data-update', ...headers } });
-      if (!res.ok) {
-        const error = new HttpError(res.status, await res.text().catch(() => ''));
-        // a refused key will be refused again, a retired endpoint stays retired
-        if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
-          lastError = error;
-          break;
-        }
-        throw error;
-      }
+      const res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS), headers: { 'User-Agent': 'otoroshi-llm-extension-data-update' } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.text();
     } catch (e) {
       lastError = e;
       if (attempt < RETRIES) await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
     }
   }
-  throw new Error(`download failed: ${lastError.message}`, { cause: lastError });
+  throw new Error(`download failed: ${lastError.message}`);
 }
 
 function currentCount(entry, path) {
@@ -279,14 +231,12 @@ function currentCount(entry, path) {
 const kb = (bytes) => `${Math.round(bytes / 1024)} kB`;
 
 async function refresh(entry, args) {
-  if (entry.key && !process.env[entry.key]) throw new Error(`${entry.key} is not set`);
   const target = join(args.out, entry.file);
-  let text;
+  const text = await download(entry.url);
   let json;
-  if (entry.load) {
-    json = await entry.load(entry);
+  if (entry.parse) {
+    json = entry.parse(text);
   } else {
-    text = await download(entry.url, entry.headers ? entry.headers() : {});
     try {
       json = JSON.parse(text);
     } catch (e) {
@@ -319,12 +269,8 @@ async function main() {
     process.exit(2);
   }
   const args = parseArgs(process.argv.slice(2));
-  const wanted = SOURCES.filter((s) => !args.only || args.only.includes(s.source));
-  // a source that needs a key is left alone without it, unless it was asked for by name
-  const locked = wanted.filter((s) => s.key && !process.env[s.key] && !args.only);
-  const entries = wanted.filter((s) => !locked.includes(s));
+  const entries = SOURCES.filter((s) => !args.only || args.only.includes(s.source));
   console.log(`${args.check ? 'checking' : 'refreshing'} ${entries.length} file(s) in ${args.out}`);
-  locked.forEach((s) => console.log(`  skip  ${s.file.padEnd(22)} set ${s.key} to refresh it`));
   const results = await Promise.allSettled(entries.map((e) => refresh(e, args)));
   let failures = 0;
   let written = 0;
@@ -333,9 +279,6 @@ async function main() {
     if (r.status === 'fulfilled') {
       if (r.value.changed) written++;
       console.log(`  ok    ${entry.file.padEnd(22)} ${r.value.message}`);
-    } else if (r.reason instanceof Skipped) {
-      if (args.only) failures++;
-      console.log(`  skip  ${entry.file.padEnd(22)} ${r.reason.message}, left as it is`);
     } else {
       failures++;
       console.log(`  error ${entry.file.padEnd(22)} ${r.reason.message} (${entry.url})`);

@@ -18,7 +18,7 @@ the License.
 
 THIRD-PARTY ASSETS
 
-This software bundles the following third-party asset:
+This software bundles the following third-party assets:
 
 - "Rampart" PII detection model, by National Design Studio
   Source:  https://huggingface.co/nationaldesignstudio/rampart
@@ -28,3 +28,14 @@ This software bundles the following third-party asset:
   Bundled under src/main/resources/cloudapim/extensions/ai/models/rampart/
   and redistributed unmodified. The full CC BY 4.0 license text is included
   alongside the model files (see that folder's LICENSE and README.md).
+
+- Epoch Capabilities Index, by Epoch AI
+  Source:  https://epoch.ai/data/eci_scores.csv
+  License: Creative Commons Attribution 4.0 International (CC BY 4.0)
+           https://creativecommons.org/licenses/by/4.0/
+  Credit:  Epoch AI, 'Capabilities & benchmarking'. Published online at
+           epoch.ai. Retrieved from https://epoch.ai/benchmarks. CC BY 4.0.
+  Bundled as src/main/resources/data/coding-index.json, which keeps the name,
+  the organization, the release date and the index of each model. The router
+  brings the index to another scale when it reads it:
+  max(0, (eci - 115) / (180 - 115) * 100).
