@@ -11,8 +11,8 @@ import Terminal from '@site/src/components/Terminal';
 The **Otoroshi Router** lets the gateway choose the model for you. Your applications call a single
 model name, and the router decides, request after request, which of your providers answers:
 
-- **`code-router`** picks the **cheapest model that still codes well enough**. Quality comes from a
-  coding benchmark index, price from the gateway's cost catalog.
+- **`code-router`** picks the **cheapest model that still codes well enough**. Quality comes from an
+  open index of model capabilities, price from the gateway's cost catalog.
 - **`auto-router`** reads each prompt and sends it to the **best suited model** (coding, reasoning, writing,
   long context…), following the cost / quality tradeoff you choose.
 - **`smart-router`** has a [decision model](/docs/decision-models/overview) rate **how demanding each request is**, and
@@ -117,10 +117,10 @@ Streaming, tool calling and every other chat completion parameter are passed to 
 `code-router` is built for coding agents and IDE assistants. It gives you a strong coder without
 paying for the most expensive model on every request.
 
-1. Each candidate model gets a **coding quality score** from the
-   [Artificial Analysis](https://artificialanalysis.ai/) Coding Index, bundled with the gateway and refreshed with
-   its price catalogs, and a **price** from the gateway's cost catalog. The price is weighted towards output (1 × input + 3 × output per token), since code
-   generation writes much more than it reads.
+1. Each candidate model gets a **quality score** from the
+   [Epoch Capabilities Index](https://epoch.ai/benchmarks/eci), open data bundled with the gateway and refreshed with
+   its price catalogs (see [Quality scores](#quality-scores)), and a **price** from the gateway's cost catalog. The price
+   is weighted towards output (1 × input + 3 × output per token), since code generation writes much more than it reads.
 2. The **minimum coding score** (`min_coding_score`, from `0` to `1`) sets the quality floor, **relative to your
    best candidate**: with `0.6`, any model scoring at least 60% of your best candidate's score qualifies.
 3. The router calls the **cheapest qualifying candidate** first. If it fails, it tries the next cheapest
@@ -173,7 +173,7 @@ the same model: the router tells them apart, and you only pay for your best mode
    expert. It answers in a fraction of a second, for a fraction of the cost of the request it routes.
 2. The rating sets the **quality floor** of the request, relative to your best candidate: no floor for a
    trivial request, your best candidate for the most demanding one, and a floor in between for the others.
-3. The router calls the **cheapest candidate above that floor**, from the coding quality index and the price of each
+3. The router calls the **cheapest candidate above that floor**, from the [quality score](#quality-scores) and the price of each
    model, exactly like the `code-router` does. If it fails, the next candidates are tried in the same order.
 
 The choice is yours to read and to tune: the same request always gets the same floor, and two settings move
@@ -280,6 +280,43 @@ A router without endpoints can fix its routing model with `options.mode` instead
 model name: it then answers any model it is asked for, `<router>/_default` included, which makes it a natural default
 provider for a route.
 
+## Quality scores
+
+The routing models that weigh quality against price read the same scores: the **Epoch Capabilities Index** (ECI) of
+[Epoch AI](https://epoch.ai/), which sums up the results of a model over many benchmarks, coding, mathematics and
+reasoning ones among them, in a single number. Hundreds of models are scored, from the open weights you host to the
+latest frontier models, and every score can be checked on [the page of the index](https://epoch.ai/benchmarks/eci).
+
+The router brings the index to a scale going from `0` to about `100`:
+
+```text
+score = max(0, (eci - 115) / (180 - 115) * 100)
+```
+
+| Model | ECI | Score |
+|-------|-----|-------|
+| Claude Opus 5.6 | 175.8 | 93.5 |
+| Claude Opus 5 | 164.2 | 75.8 |
+| GPT-5 | 150 | 53.8 |
+| GPT-4o mini | 123.5 | 13.1 |
+
+The scale is fixed: a quality floor, or a score you wrote yourself, keeps its meaning when the scores are refreshed.
+
+A few things to know when you choose your candidates:
+
+- The index rates the **general capabilities** of a model, which follow its coding skills closely. When you know better
+  for your own code, give the candidate [a `score` of its own](#your-own-scores-and-prices).
+- A model has **one score**, whatever its reasoning effort: `gpt-5.5-low` and `gpt-5.5-high` rank the same.
+- A model is recognized under the name your provider gives it: `claude-haiku-4-5`,
+  `eu.anthropic.claude-haiku-4-5-20251001-v1:0` and `anthropic/claude-4.5-haiku` are the same model. A smaller version
+  is never given the score of the larger one: a `flash` or a `mini` has its own score, or none.
+- A model **without a score** (MiniMax M2.7, MiMo or Qwen3 Next, for instance) is tried last. Give it a `score` to have
+  it ranked with the others.
+
+Data: Epoch AI, 'Capabilities & benchmarking'. Published online at epoch.ai. Retrieved from
+[https://epoch.ai/benchmarks](https://epoch.ai/benchmarks). [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+The scores are brought to the scale above by the gateway.
+
 ## Configuration reference
 
 | Option | Routing model | Default | Description |
@@ -311,11 +348,13 @@ Candidate lists accept provider ids (`["provider_1"]`) or objects (`[{ "ref": "p
 A candidate uses the model given with it, or the default model of its provider: one provider can be a candidate
 several times with different models, each one scored and priced on its own model. A router never routes to itself.
 
-A candidate object may also carry its own `score` and `cost`. They replace the coding quality index and the price
+### Your own scores and prices
+
+A candidate object may also carry its own `score` and `cost`. They replace the quality score and the price
 catalog for that candidate: give them to models the gateway does not know, such as self-hosted ones, or that you rank
 differently. The router compares them with the other candidates of the list. When every candidate of the list carries
 its own, any scale works. When the list mixes them with models the gateway knows, give the `score` on the scale of the
-coding quality index (about `0` to `100`) and the `cost` in dollars per token, the input price plus three times the
+[quality scores](#quality-scores) (about `0` to `100`) and the `cost` in dollars per token, the input price plus three times the
 output price.
 
 ### Per-request parameters

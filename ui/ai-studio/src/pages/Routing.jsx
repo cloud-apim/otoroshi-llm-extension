@@ -106,7 +106,7 @@ export const ROUTER_MODES = [
     model: 'code-router',
     label: 'Code router',
     refs: 'code_router_refs',
-    description: 'Picks the cheapest candidate that still codes well enough, from a coding quality index and the price of each model.',
+    description: 'Picks the cheapest candidate that still codes well enough, from a quality index and the price of each model.',
   },
   {
     id: 'auto',
@@ -218,7 +218,7 @@ const bodyOf = (form, fields) => {
 // a candidate of the intent router counts once it names a provider
 const countOf = (form, mode) => form[mode.refs].filter((r) => (typeof r === 'string' ? r : r.ref)).length;
 
-// The score and the cost a candidate is ranked on, when the coding quality index or the price list do not know its
+// The score and the cost a candidate is ranked on, when the quality index or the price list do not know its
 // model, or when it is to be ranked differently
 function Ranking({ form, set, listKey, providers }) {
   const [open, setOpen] = useState(() => form[listKey].some((ref) => {
@@ -239,7 +239,7 @@ function Ranking({ form, set, listKey, providers }) {
     );
   }
   return (
-    <Field label="Ranking" hint="Optional, for models the gateway does not know, such as self-hosted ones, or that you rank differently. A score is compared with the coding quality index (about 0 to 100) and a cost with the price list (dollars per token, input + 3 × output): when every candidate has its own, any scale works.">
+    <Field label="Ranking" hint="Optional, for models the gateway does not know, such as self-hosted ones, or that you rank differently. A score is compared with the quality index (about 0 to 100) and a cost with the price list (dollars per token, input + 3 × output): when every candidate has its own, any scale works.">
       <div className="stack tight">
         <div className="row faint small">
           <span className="grow">Candidate</span>

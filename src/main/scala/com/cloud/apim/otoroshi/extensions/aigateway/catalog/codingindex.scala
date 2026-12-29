@@ -6,57 +6,37 @@ import play.api.libs.json.*
 import scala.util.Try
 
 /**
- * How good a model is at writing code, from the Coding Index of Artificial Analysis (https://artificialanalysis.ai/).
- * The scores are bundled in `data/coding-index.json`, refreshed by `scripts/update-data-files.mjs` from their data
- * api, and keyed by the slug Artificial Analysis gives a model (`gpt-5-5`, `claude-opus-4-8`).
+ * How good a model is, from the Epoch Capabilities Index (ECI) of Epoch AI (https://epoch.ai/benchmarks/eci): one
+ * score for each model, computed over many benchmarks, coding ones included. The data is under CC BY 4.0, credited in
+ * the `NOTICE` file and in the documentation of the router. It is bundled as Epoch publishes it in
+ * `data/coding-index.json`, refreshed by `scripts/update-data-files.mjs`: the names and the scale are worked out here.
  *
- * A model of a provider is rarely named exactly that way: it has a vendor path, a snapshot date, dots where the
- * slug has dashes, or is the name of a deployment. A model gets the score of the longest slug it carries, compared
- * word by word so that `o3` is not found in `gemini-pro-3`, and never the score of an earlier version (`gpt-5` is
- * not the score of `gpt-5.5`). A model nobody scored has no score: the router ranks it last.
- *
- * Artificial Analysis scores a model in each of its reasoning modes (`gpt-5-5`, `gpt-5-5-medium`, `gpt-5-5-low`),
- * the slug without a mode being the model at its best. Some models are only there with a mode
- * (`claude-sonnet-4-6-adaptive`): under its own name such a model is given its best mode too.
+ * Epoch names a model as its vendor does (`Gemini 2.5 Pro (Jun 2025)`), a provider in its own way: with a vendor path,
+ * a snapshot date, dashes, or as the name of a deployment. A model gets the score of the longest name it carries, made
+ * of whole words so that `o3` is not found in `gemini-pro3`, and never the score of an earlier version (`gpt-5` is not
+ * the score of `gpt-5.5`) nor of a larger model (`gpt-5` is not the score of `gpt-5-nano`). A model nobody scored has no
+ * score: the router ranks it last.
  */
-final class CodingIndex(scores: Seq[(String, Double)]) {
+final class CodingIndex(models: Seq[CodingIndex.Model]) {
 
   import CodingIndex.*
 
-  private case class Entry(words: Seq[String], compact: String, score: Double)
+  private case class Entry(joined: String, unordered: (Seq[String], Seq[String]), score: Double)
 
-  // the longest slugs first: the most specific one wins
-  private def ordered(entries: Seq[Entry]): Seq[Entry] = entries.filter(_.words.nonEmpty).sortBy(e => (-e.words.size, -e.compact.length))
+  // the longest names first: the most specific one wins
+  private val entries: Seq[Entry] = namesOf(models).collect {
+    case (name, model) if name.nonEmpty => Entry(name.mkString, unordered(name), model.score)
+  }.sortBy(e => -e.joined.length)
 
-  private val entries: Seq[Entry] = ordered(scores.map { case (slug, score) => Entry(words(slug), compact(slug), score) })
-
-  // the models that are only there with a reasoning mode, under their own name and with their best score
-  private val unmoded: Seq[Entry] = {
-    val known = entries.map(_.words).toSet
-    ordered(entries
-      .map(e => (e.words.reverse.dropWhile(modes.contains).reverse, e.score))
-      .filter { case (model, _) => model.nonEmpty && !known.contains(model) }
-      .groupBy(_._1).toSeq
-      .map { case (model, scored) => Entry(model, model.mkString, scored.map(_._2).max) })
-  }
-
-  val size: Int = entries.size
-
-  private def find(entries: Seq[Entry], named: Seq[String], name: String): Option[Entry] = {
-    entries.find(e => carries(named, e.words)(_ == _))
-      // the same name, cut differently: `qwen-3.7-max` and `qwen3-7-max`
-      .orElse(entries.find(_.compact == compact(name)))
-      // the same words in another order: `claude-haiku-4-5` and `claude-4-5-haiku`
-      .orElse(entries.find(e => carries(named, e.words)(_.sorted == _.sorted)))
-  }
+  val size: Int = models.size
 
   def scoreFor(model: String): Option[Double] = {
-    // every word of the id: a snapshot date may be part of a slug (`gpt-4o-2024-05-13`)
-    val named = words(model)
-    // the name alone, without its vendor path, its routing tag and its snapshot date
-    val name = ModelIds.name(model)
-    if (named.isEmpty) None
-    else find(entries, named, name).orElse(find(unmoded, named, name)).map(_.score)
+    val runs = runsOf(words(model))
+    // whole words, wherever the name is cut: `Qwen 3.8 Max`, `qwen3.8-max` and `qwen3-8-max` are the same model
+    val joined = runs.map(_.mkString).toSet
+    // the same words in another order: `claude-haiku-4-5` and `claude-4-5-haiku`
+    lazy val reordered = runs.map(unordered).toSet
+    entries.find(e => joined.contains(e.joined)).orElse(entries.find(e => reordered.contains(e.unordered))).map(_.score)
   }
 }
 
@@ -64,30 +44,69 @@ object CodingIndex {
 
   val resource = "data/coding-index.json"
 
-  // the reasoning modes a slug ends with: `-non-reasoning`, `-thinking`, `-adaptive`, an effort
-  private val modes = Set("non", "reasoning", "thinking", "adaptive", "minimal", "low", "medium", "high", "xhigh")
+  // a model as Epoch names it, with the date it was released (`2025-06-05`) and its capabilities index
+  case class Model(name: String, date: String, eci: Double) {
+    val score: Double = scoreOf(eci)
+  }
+
+  // The ECI has no zero, and the quality floors of the router are a share of the best candidate. The scale is fixed, so
+  // that a floor, or a score written by hand in a provider, means the same from one refresh to the next: 0 for the
+  // models of 2023, 100 a little above the best ones of the end of 2026.
+  private val zero = BigDecimal(115)
+  private val hundred = BigDecimal(180)
+
+  def scoreOf(eci: Double): Double =
+    ((BigDecimal(eci) - zero) / (hundred - zero) * 100).max(0).setScale(1, BigDecimal.RoundingMode.HALF_UP).toDouble
+
+  // what tells the versions of a model apart in its name, `(Jun 2025)`, `(MoE-236B, May 2024)` or `(0902)`, and how
+  // it is served, `(hosted 397B-A17B)`
+  private val note = "(?i)\\((?:hosted [^()]*|(?:[^()]*, )?[a-z]+ \\d{4}|\\d{4})\\)".r
+
+  // what ends the name of a model, and that the providers do not always write
+  private val endings = Set("it", "beta", "preview")
+
+  // after the name of a model, the words that make it a smaller one
+  private val smaller = Set("mini", "nano", "lite", "small", "tiny", "flash", "flashx", "micro", "air", "distill")
 
   private def words(name: String): Seq[String] = name.toLowerCase.split("[^a-z0-9]+").toSeq.filter(_.nonEmpty)
 
-  private def compact(name: String): String = name.toLowerCase.replaceAll("[^a-z0-9]", "")
+  private def number(word: String): Boolean = word.forall(_.isDigit)
 
   // one or two digits after a name are the rest of its version: `gpt-5` followed by `5` is another model
-  private def versionPart(word: String): Boolean = word.length <= 2 && word.forall(_.isDigit)
+  private def versionPart(word: String): Boolean = word.length <= 2 && number(word)
 
-  // the words of the slug are found together in the name, and what follows them is not the rest of a version
-  private def carries(named: Seq[String], slug: Seq[String])(same: (Seq[String], Seq[String]) => Boolean): Boolean = {
-    (0 to named.size - slug.size).exists { at =>
-      same(named.slice(at, at + slug.size), slug) && !named.lift(at + slug.size).exists(versionPart)
+  // the words of a name whatever their order, the numbers of its version keeping theirs: `glm-4.5` is not `glm-5.4`
+  private def unordered(name: Seq[String]): (Seq[String], Seq[String]) = (name.sorted, name.filter(number))
+
+  // the words of an id that follow each other and may name its model: what comes after them does not make it another one
+  private def runsOf(named: Seq[String]): Seq[Seq[String]] = for {
+    until <- 1 to named.size
+    if !named.lift(until).exists(versionPart) && !named.drop(until).exists(smaller.contains)
+    from <- 0 until until
+  } yield named.slice(from, until)
+
+  // The names a model is found under. The versions of a model share its name, which is the one of the last of them, and
+  // each one is found with its date too (`gemini-2-5-pro-2025-06-05`, `gemini-2-5-pro-20250605`). A name is also found
+  // without its ending, when no other model has that name.
+  private def namesOf(models: Seq[Model]): Seq[(Seq[String], Model)] = {
+    def byName(named: Seq[(Seq[String], Model)]): Map[String, Seq[(Seq[String], Model)]] = named.groupBy(_._1.mkString)
+    def last(versions: Seq[(Seq[String], Model)]): (Seq[String], Model) = versions.maxBy(_._2.date)
+    val named = byName(models.map(m => (words(note.replaceAllIn(m.name, " ")), m)))
+    val shortened = byName(named.values.flatten.toSeq.collect { case (name, m) if name.lastOption.exists(endings.contains) => (name.init, m) })
+    val dated = named.values.filter(_.size > 1).flatten.flatMap { case (name, m) =>
+      val date = words(m.date)
+      Seq((name ++ date, m), (name :+ date.mkString, m))
     }
+    named.values.map(last).toSeq ++ (shortened -- named.keySet).values.map(last) ++ dated
   }
 
-  // `{ "models": [ { "slug": "gpt-5-5", "coding_index": 59.1 } ] }`
+  // `{ "models": [ { "name": "Gemini 2.5 Pro (Jun 2025)", "date": "2025-06-05", "eci": 144.76 } ] }`
   def parse(json: JsValue): CodingIndex = new CodingIndex(
     json.select("models").asOpt[Seq[JsObject]].getOrElse(Seq.empty).flatMap { model =>
       for {
-        slug <- model.select("slug").asOptString.map(_.trim).filter(_.nonEmpty)
-        score <- model.select("coding_index").asOpt[Double]
-      } yield (slug, score)
+        name <- model.select("name").asOptString.map(_.trim).filter(_.nonEmpty)
+        eci <- model.select("eci").asOpt[Double]
+      } yield Model(name, model.select("date").asOptString.getOrElse(""), eci)
     }
   )
 

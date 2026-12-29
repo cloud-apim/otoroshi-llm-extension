@@ -16,7 +16,7 @@ import scala.concurrent.{ExecutionContext, Future}
 // providers, but instead of round-robin it routes automatically to the "best" candidate. It exposes two
 // models:
 //   - "code-router" (à la openrouter/pareto-code): a strong coder without overspending. Quality comes from
-//     the Coding Index of Artificial Analysis (bundled data file), cost from the litellm price catalog. Picks the
+//     the capabilities index of Epoch AI (bundled data file), cost from the litellm price catalog. Picks the
 //     cheapest candidate above a quality floor (min_coding_score). Candidates: options.code_router_refs.
 //   - "auto-router" (à la openrouter/auto): prompt-aware per-request routing. A judge LLM reads the prompt
 //     and the candidate list (quality + cost) and picks the best-suited model, honoring a
@@ -29,7 +29,7 @@ import scala.concurrent.{ExecutionContext, Future}
 // All of them cascade to the next-best candidate on failure, like the provider-fallback decorator.
 object OtoroshiRouterChatClient {
 
-  // the Coding Index of Artificial Analysis, bundled in `data/coding-index.json` (see `CodingIndex`)
+  // the capabilities index of Epoch AI, bundled in `data/coding-index.json` (see `CodingIndex`)
   def codingScoreFor(model: String): Option[Double] = CodingIndex.bundled.scoreFor(model)
 
   // smart-router: the question asked about a request, and its levels from the least to the most demanding
@@ -120,9 +120,9 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
   // several times with different models, each one scored and priced on its own model
   private def resolveCandidates(refsKey: String, refKey: String)(using env: Env): Seq[RouterCandidate] = {
     val ext = env.adminExtensions.extension[AiExtension].get
-    // an entry may also carry its own `score` and `cost`, for models the coding index or the price catalog do not
+    // an entry may also carry its own `score` and `cost`, for models the quality index or the price catalog do not
     // know, or that whoever configures the router ranks differently. They are compared with the others of the list:
-    // on the scale of the coding index (about 0 to 100) and in dollars per token (input + 3 x output) when the list
+    // on the scale of the quality index (about 0 to 100) and in dollars per token (input + 3 x output) when the list
     // mixes them with known models, on any scale the list shares otherwise
     val refs: Seq[(String, Option[String], JsObject)] = provider.options.select(refsKey).asOpt[Seq[JsValue]].getOrElse(Seq.empty).flatMap {
       case JsString(id) => Some((id, None, Json.obj()))

@@ -189,7 +189,7 @@ run = "node documentation/scripts/ai-studio-screenshots.cjs"
 # ---------------------------------------------------------------------------------------------------------------------
 
 [tasks."data:update"]
-description = "Refresh the bundled data files: prices, models catalog, ecologits, coding index (--only litellm,openrouter,models.dev,ecologits,artificialanalysis)"
+description = "Refresh the bundled data files: prices, models catalog, ecologits, capabilities index (--only litellm,openrouter,models.dev,ecologits,epoch)"
 run = "node scripts/update-data-files.mjs"
 
 [tasks."data:check"]
