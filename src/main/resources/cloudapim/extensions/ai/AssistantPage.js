@@ -75,7 +75,7 @@ class OtoroshiAssistantMessage extends Component {
       wordWrap: 'break-word',
       boxShadow: '0 1px 2px rgba(0,0,0,0.15)',
     };
-    const useMarkdown = !isUser && !isError && OtoroshiAssistantMessage.converter;
+    const useMarkdown = !isUser && !isError;
     const variant = isError ? errorBubble : (isUser ? userBubble : assistantBubble);
     const bubbleStyle = Object.assign({}, baseBubble, variant, useMarkdown ? {} : { whiteSpace: 'pre-wrap' });
     const rowStyle = {
@@ -87,11 +87,7 @@ class OtoroshiAssistantMessage extends Component {
     };
     const showActions = !isUser && !isError && content && content.length > 0;
     const bubble = useMarkdown
-      ? React.createElement('div', {
-          className: 'otoroshi-assistant-message-md',
-          style: bubbleStyle,
-          dangerouslySetInnerHTML: { __html: OtoroshiAssistantMessage.converter.makeHtml(content) }
-        })
+      ? React.createElement(Markdown, { className: 'otoroshi-assistant-message-md', style: bubbleStyle, text: content })
       : React.createElement('div', { style: bubbleStyle }, content);
     const actions = showActions ? React.createElement('div', {
       className: 'otoroshi-assistant-message-actions',
@@ -244,22 +240,6 @@ class OtoroshiAssistant extends Component {
       const persisted = window.localStorage.getItem(OTOROSHI_ASSISTANT_STREAMING_KEY);
       if (persisted === 'true') this.setState({ streaming: true });
     } catch (e) { /* ignore */ }
-    if (!OtoroshiAssistantMessage.converter) {
-      OtoroshiAssistantMessage.converter = new showdown.Converter({
-        omitExtraWLInCodeBlocks: true,
-        ghCompatibleHeaderId: true,
-        parseImgDimensions: true,
-        simplifiedAutoLink: true,
-        tables: true,
-        tasklists: true,
-        requireSpaceBeforeHeadingText: true,
-        ghMentions: true,
-        emoji: true,
-        ghMentionsLink: '/{u}',
-        flavor: 'github',
-        openLinksInNewWindow: true
-      });
-    }
     if (!document.getElementById('otoroshi-assistant-styles')) {
       const style = document.createElement('style');
       style.id = 'otoroshi-assistant-styles';

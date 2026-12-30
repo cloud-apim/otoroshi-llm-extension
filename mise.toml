@@ -140,7 +140,7 @@ dir = "{{config_root}}/ui/ai-studio"
 run = "npm run dev"
 
 [tasks."studio:test"]
-description = "Check the operations registry of the studio against the routes of studio/api.scala, and the masking"
+description = "Check the operations registry of the studio against the routes of studio/api.scala, the masking, and the markdown of the backoffice pages"
 depends = ["studio:install"]
 dir = "{{config_root}}/ui/ai-studio"
 run = "npm test"

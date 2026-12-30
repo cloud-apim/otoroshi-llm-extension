@@ -13,8 +13,7 @@ class AiProviderTesterMessage extends Component {
     return (
       React.createElement('div', { ref: (r) => this.ref = r, style: { display: 'flex', width: '100%', flexDirection: 'row', backgroundColor: '#616060', borderRadius: 3, marginBottom: 3, padding: 5 }},
         React.createElement('div', { style: { width: '20%', fontWeight: 'bold', color: this.props.message.error ? 'red' : 'white' }}, _.capitalize(this.props.message.role)),
-        !AiProviderTesterMessage.converter ? React.createElement('p', { style: { width: '80%', marginBottom: 0 }}, content) : null,
-        AiProviderTesterMessage.converter ? React.createElement('p', { style: { width: '80%', marginBottom: 0 }, dangerouslySetInnerHTML: { __html: AiProviderTesterMessage.converter.makeHtml(content) }}) : null,
+        React.createElement(Markdown, { style: { width: '80%' }, text: content }),
         React.createElement(
           'button',
           {
@@ -50,23 +49,6 @@ class AiProviderTester extends Component {
     calling: false,
     input: '',
     messages: [],
-  }
-  componentDidMount() {
-    if (showdown && !AiProviderTesterMessage.converter) {
-      AiProviderTesterMessage.converter = new showdown.Converter({
-        omitExtraWLInCodeBlocks: true,
-        ghCompatibleHeaderId: true,
-        parseImgDimensions: true,
-        simplifiedAutoLink: true,
-        tables: true,
-        tasklists: true,
-        requireSpaceBeforeHeadingText: true,
-        ghMentions: true,
-        emoji: true,
-        ghMentionsLink: "/{u}",
-        flavor: "github",
-      });
-    }
   }
   send = () => {
     const input = this.state.input;
