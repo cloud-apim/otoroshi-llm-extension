@@ -2770,9 +2770,11 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
     },
     // The models of a provider being edited, before it is saved: from a fresh connection of `kind`, or from the
     // saved connection `connection_id` (its token and settings are used unless the body gives others). Every model
-    // is listed, the ones with no known price included: the form tells which ones a strict provider refuses.
+    // is listed, the ones with no known price included: the form tells which ones a strict provider refuses. The body
+    // chooses the server that is called, so it takes the rights to save it.
     route("POST", "/workspaces/:id/providers/_models", wantsBody = true) {
       withWorkspace { ws =>
+        if (!Providers.canWrite(Json.obj("_loc" -> ws.location))) throw forbidden("you cannot write the providers of this workspace")
         val raw = call.form
         val base: Future[Connection] = string(raw, "connection_id") match {
           case Some(connId) =>
@@ -2793,6 +2795,10 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
             fields = current.fields ++ obj(form, "fields").map(_.value.toMap).getOrElse(Map.empty),
             requireKnownCosts = false,
           )
+          if (!conn.entities.get("text").forall(Providers.canWrite)) throw forbidden("you cannot write this provider")
+          val moved = conn.baseUrl != current.baseUrl || conn.fields != current.fields
+          // the saved token is the one of the saved address
+          if (moved && current.token.nonEmpty && string(raw, "token").forall(t => t.isEmpty || t == SecretSentinel)) throw badRequest("'token' is required when the address of the provider changes")
           fetchProviderModels(ws, conn, call.flag("force"), call.flag("enriched"))
         }
       }
@@ -2969,6 +2975,7 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
     route("POST", "/workspaces/:id/budgets/:bid/consumption/_reset") {
       withWorkspace { ws =>
         workspaceBudget(ws, call.param("bid")).flatMap { b =>
+          if (!Budgets.canWrite(b)) throw forbidden("you cannot reset this budget")
           ext.datastores.budgetsDataStore.findById(Budgets.idOf(b)).flatMap {
             case None => Results.NotFound(Json.obj("error" -> "not_found", "error_description" -> "budget not found")).vfuture
             case Some(budget) if consumerOf.isDefined && !budget.partitioned =>

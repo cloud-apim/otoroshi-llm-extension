@@ -427,6 +427,8 @@ paths:
       description: |
         From a fresh connection of `kind`, or from the saved provider `connection_id` (its token and settings are used
         unless the body gives others). Every model is listed, the ones with no known price included.
+        The body names the server that is called: it takes the right to write the providers of the workspace, and a
+        `token` when the `base_url` or the `fields` of a saved provider change.
       x-ai-studio-ops:
         - { name: providers.draftModels, access: 'config:write' }
       parameters:
@@ -445,6 +447,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '502':
@@ -1633,6 +1637,8 @@ paths:
                 $ref: '#/components/schemas/Error'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
