@@ -3,15 +3,17 @@ package com.cloud.apim.otoroshi.extensions.aigateway.agents
 import org.apache.pekko.stream.scaladsl.Source
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{GuardrailItem, Guardrails}
 import com.cloud.apim.otoroshi.extensions.aigateway.*
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
 import otoroshi.env.Env
 import otoroshi.next.workflow.{Node, NodeLike, NoopNode, WorkflowError, WorkflowOperator, WorkflowRun}
 import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{LlmTokensRateLimits, McpAuditHelper, McpOAuthFilterUtils}
 import play.api.libs.json.*
-import play.api.libs.typedmap.TypedKey
+import play.api.libs.typedmap.{TypedEntry, TypedKey}
 
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.Try
 import org.apache.pekko.stream.Materializer
@@ -26,6 +28,34 @@ case class InlineFunctionDeclaration(name: String, description: String = "", str
 case class InlineFunction(declaration: InlineFunctionDeclaration, call: Function4[String, TypedMap, Env, ExecutionContext, Future[String]])
 
 case class ToolRef(kind: String, ref: Option[String], node: Option[JsValue])
+
+// An agent started by a tool of another one (`spawn_agent`, `delegate`) works for the same caller: its calls are
+// checked, counted and audited like the ones of the agent that starts it.
+object StartedAgents {
+
+  // what tells who is calling, among what the extension keeps on a call
+  private val callerKeys: Seq[TypedKey[?]] = Seq(
+    McpOAuthFilterUtils.McpUserAuthTokenKey, McpOAuthFilterUtils.McpGrantedScopesKey, McpOAuthFilterUtils.McpTokenSubjectKey, McpAuditHelper.ClientNameKey,
+  )
+
+  private def ofExtension(key: TypedKey[?]): Boolean =
+    key.displayName.exists(n => n.startsWith("cloud-apim.") || n.startsWith("otoroshi-extensions.cloud-apim."))
+
+  // everything otoroshi knows about the request (api key, user, route, token...) and the limits of its route. What the
+  // extension writes for a call in progress (provider, model, usage, inline functions...) belongs to this call
+  def attrs(outer: TypedMap): TypedMap = {
+    val child = TypedMap.empty
+    outer.toMap.foreach { case (key, value) =>
+      if (!ofExtension(key) || callerKeys.contains(key)) child.put(TypedEntry(key.asInstanceOf[TypedKey[Any]], value))
+    }
+    LlmTokensRateLimits.inherit(outer, child)
+    child
+  }
+
+  // counts one more agent in a run: the reason why it can not start, if there is one
+  def refusal(started: AtomicInteger, rcfg: AgentRunConfig): Option[String] =
+    if (started.incrementAndGet() > rcfg.maxStartedAgents) Some(s"the maximum number of agents started by a run is reached (${rcfg.maxStartedAgents})") else None
+}
 
 // Scratchpad data model for agent working memory
 case class ScratchpadTask(id: String, title: String, description: String = "", status: String = "todo")
@@ -101,12 +131,14 @@ case class AgentBuiltInTools(
   exclude: Seq[String] = Seq.empty,
   allowedPaths: Seq[String] = Seq.empty,
   commandTimeout: Int = 30000,
+  commandEnv: Seq[String] = Seq.empty,
   subAgents: Seq[SubAgentProfile] = Seq.empty,
 ) {
   def isEnabled(tool: String): Boolean = {
     if (exclude.contains(tool)) false
     else if (include.contains(tool)) true
-    else if (all) true
+    // the shell is never a part of `all`: it has to be asked for
+    else if (all && tool != "run_command") true
     else tool match {
       case "list_files" | "read_file" | "write_file" | "append_file" | "search_in_files" => workspace
       case "run_command" => shell
@@ -124,8 +156,8 @@ case class AgentBuiltInTools(
   }
   def hasAnyEnabled: Boolean = all || workspace || shell || tasks || plan || memory || agent || http || contentToMarkdown || control || persistentKv || include.nonEmpty || subAgents.nonEmpty
   def hasScratchpadTools: Boolean = isEnabled("task_create") || isEnabled("plan_set") || isEnabled("memory_set")
-  // Strip sub_agents to prevent recursive spawning
-  def withoutSubAgents: AgentBuiltInTools = copy(subAgents = Seq.empty)
+  // The tools of a started agent: it can not start others, whatever enables its tools
+  def withoutSubAgents: AgentBuiltInTools = copy(subAgents = Seq.empty, exclude = (exclude :+ "spawn_agent").distinct)
 }
 
 object AgentBuiltInTools {
@@ -149,6 +181,7 @@ object AgentBuiltInTools {
       exclude = json.select("exclude").asOpt[Seq[String]].getOrElse(Seq.empty),
       allowedPaths = json.select("allowed_paths").asOpt[Seq[String]].getOrElse(Seq.empty),
       commandTimeout = json.select("command_timeout").asOpt[Int].getOrElse(30000),
+      commandEnv = json.select("command_env").asOpt[Seq[String]].getOrElse(Seq.empty),
       subAgents = json.select("sub_agents").asOpt[Seq[JsObject]].getOrElse(Seq.empty).map(SubAgentProfile.from),
     )
   }
@@ -231,6 +264,12 @@ case class AgentConfig(
 }
 
 object AgentConfig {
+
+  // a guardrail of an agent is on unless it says otherwise
+  private def guardrailsFrom(json: JsArray): Guardrails = Guardrails(Guardrails.readItems(JsArray(json.value.map {
+    case item: JsObject if item.select("enabled").asOpt[Boolean].isEmpty => item ++ Json.obj("enabled" -> true)
+    case item => item
+  })))
 
   def node_from(json: JsObject): Node = {
     val kind = json.select("kind").asOpt[String].getOrElse("--").toLowerCase()
@@ -320,7 +359,7 @@ object AgentConfig {
       }.getOrElse(Seq.empty),
       handoffs = json.select("handoffs").asOpt[Seq[JsObject]].getOrElse(Seq.empty).map(o => Handoff.from(o)),
       memory = json.select("memory").asOptString,
-      guardrails = json.select("guardrails").asOpt[JsArray].flatMap(seq => Guardrails.format.reads(seq).asOpt).getOrElse(Guardrails.empty),
+      guardrails = json.select("guardrails").asOpt[JsArray].map(guardrailsFrom).getOrElse(Guardrails.empty),
       builtInTools = json.select("built_in_tools").asOpt[JsObject].map(AgentBuiltInTools.from).getOrElse(AgentBuiltInTools.empty),
     )
   }
@@ -333,13 +372,15 @@ object AgentRunConfig {
       model = json.select("model").asOpt[String],
       modelOptions = json.select("model_options").asOpt[JsObject],
       maxTurns = json.select("max_turns").asOpt[Int].getOrElse(10),
+      maxStartedAgents = json.select("max_started_agents").asOpt[Int].getOrElse(20),
     )
   }
 }
 
-case class AgentRunConfig(provider: Option[String] = None, model: Option[String] = None, modelOptions: Option[JsObject] = None, maxTurns: Int = 10)
+case class AgentRunConfig(provider: Option[String] = None, model: Option[String] = None, modelOptions: Option[JsObject] = None, maxTurns: Int = 10, maxStartedAgents: Int = 20)
 
-case class AgentContext(iteration: Int = 0)
+// `startedAgents`: how many agents the tools of the run started so far, the ones they started themselves included
+case class AgentContext(iteration: Int = 0, startedAgents: AtomicInteger = new AtomicInteger(0))
 
 case class AgentOutput(response: ChatResponse) {
   def wholeTextContent: String = response.generations.headOption.map(_.message.wholeTextContent).getOrElse("")
@@ -369,6 +410,11 @@ class AgentRunner(env: Env) {
 
   def run(agent: AgentConfig, input: AgentInput, rcfg: AgentRunConfig = AgentRunConfig(), attrs: TypedMap = TypedMap.empty, wfr: Option[WorkflowRun]): Future[Either[JsValue, AgentOutput]] = {
     internalRun(agent, input, rcfg, AgentContext(1), attrs, wfr)
+  }
+
+  // an agent started by a tool of another one, in the run of this one
+  def runStarted(agent: AgentConfig, input: AgentInput, rcfg: AgentRunConfig, attrs: TypedMap, wfr: Option[WorkflowRun], startedAgents: AtomicInteger): Future[Either[JsValue, AgentOutput]] = {
+    internalRun(agent, input, rcfg, AgentContext(1, startedAgents), StartedAgents.attrs(attrs), wfr)
   }
 
   // Single-pass streaming entry point. Mirrors internalRun's configured-client construction (provider options + tools
@@ -409,9 +455,7 @@ class AgentRunner(env: Env) {
               options = provider.options.deepMerge(over),
               memory = agent.memory,
               guardrailsFailOnDeny = true,
-              guardrails = agent.guardrails.copy(items = agent.guardrails.items.map { it =>
-                it.copy(config = inheritAgentModel(it, pref, agent.model.orElse(rcfg.model)))
-              }),
+              guardrails = guardrailsOf(agent, provider, agent.model.orElse(rcfg.model)),
             ).getChatClient() match {
               case None => Json.obj("error" -> "no client").leftf
               case Some(client) =>
@@ -427,6 +471,10 @@ class AgentRunner(env: Env) {
       }
     }
   }
+
+  // the guardrails of the provider, the same as for its other calls, then the ones of the agent
+  private def guardrailsOf(agent: AgentConfig, provider: AiProvider, model: Option[String]): Guardrails =
+    Guardrails(provider.guardrails.items ++ agent.guardrails.items.map(it => it.copy(config = inheritAgentModel(it, provider.id, model))))
 
   // a guardrail of the agent that names no provider is judged by the provider of the agent, and by its model
   // when the guardrail asks a chat model and names none
@@ -462,7 +510,7 @@ class AgentRunner(env: Env) {
               // Built-in tools: create scratchpad and inject tools
               val scratchpadRef = new AtomicReference[AgentScratchpad](AgentScratchpad())
               if (agent.builtInTools.hasAnyEnabled) {
-                val builtIns = BuiltInToolsFactory.createBuiltInTools(agent.builtInTools, scratchpadRef, agent, rcfg, env, wfr, attrs)
+                val builtIns = BuiltInToolsFactory.createBuiltInTools(agent.builtInTools, scratchpadRef, agent, rcfg, env, wfr, attrs, ctx.startedAgents)
                 additionToolFunctions = additionToolFunctions ++ builtIns.map("__inline_" + _.declaration.name)
                 inlineFunctions = inlineFunctions ++ builtIns.map(v => ("__inline_" + v.declaration.name, v)).toMap
               }
@@ -503,9 +551,7 @@ class AgentRunner(env: Env) {
                 options = provider.options.deepMerge(over),
                 memory = agent.memory,
                 guardrailsFailOnDeny = true,
-                guardrails = agent.guardrails.copy(items = agent.guardrails.items.map { it =>
-                  it.copy(config = inheritAgentModel(it, pref, agent.model.orElse(rcfg.model)))
-                }),
+                guardrails = guardrailsOf(agent, provider, agent.model.orElse(rcfg.model)),
               ).getChatClient() match {
                 case None => Json.obj("error" -> "no client").leftf
                 case Some(client) => {
@@ -1009,11 +1055,13 @@ class AiAgentNode(val json: JsObject) extends Node {
             )
           )
         ),
+        "enabled" -> Json.obj("type" -> "boolean", "label" -> "Enabled", "props" -> Json.obj("defaultValue" -> true)),
         "before" -> Json.obj("type" -> "boolean", "label" -> "Before", "props" -> Json.obj()),
         "after" ->  Json.obj("type" -> "boolean", "label" -> "After", "props" -> Json.obj()),
         "config" -> Json.obj("type" -> "any", "label" -> "Config", "props" -> Json.obj("height" -> "200px")),
       ),
-      "flow" -> Json.arr("id", "before", "after", "config"),
+      "flow" -> Json.arr("enabled", "id", "before", "after", "config"),
+      "props" -> Json.obj("template" -> Json.obj("enabled" -> true, "id" -> "", "before" -> true, "after" -> true, "config" -> Json.obj())),
     ),
   ))
   //override def documentationCategory: Option[String] = Some("Cloud APIM - LLM extension")

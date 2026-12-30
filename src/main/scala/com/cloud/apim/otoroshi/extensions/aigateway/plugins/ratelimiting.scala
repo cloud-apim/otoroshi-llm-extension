@@ -156,6 +156,12 @@ object LlmTokensRateLimits {
   def add(attrs: TypedMap, config: LlmTokensRateLimitingValidatorConfig): Unit =
     attrs.update(ConfigsKey)(current => current.getOrElse(Seq.empty) :+ config)
 
+  // the calls of an agent started by another one are limited like the ones of the agent that starts it
+  def inherit(outer: TypedMap, child: TypedMap): Unit = {
+    outer.get(ConfigsKey).foreach(v => child.put(ConfigsKey -> v))
+    outer.get(StateKey).foreach(v => child.put(StateKey -> v))
+  }
+
   private def configsOf(attrs: TypedMap, call: ModelCall): Seq[LlmTokensRateLimitingValidatorConfig] =
     attrs.get(ConfigsKey).getOrElse(Seq.empty).filter(_.limitedTypes.contains(call.modelType))
 
