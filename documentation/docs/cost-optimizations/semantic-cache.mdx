@@ -16,13 +16,25 @@ The semantic cache uses a two-stage lookup:
 
 ### 1. Exact match (fast path)
 
-First, a SHA-512 hash of the messages is checked against an in-memory cache, exactly like the [simple cache](/docs/cost-optimizations/simple-cache). If an exact match is found, the response is returned immediately.
+First, a SHA-512 hash of the call (all its messages, its model and its parameters) is checked against the cache. If an exact match is found, the response is returned immediately.
 
 ### 2. Semantic similarity (vector search)
 
-If no exact match is found, the cache computes an embedding of the user's messages using a **local MiniLM model** (AllMiniLmL6V2, running via ONNX — no external API call needed). This embedding is compared against all stored embeddings using cosine similarity.
+If no exact match is found, the cache computes an embedding of the **last user message** using a **local MiniLM model** (AllMiniLmL6V2, running via ONNX — no external API call needed). This embedding is compared, using cosine similarity, against the embeddings of the calls that are the same in everything else.
 
 If a stored entry has a similarity score above the configured `score` threshold, the cached response is returned.
+
+### What has to be the same
+
+Only the text of the last user message can be close. A cached response is used when the rest of the call is identical:
+
+- the system prompt, and the messages before and after the last user message (assistant messages, tool calls and their results)
+- the images and the files of the last user message
+- the model, and the parameters of the request (`temperature`, `tools`, `response_format`, etc.)
+
+`stream`, `user`, `metadata` and `session_id` are not compared, as they do not change the response.
+
+This means that a system prompt holding something about the current user or the current time gives each user, or each moment, its own cached responses. The semantic cache is the most useful for the first question of a conversation, with a stable system prompt.
 
 ## Configuration
 
@@ -86,7 +98,7 @@ vectors are only comparable with vectors of the same model, so changing the mode
 
 This lets you use a higher-quality model (OpenAI, Mistral, Cohere, etc.) for cache matching. If the referenced model is unavailable or returns an error, the cache falls back to the built-in AllMiniLmL6V2 automatically.
 
-Only messages with role `"user"` are used for semantic matching.
+Only the last message with role `"user"` is embedded for semantic matching.
 
 ## Redis-backed semantic cache
 
@@ -107,7 +119,7 @@ When Redis is configured:
 - Embeddings are stored as binary vectors in Redis HASH keys and indexed with **RediSearch** for KNN similarity search
 - Cached responses are stored as JSON strings with automatic TTL expiration
 - Embedding HASH keys also expire via `PEXPIRE`, automatically removing them from the search index
-- The RediSearch index is created automatically on first use with the correct vector dimensions
+- The RediSearch index is created automatically on first use with the correct vector dimensions. It is named `sem-cache:v2:<provider id>:idx`: an index named `sem-cache:<provider id>:idx`, made by an older version, is not used anymore and can be dropped
 - Redis connections are pooled and shared across providers
 
 Requires **Redis Stack** (the `redis-stack` or `redis-stack-server` Docker image) for the RediSearch vector search module.

@@ -6,6 +6,8 @@ import org.apache.pekko.stream.scaladsl.{Keep, Sink}
 import org.apache.pekko.stream.{Attributes, Materializer}
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.*
+import com.github.benmanes.caffeine.cache.Scheduler
+import com.github.blemale.scaffeine.{Cache, Scaffeine}
 import dev.langchain4j.data.segment.TextSegment
 import otoroshi.env.Env
 import otoroshi.storage.drivers.inmemory.S3Configuration
@@ -19,9 +21,9 @@ import software.amazon.awssdk.regions.providers.AwsRegionProvider
 
 import java.io.File
 import java.nio.file.Files
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.ConcurrentHashMap
 import scala.collection.concurrent.TrieMap
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{DurationInt, DurationLong, FiniteDuration}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters.*
 
@@ -204,35 +206,71 @@ class LocalEmbeddingStoreClient(val config: JsObject, _storeId: String) extends 
   }
 }
 
-case class LocalPersistentMemoryClientMemory(sessionId: String) {
-  private val messages = new AtomicReference[Seq[PersistedChatMessage]](Seq.empty)
-  def getMessages(): Seq[PersistedChatMessage] = messages.get()
-  def updateMessages(m: Seq[PersistedChatMessage]): Seq[PersistedChatMessage] = messages.updateAndGet(_ => m)
-  def clearMessages(): Unit = messages.set(Seq.empty)
+// How much a local memory keeps: a number of sessions, the characters of all of them, and for how long after the last
+// time a session was used
+case class LocalPersistentMemoryLimits(maxSessions: Long, maxTotalSize: Long, sessionTtl: FiniteDuration)
+
+object LocalPersistentMemoryLimits {
+  def from(config: JsObject): LocalPersistentMemoryLimits = {
+    val options = config.select("options")
+    LocalPersistentMemoryLimits(
+      maxSessions = options.select("max_sessions").asOpt[Long].filter(_ > 0).getOrElse(10000L),
+      maxTotalSize = options.select("max_total_size").asOpt[Long].filter(_ > 0).getOrElse(100000000L),
+      sessionTtl = options.select("session_ttl").asOpt[Long].filter(_ > 0).map(_.millis).getOrElse(24.hours),
+    )
+  }
 }
 
 object LocalPersistentMemoryClient {
-  val memories = new TrieMap[String, TrieMap[String, LocalPersistentMemoryClientMemory]]()
+
+  private type Sessions = Cache[String, Seq[PersistedChatMessage]]
+
+  // what a message takes besides its characters
+  private val messageOverhead = 500L
+
+  private val memories = new ConcurrentHashMap[String, (LocalPersistentMemoryLimits, Sessions)]()
+
+  private def create(limits: LocalPersistentMemoryLimits): Sessions = {
+    // a session never weighs less than its share of the whole: there are never more than `maxSessions` of them
+    val share = math.max(1L, limits.maxTotalSize / limits.maxSessions)
+    Scaffeine()
+      .expireAfterAccess(limits.sessionTtl)
+      .scheduler(Scheduler.systemScheduler())
+      .maximumWeight(limits.maxTotalSize)
+      .weigher[String, Seq[PersistedChatMessage]]((_, messages) => messages.map(_.size + messageOverhead).sum.max(share).min(Int.MaxValue.toLong).toInt)
+      .build[String, Seq[PersistedChatMessage]]()
+  }
+
+  // the sessions of a memory, which follow it when its limits change
+  def sessions(id: String, limits: LocalPersistentMemoryLimits): Cache[String, Seq[PersistedChatMessage]] = {
+    memories.compute(id, (_, current) => current match {
+      case null => (limits, create(limits))
+      case (`limits`, _) => current
+      case (_, sessions) =>
+        val updated = create(limits)
+        updated.putAll(sessions.asMap().toMap)
+        (limits, updated)
+    })._2
+  }
 }
 
 class LocalPersistentMemoryClient(val config: JsObject, id: String) extends PersistentMemoryClient {
 
-  private def getMemory(sessionId: String)(using env: Env, ec: ExecutionContext): LocalPersistentMemoryClientMemory = {
-    val memories = LocalPersistentMemoryClient.memories.getOrElseUpdate(id, new TrieMap[String, LocalPersistentMemoryClientMemory]())
-    memories.getOrElseUpdate(sessionId, LocalPersistentMemoryClientMemory(sessionId))
-  }
+  private lazy val limits = LocalPersistentMemoryLimits.from(config)
+
+  private def sessions = LocalPersistentMemoryClient.sessions(id, limits)
 
   override def updateMessages(sessionId: String, messages: Seq[PersistedChatMessage])(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Unit]] = {
-    getMemory(sessionId).updateMessages(messages)
+    sessions.put(sessionId, messages)
     ().rightf
   }
 
   override def getMessages(sessionId: String)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Seq[PersistedChatMessage]]] = {
-    getMemory(sessionId).getMessages().rightf
+    sessions.getIfPresent(sessionId).getOrElse(Seq.empty[PersistedChatMessage]).rightf
   }
 
   override def clearMemory(sessionId: String)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Unit]] = {
-    getMemory(sessionId).clearMessages().rightf
+    sessions.invalidate(sessionId).rightf
   }
 }
 
