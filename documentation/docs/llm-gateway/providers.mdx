@@ -50,6 +50,7 @@ These providers have dedicated implementations with full support for their speci
 * Helicone
 * Hetzner 🇩🇪 🇪🇺
 * Hyperbolic
+* Kilo (free models without an account, see [below](#free-offers))
 * Lambda AI
 * llama.cpp (self-hosted, see [below](#self-hosted-inference-servers))
 * LlamaGate
@@ -66,12 +67,15 @@ These providers have dedicated implementations with full support for their speci
 * OpenRouter
 * Perplexity
 * Poe
+* Requesty
 * SambaNova
 * Sarvam
+* SEA-LION
 * SGLang (self-hosted, see [below](#self-hosted-inference-servers))
 * Synthetic
 * Together AI
 * Venice AI
+* Vercel AI Gateway
 * vLLM (self-hosted, see [below](#self-hosted-inference-servers))
 * Xiaomi Mimo
 * Z.AI
@@ -157,3 +161,22 @@ A few things to know:
 Running several copies of a server? Declare them as the [targets](/docs/llm-gateway/provider-targets) of one
 provider. Any other server speaking the OpenAI API works with the [OpenAI Compatible](/docs/llm-gateway/setup-provider)
 provider.
+
+### Free offers
+
+More than fifty of these providers have a free offer: free models, a daily allowance, credits to start with. The gateway
+knows them, with their conditions, and [AI Studio](/docs/ai-studio#start-with-free-models) connects them from the key of
+each account.
+
+The free models of Kilo need no account at all. Set `anonymous` on the connection and no key is sent:
+
+```js
+{
+  "provider": "kilo",
+  "connection": { "anonymous": true },
+  "options": { "model": "kilo-auto/free" }
+}
+```
+
+A free offer has conditions of its own, on what the provider does with your prompts and on the use you make of it: read
+them before you send anything that matters. The list comes from the [Free LLM API Hub](https://freellmapihub.com).

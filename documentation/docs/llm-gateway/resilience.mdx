@@ -14,6 +14,7 @@ Resilience ensures that LLM interactions remain highly available and fault-toler
 - **Targets**: Spread a model, of any type, over several copies of its server, and let your monitoring tell the gateway which ones can take more work. See [Targets](/docs/llm-gateway/provider-targets).
 - **Smart Routing**: Let the gateway pick the model for each request, and cascade to the next best one on failure. See [Otoroshi Router](/docs/llm-gateway/otoroshi-router).
 - **Fallback Mechanism**: Automatically switch to alternative LLM providers in case of failures. See [Fallback](/docs/llm-gateway/fallback).
+- **Quota memory**: Remember, on every node, that the quota of a provider is used up, and go to the next one until it starts again. See [below](#quota-memory).
 - **Rate Limiting & Quotas**: Prevent overloading a single provider by distributing usage effectively. See [Quotas](/docs/cost-optimizations/quotas).
 
 ## Load Balancing
@@ -89,6 +90,67 @@ The Otoroshi Router is a virtual provider that picks the model for each request:
 The fallback mechanism automatically retries failed requests on an alternative provider, ensuring service continuity.
 
 [Read the full Fallback documentation](/docs/llm-gateway/fallback)
+
+## Quota memory
+
+Free plans, daily allowances, monthly credits: many accounts stop answering at some point, and start again at a known
+time. With `quota_memory`, the gateway remembers it. The first call refused because a quota is used up is the last
+one sent to that account: the routers, the load balancers and the fallback go straight to the next provider, and come
+back on their own when the quota starts again. Your users see answers, not errors.
+
+```js
+{
+  "id": "provider_groq_free",
+  "provider": "groq",
+  "connection": { "token": "vault://groq-free" },
+  "options": { "model": "openai/gpt-oss-120b" },
+  "quota_memory": {
+    "enabled": true,
+    "scope": "model",
+    "reset": { "every": "day", "at": "00:00", "zone": "UTC" }
+  }
+}
+```
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `enabled` | boolean | `false` | Remember that the quota of this provider is used up |
+| `scope` | string | `account` | What a quota is for: the whole `account`, or each `model`. An account out of credit stops all its models in both cases |
+| `reset.every` | string | — | `hour`, `day`, `week` (on Monday) or `month` (on the first) |
+| `reset.at` | string | `00:00` | The time of the day the quota starts again at |
+| `reset.zone` | string | `UTC` | The time zone of the provider, such as `America/Los_Angeles` |
+
+It is also in the **Quota memory** section of the provider form, with the current state of the provider.
+
+The gateway knows when to come back from, in this order:
+
+1. what the provider says: the `Retry-After` header and the other reset headers, or the wait written in the error
+   (`try again in 1m26s`)
+2. the `reset` of the provider, when the error speaks of a daily or a monthly quota
+3. otherwise a wait of one minute, then 5, 15 and 60 minutes as long as the provider keeps refusing
+
+What a node learns, the others know within seconds: the state is shared through the datastore, workers of an Otoroshi
+cluster included, and it survives a restart. It is tied to the credential that was refused: put a new key on the
+provider and it is used right away.
+
+Who is concerned:
+
+- an [Otoroshi router](/docs/llm-gateway/otoroshi-router) leaves the candidate out, and its next one answers. When the
+  quota of every candidate is used up, the answer is a `429` whose `Retry-After` is the first quota to start again
+- a [load balancer](/docs/llm-gateway/loadbalancing) leaves the provider out of the rotation
+- a provider with a [fallback](/docs/llm-gateway/fallback) hands its calls over at once
+- a call to the provider itself is still sent: if it is served, the memory is cleared for everyone
+
+A provider needs a single token for this, one account being remembered at a time.
+
+The admin API reads the memory of a provider, and clears it when you topped an account up and do not want to wait:
+
+```sh
+# { "enabled": true, "exhausted": [{ "model": null, "kind": "throttled", "status": 429, "until": 1798761600000, "until_from": "offer", ... }] }
+curl -u $OTO_AUTH "https://otoroshi-api.oto.tools/api/extensions/cloud-apim/extensions/ai-extension/providers/<provider id>/quota"
+
+curl -u $OTO_AUTH -X DELETE "https://otoroshi-api.oto.tools/api/extensions/cloud-apim/extensions/ai-extension/providers/<provider id>/quota"
+```
 
 ## Provider errors
 

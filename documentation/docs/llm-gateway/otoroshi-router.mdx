@@ -41,6 +41,10 @@ Everything the gateway does for a provider still applies to the models picked by
 guardrails, caches, audit and analytics. Usage is recorded **once**, on the model that actually
 answered, so dashboards show the real usage of each model.
 
+A candidate whose quota is used up is skipped until it starts again when it has a
+[quota memory](/docs/llm-gateway/resilience#quota-memory): put your free plans first, your paid accounts last, and the
+router moves from one to the next.
+
 ## Creating a router
 
 Create an LLM provider entity with `provider` set to `otoroshi`. The `connection` object is not used,

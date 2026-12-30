@@ -52,11 +52,14 @@ opposite reactions, so they are never conflated:
 | `403` | Only a quota problem when the body says so, and then read as credit or throttling depending on the wording. A plain `403` is a credentials failure and raises nothing |
 | Anything else | Nothing — a `500` or a timeout says nothing about quotas and never opens or closes an episode |
 
+The wording of each provider counts too. The rate limits of Groq link to its billing page, and those of Google ask to
+check your billing details: the gateway tells them from an account without credit.
+
 ## Knowing when to come back
 
 Providers say when their window resets, and the gateway reads it: `Retry-After` — as a number of seconds or an
 HTTP date — then the OpenAI-style `x-ratelimit-reset-requests` and `x-ratelimit-reset-tokens` durations
-(`6m0s`, `1.5s`). It lands in the episode as `retry_at`, and drives how long the provider is skipped.
+(`6m0s`, `1.5s`), and the `X-RateLimit-Reset` date of OpenRouter. It lands in the episode as `retry_at`, and drives how long the provider is skipped.
 
 ## Not walking into it again
 
@@ -75,6 +78,10 @@ This is on by default and independent from the failure-streak circuit breaker. T
 ```json
 "circuit_breaker": { "open_on_quota": false }
 ```
+
+A daily or a monthly quota lasts longer than that. The [quota memory](/docs/llm-gateway/resilience#quota-memory) of a
+provider keeps it aside until the quota starts again, on every node of the cluster, and for the load balancers and the
+routers as well as for the fallback.
 
 ## Seeing it coming: the credit healthcheck
 
