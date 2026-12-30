@@ -453,10 +453,10 @@ Rules are organized by category and can target specific items by name or all ite
   "allow_rules": {
     "tool_rules": {
       "sensitive_tool": [
-        { "path": "$.apikey.metadata.role", "value": "admin" }
+        { "path": "$['otoroshi.core.ApiKey'].metadata.role", "value": "admin" }
       ],
       "*": [
-        { "path": "$.apikey.enabled", "value": true }
+        { "path": "$['otoroshi.core.ApiKey'].enabled", "value": true }
       ]
     },
     "prompt_rules": { ... },
@@ -466,7 +466,7 @@ Rules are organized by category and can target specific items by name or all ite
   "disallow_rules": {
     "tool_rules": {
       "dangerous_tool": [
-        { "path": "$.apikey.metadata.env", "value": "production" }
+        { "path": "$['otoroshi.core.ApiKey'].metadata.env", "value": "production" }
       ]
     },
     "prompt_rules": { ... },
@@ -482,7 +482,11 @@ Rules are organized by category and can target specific items by name or all ite
 2. **Allow rules are evaluated next**: if an allow rule is defined for the item, it must match for the item to be accessible
 3. **If no rule is defined** for an item, it is accessible by default
 
-Rules use Otoroshi's `JsonPathValidator` format to validate against the request context, which includes consumer identity, apikey metadata, request headers, and more.
+A rule matches when **all** its conditions are met. An item without a rule under its own name gets the one of `*`, if any. When the connector is served by an [MCP virtual server](/docs/mcp/mcp-virtual-servers#filtering), the rules of the server are evaluated apart, on top of the ones of the connector.
+
+A connector whose rules or lists of names can not be read (a condition without `path` or `value`, a pattern that is not a regular expression…) is refused when it is saved, with the name of the field. One that is already stored stays closed for what the entry was written for: the condition is never met in `allow_rules`, and always met in `disallow_rules`.
+
+Rules use Otoroshi's `JsonPathValidator` format to validate against the request context, which includes consumer identity, apikey metadata, request headers, and more. Its keys are the full names Otoroshi gives them, to be written between brackets: `$['otoroshi.core.ApiKey']` for the API key, `$['otoroshi.core.UserKey']` for the user, `$['otoroshi.next.core.Route']` for the route.
 
 ### Example: restrict tools by consumer role
 
@@ -491,17 +495,17 @@ Rules use Otoroshi's `JsonPathValidator` format to validate against the request 
   "allow_rules": {
     "tool_rules": {
       "create_repository": [
-        { "path": "$.apikey.metadata.github_role", "value": "maintainer" }
+        { "path": "$['otoroshi.core.ApiKey'].metadata.github_role", "value": "maintainer" }
       ],
       "delete_repository": [
-        { "path": "$.apikey.metadata.github_role", "value": "admin" }
+        { "path": "$['otoroshi.core.ApiKey'].metadata.github_role", "value": "admin" }
       ]
     }
   },
   "disallow_rules": {
     "tool_rules": {
       "delete_repository": [
-        { "path": "$.apikey.metadata.env", "value": "production" }
+        { "path": "$['otoroshi.core.ApiKey'].metadata.env", "value": "production" }
       ]
     }
   }
@@ -762,6 +766,10 @@ The **Meta** connector (`transport.kind: "meta"`) aggregates several other MCP c
 | `get_tool_schema` | Return `{ server, tool, description, parameters }` (the full JSON schema). Takes `server`, `tool`. |
 | `search_tools` | Search tools across all (or a subset of) servers by relevance. Takes `query`, optional `servers`. |
 | `execute` | Run an ordered list of tool calls in one shot (see below). |
+
+### Who the child connectors see
+
+The child connectors are listed and called for the caller of the meta connector: their `allow_rules` and `disallow_rules`, their audit events and the token they forward (`forward_auth`) are about this caller. A tool their rules refuse to it is not in `list_tools`, `get_tool_schema` and `search_tools`, and `execute` answers that it can not be called.
 
 ### `execute` and the inter-call expression language
 

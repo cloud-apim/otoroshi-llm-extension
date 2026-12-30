@@ -71,6 +71,8 @@ Metric names are flat, with the operation encoded in the name (Otoroshi's metric
 | `mcp.server.<method>.errors` | counter | Failed calls for a given method |
 | `mcp.server.<method>.duration` | timer | Latency of a given method |
 
+The methods of the MCP protocol have metrics of their own. The calls of any other method are counted together, under `mcp.server.other`.
+
 These are standard Otoroshi metrics: scrape them from the Otoroshi metrics endpoint and build real-time dashboards (request rate, error rate, latency) without parsing audit events.
 
 ## Real-time LLM metrics
