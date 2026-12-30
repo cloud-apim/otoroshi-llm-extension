@@ -349,13 +349,19 @@ trait McpStudioIdentity extends McpStudioFunctions {
         Try(resp.json.as[JsObject]).toOption.filter(d => resp.status == 200 && d.select("issuer").isDefined) match {
           case Some(doc)               => Future.successful((url, doc))
           case None if rest.nonEmpty   => fetchConfiguration(rest)
-          case None                    => Future.failed(badRequest(s"$url answered ${resp.status}, not the configuration of an identity provider"))
+          case None                    => noConfiguration(url, s"answered ${resp.status}")
         }
       }.recoverWith {
         case e: AiStudioApiError => Future.failed(e)
         case e: Throwable if rest.nonEmpty => fetchConfiguration(rest)
-        case e: Throwable => Future.failed(badRequest(s"$url can not be read: ${e.getMessage}"))
+        case e: Throwable => noConfiguration(url, e.getMessage)
       }
+  }
+
+  // what went wrong is for the logs
+  private def noConfiguration(url: String, cause: String): Future[(String, JsObject)] = {
+    extension.logger.warn(s"no configuration of an identity provider on $url: $cause")
+    Future.failed(badRequest(s"no configuration of an identity provider can be read on $url"))
   }
 
   /** what the configuration of an identity provider says (from its issuer or the url of its configuration), and what an MCP client needs of it */
@@ -464,7 +470,10 @@ trait McpStudioIdentity extends McpStudioFunctions {
       withWorkspace(ws => saveIdentity(ws, call.form, None).map(p => Results.Created(p)))
     },
     route("POST", "/workspaces/:id/identity-providers/_discover", wantsBody = true) {
-      withWorkspace(_ => discoverIssuer(string(call.form, "issuer").getOrElse(throw badRequest("'issuer' is required"))).map(ok))
+      withWorkspace { ws =>
+        writable(ws)
+        discoverIssuer(string(call.form, "issuer").getOrElse(throw badRequest("'issuer' is required"))).map(ok)
+      }
     },
     route("GET", "/workspaces/:id/identity-providers/:pid") {
       withWorkspace(ws => for {

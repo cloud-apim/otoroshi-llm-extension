@@ -542,6 +542,11 @@ trait McpStudioServers extends McpStudioApiCore {
       allowed = strings(form, "allowed_ip_addresses").getOrElse(ipAddressesOf(route, IpAllowPlugin)).map(_.trim).filter(_.nonEmpty)
       blocked = strings(form, "blocked_ip_addresses").getOrElse(ipAddressesOf(route, IpBlockPlugin)).map(_.trim).filter(_.nonEmpty)
       base = existing.getOrElse(McpVirtualServers.template())
+      opaqueToken = boolean(auth, "opaque_token").getOrElse(current.select("opaque_token").asOptBoolean.getOrElse(false))
+      useIntrospection = boolean(auth, "use_introspection").getOrElse(current.select("use_introspection").asOptBoolean.getOrElse(false))
+      // checked by default, when something tells the audience of the tokens
+      validateAudience = boolean(auth, "validate_audience").getOrElse(current.select("validate_audience").asOptBoolean.getOrElse(oauth && (!opaqueToken || useIntrospection)))
+      _ = if (oauth && opaqueToken && !useIntrospection && validateAudience) throw badRequest("the audience of opaque tokens can only be checked with the token introspection: turn the introspection on, or the check of the audience off")
       newConfig = (objOf(base.select("config")) - "connector_options" - "instructions" - "protocol_version" - "app_bindings" - "chatgpt_compat" - "public_tools" - "audit_http_request") ++ Json.obj(
         "name" -> slug,
         "version" -> current.select("version").asOptString.getOrElse("1.0.0").json,
@@ -558,9 +563,9 @@ trait McpStudioServers extends McpStudioApiCore {
         "enforce_oauth" -> oauth,
         "auth_module_ref" -> identityProvider.map(JsString.apply).getOrElse(JsNull).as[JsValue],
         "auth_prm_url" -> (if (oauth && otherHosts.nonEmpty) JsString(s"{scheme}://{host}${exposure.base}/.well-known/oauth-protected-resource") else if (oauth) JsString(prmUrlOf(slug, config)) else current.select("auth_prm_url").asOpt[JsValue].getOrElse(JsNull)),
-        "validate_audience" -> boolean(auth, "validate_audience").getOrElse(current.select("validate_audience").asOptBoolean.getOrElse(oauth)),
-        "opaque_token" -> boolean(auth, "opaque_token").getOrElse(current.select("opaque_token").asOptBoolean.getOrElse(false)),
-        "use_introspection" -> boolean(auth, "use_introspection").getOrElse(current.select("use_introspection").asOptBoolean.getOrElse(false)),
+        "validate_audience" -> validateAudience,
+        "opaque_token" -> opaqueToken,
+        "use_introspection" -> useIntrospection,
         "tool_scopes" -> mapOfSeqs(form, "tool_scopes", current),
         "tool_rate_limits" -> mapOfNumbers(form, "tool_rate_limits", current),
         "tool_cache_ttls" -> mapOfNumbers(form, "tool_cache_ttls", current),

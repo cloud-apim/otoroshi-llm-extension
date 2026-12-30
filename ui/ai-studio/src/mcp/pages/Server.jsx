@@ -523,7 +523,7 @@ function SecurityTab({ server, onSaved }) {
               />
             </Field>
             <div className="grid cols-2">
-              <Field label="Check the audience" hint="Tokens must be issued for this server (RFC 8707): a token of another server is refused.">
+              <Field label="Check the audience" hint="Tokens must be issued for this server (RFC 8707): a token of another server is refused. Opaque tokens need the token introspection for it.">
                 <Toggle value={!!form.auth.validate_audience} onChange={(validate_audience) => setAuth({ validate_audience })} />
               </Field>
               <Field label="Opaque tokens" hint="The identity provider gives tokens that are not JWT: they are checked with it.">
@@ -554,7 +554,7 @@ function SecurityTab({ server, onSaved }) {
       <Card title="Scopes" description="A tool reserved to some scopes is only offered to the clients granted all of them: by their OAuth2 token, or by their API key.">
         {tools.length === 0 ? <div className="muted">No tool yet.</div> : <ScopesEditor value={form.tool_scopes} onChange={(tool_scopes) => set({ tool_scopes })} tools={tools} disabled={!write} />}
       </Card>
-      <Card title="Rate limits" description="Calls per minute and per client (API key, user or token) a tool accepts. Empty: no limit.">
+      <Card title="Rate limits" description="Calls per minute and per client (API key, user, token or IP address) a tool accepts. Empty: no limit.">
         {tools.length === 0 ? (
           <div className="muted">No tool yet.</div>
         ) : (

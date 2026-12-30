@@ -365,7 +365,13 @@ class McpStudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     val discovery = expect(mcpStudio("POST", s"/workspaces/$wsId/identity-providers/_discover", Json.obj("issuer" -> issuer)), 200)
     assertEquals(discovery.select("dynamic_registration").as[Boolean], true)
     assertEquals(discovery.select("pkce").as[Boolean], true)
-    expect(mcpStudio("POST", s"/workspaces/$wsId/identity-providers/_discover", Json.obj("issuer" -> s"http://localhost:$issuerPort/nope")), 400)
+    // the same answer whatever went wrong
+    val nothing = expect(mcpStudio("POST", s"/workspaces/$wsId/identity-providers/_discover", Json.obj("issuer" -> s"http://localhost:$issuerPort/nope")), 400)
+    val closed = expect(mcpStudio("POST", s"/workspaces/$wsId/identity-providers/_discover", Json.obj("issuer" -> "http://localhost:1/nope")), 400)
+    assertEquals(closed.toString.replace("localhost:1/", s"localhost:$issuerPort/"), nothing.toString)
+    val reader = adminApikey("mcp-discovery-reader", Json.arr(Json.obj("tenant" -> "default:r", "teams" -> Json.arr(s"team_mcp_studio_$wsId:r"))))
+    eventually("the key of the reader") { mcpStudioAs(reader, "GET", s"/workspaces/$wsId/identity-providers").status == 200 }
+    expect(mcpStudioAs(reader, "POST", s"/workspaces/$wsId/identity-providers/_discover", Json.obj("issuer" -> issuer)), 403)
     // or from the url of its configuration, as the identity provider gives it
     val byUrl = expect(mcpStudio("POST", s"/workspaces/$wsId/identity-providers/_discover", Json.obj("issuer" -> s"$issuer/.well-known/openid-configuration")), 200)
     assertEquals(byUrl.select("issuer").asString, issuer)
@@ -389,6 +395,13 @@ class McpStudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     val sid = server.select("id").asString
     assertEquals(server.select("auth").select("mode").asString, "oauth")
     assertEquals(server.select("auth").select("validate_audience").as[Boolean], true)
+    // opaque tokens: their audience needs the introspection
+    val opaque = Json.obj("mode" -> "oauth", "identity_provider" -> pid, "opaque_token" -> true)
+    expect(mcpStudio("POST", s"/workspaces/$wsId/servers", Json.obj("name" -> "Opaque", "auth" -> (opaque ++ Json.obj("validate_audience" -> true)))), 400)
+    val userinfo = expect(mcpStudio("POST", s"/workspaces/$wsId/servers", Json.obj("name" -> "Opaque", "auth" -> opaque)), 201)
+    assertEquals(userinfo.select("auth").select("validate_audience").as[Boolean], false)
+    val introspection = expect(mcpStudio("PUT", s"/workspaces/$wsId/servers/${userinfo.select("id").asString}", Json.obj("auth" -> Json.obj("use_introspection" -> true, "validate_audience" -> true))), 200)
+    assertEquals(introspection.select("auth").select("validate_audience").as[Boolean], true)
     val route = entity("proxy.otoroshi.io", "routes", server.select("route_id").asString).get
     assertEquals(route.select("plugins").as[Seq[JsObject]].map(_.select("plugin").asString.split("\\.").last),
       Seq("IpAddressAllowedList", "IpAddressBlockList", "McpRespEndpoint", "McpProtectedResourceMetadata", "StaticResponse"))
@@ -476,8 +489,26 @@ class McpStudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assertEquals(exporter.select("type").asString, "custom")
     assertEquals(exporter.select("config").select("config").select("team").asString, s"team_mcp_studio_$wsId")
     expect(mcpStudio("PUT", s"/workspaces/$wsId/alert-channels", Json.obj("channels" -> Json.arr(Json.obj("id" -> cid, "name" -> "ops", "format" -> "slack", "url" -> "__ai_studio_secret__")))), 200)
-    assertEquals(aiEntity("mcp-studio-workspaces", wsId).get.select("settings").select("alert_channels").as[Seq[JsObject]].head.select("url").asString, s"http://localhost:$apiPort/hook")
+    // the workspace has its channels without their urls
+    def stored() = aiEntity("mcp-studio-workspaces", wsId).get.select("settings").select("alert_channels").as[Seq[JsObject]]
+    assertEquals(stored().map(_.select("name").asString), Seq("ops"))
+    assertEquals(stored().flatMap(_.select("url").asOptString), Seq.empty[String])
     assertEquals(expect(mcpStudio("POST", s"/workspaces/$wsId/alert-channels/$cid/_test"), 200).select("ok").as[Boolean], true)
+    // a url written in the workspace is still the one of its channel, until the channels are saved again
+    val workspaceEntity = aiEntity("mcp-studio-workspaces", wsId).get.as[JsObject]
+    client.forLlmEntity("mcp-studio-workspaces").call("PUT", Some(wsId), Some(workspaceEntity.deepMerge(Json.obj("settings" -> Json.obj("alert_channels" -> stored().map(_ ++ Json.obj("url" -> s"http://127.0.0.1:$apiPort/hook"))))))).awaitf(30.seconds)
+    val written = expect(mcpStudio("GET", s"/workspaces/$wsId/alert-channels"), 200).as[Seq[JsObject]].head
+    assertEquals((written.select("url").asString, written.select("url_hint").asString), ("__ai_studio_secret__", "http://127.0.0.1/…"))
+    assertEquals(expect(mcpStudio("POST", s"/workspaces/$wsId/alert-channels/$cid/_test"), 200).select("ok").as[Boolean], true)
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/alert-channels", Json.obj("channels" -> Json.arr(written))), 200)
+    assertEquals(stored().flatMap(_.select("url").asOptString), Seq.empty[String])
+    assertEquals(expect(mcpStudio("GET", s"/workspaces/$wsId/alert-channels"), 200).as[Seq[JsObject]].head.select("url_hint").asString, "http://127.0.0.1/…")
+    assertEquals(expect(mcpStudio("POST", s"/workspaces/$wsId/alert-channels/$cid/_test"), 200).select("ok").as[Boolean], true)
+    // or a reference to a vault, alone
+    val referenced = Json.obj("id" -> cid, "name" -> "ops", "format" -> "slack", "url" -> "${vault://local/hooks/ops}")
+    assertEquals(expect(mcpStudio("PUT", s"/workspaces/$wsId/alert-channels", Json.obj("channels" -> Json.arr(referenced))), 200).as[Seq[JsObject]].head.select("url_hint").asString, "${vault://local/hooks/ops}")
+    assertEquals(expect(mcpStudio("POST", s"/workspaces/$wsId/alert-channels/$cid/_test"), 200).select("ok").as[Boolean], false)
+    expect(mcpStudio("PUT", s"/workspaces/$wsId/alert-channels", Json.obj("channels" -> Json.arr(referenced ++ Json.obj("url" -> "x${vault://local/hooks/ops}")))), 400)
     expect(mcpStudio("PUT", s"/workspaces/$wsId/alert-channels", Json.obj("channels" -> Json.arr(Json.obj("name" -> "x", "format" -> "slack", "url" -> "file:///etc/passwd")))), 400)
     // the view of the workspace never shows them, and its settings never replace them
     assert(expect(mcpStudio("GET", s"/workspaces/$wsId"), 200).select("settings").select("alert_channels").asOpt[JsValue].isEmpty)

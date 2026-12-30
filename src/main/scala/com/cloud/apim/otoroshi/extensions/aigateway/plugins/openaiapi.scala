@@ -268,7 +268,7 @@ class OpenAiCompatApi extends NgBackendCall {
       ref    <- config.mcpServerRef
       ext    <- env.adminExtensions.extension[AiExtension]
       server <- ext.states.mcpVirtualServer(ref) if server.enabled
-    } yield server.config
+    } yield server.config.copy(resolvedFrom = server.id.some)
   }
 
   override def callBackend(ctx: NgbBackendCallContext, delegates: () => Future[Either[NgProxyEngineError, BackendCallResponse]])(using env: Env, ec: ExecutionContext, mat: Materializer): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
@@ -280,7 +280,14 @@ class OpenAiCompatApi extends NgBackendCall {
       // its tools to MCP clients with the keys that already call its models. Every method goes through it:
       // it answers 405 with `Allow: POST` itself, which is what a client probing for a GET stream expects.
       mcpServerConfig(config) match {
-        case Some(mcpConfig) => McpStreamableHttpServer.handle(ctx, McpProxyEndpointBackend(mcpConfig.copy(protocolVersion = mcpConfig.protocolVersion.orElse("2026-07-28".some))))
+        // the server asks for its own sign in here too, on top of what the route asks for
+        case Some(mcpConfig) => McpOAuthFilterUtils.access(ctx, mcpConfig).flatMap {
+          case NgAccess.NgDenied(result) => NgProxyEngineError.NgResultProxyEngineError(result).leftf
+          case NgAccess.NgAllowed        => McpStreamableHttpServer.handle(
+            ctx.copy(user = ctx.attrs.get(otoroshi.plugins.Keys.UserKey).orElse(ctx.user)),
+            McpProxyEndpointBackend(mcpConfig.copy(protocolVersion = mcpConfig.protocolVersion.orElse("2026-07-28".some)))
+          )
+        }
         case None            => Left(NgProxyEngineError.NgResultProxyEngineError(Results.NotFound(Json.obj(
           "error" -> "not_found",
           "error_details" -> "no MCP virtual server is exposed on this route"

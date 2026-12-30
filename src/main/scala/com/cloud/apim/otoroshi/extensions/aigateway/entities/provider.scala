@@ -771,6 +771,7 @@ object AiProvider {
           (for {
             _ <- ProviderTargets.validate(entity)
             _ <- PushedStateSettings.validateJson(body)
+            _ <- Guardrails.validateJson("guardrails", body.select("guardrails").asOpt[JsValue].orElse(body.select("fences").asOpt[JsValue]))
           } yield entity) match {
             // the admin api answers with this status instead of a 500
             case Left(error) => Json.obj("error" -> error, "http_status_code" -> 400).leftf

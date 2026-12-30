@@ -1,6 +1,6 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.entities
 
-import otoroshi.api.{GenericResourceAccessApiWithState, Resource, ResourceVersion}
+import otoroshi.api.{GenericResourceAccessApiWithStateAndWriteValidation, Resource, ResourceVersion}
 import otoroshi.env.Env
 import otoroshi.models.{EntityLocation, EntityLocationSupport}
 import otoroshi.next.extensions.AdminExtensionId
@@ -8,7 +8,7 @@ import otoroshi.security.IdGenerator
 import otoroshi.storage.{BasicStore, RedisLike, RedisLikeStore}
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.{AiGatewayExtensionDatastores, AiGatewayExtensionState}
-import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.McpProxyEndpointConfig
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{McpProxyEndpointConfig, McpZeroTrustConfig}
 import play.api.libs.json.*
 
 import scala.util.{Failure, Success, Try}
@@ -117,7 +117,7 @@ object McpVirtualServer {
       "mcp-virtual-server",
       "ai-gateway.extensions.cloud-apim.com",
       ResourceVersion("v1", true, false, true),
-      GenericResourceAccessApiWithState[McpVirtualServer](
+      GenericResourceAccessApiWithStateAndWriteValidation[McpVirtualServer](
         format = McpVirtualServer.format,
         clazz = classOf[McpVirtualServer],
         keyf = id => datastores.mcpVirtualServersDataStore.key(id),
@@ -143,7 +143,17 @@ object McpVirtualServer {
         canBulk = true,
         stateAll = () => states.allMcpVirtualServers(),
         stateOne = id => states.mcpVirtualServer(id),
-        stateUpdate = values => states.updateMcpVirtualServers(values)
+        stateUpdate = values => states.updateMcpVirtualServers(values),
+        writeValidator = (entity, body, _, _, _, _, _) => {
+          (for {
+            _ <- if (entity.config.audienceUnreadable) Left(McpProxyEndpointConfig.UnreadableAudience) else Right(())
+            _ <- McpZeroTrustConfig.validateJson(body.select("config").select("zero_trust").asOpt[JsValue].getOrElse(Json.obj()))
+          } yield entity) match {
+            // the admin api answers with this status instead of a 500
+            case Left(error) => Json.obj("error" -> error, "http_status_code" -> 400).leftf
+            case Right(e) => e.rightf
+          }
+        },
       )
     )
   }

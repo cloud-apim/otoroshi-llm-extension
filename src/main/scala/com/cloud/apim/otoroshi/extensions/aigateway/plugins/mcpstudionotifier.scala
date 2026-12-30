@@ -121,12 +121,13 @@ class McpStudioAlertsNotifier extends CustomDataExporter {
     ext.datastores.mcpStudioWorkspacesDataStore.findById(wsId).flatMap {
       case None => Future.successful(ExportResult.ExportResultSuccess)
       case Some(ws) =>
-        val channels = (ws.settings \ "alert_channels").asOpt[Seq[JsObject]].getOrElse(Seq.empty).filterNot(c => (c \ "enabled").asOpt[Boolean].contains(false))
-        Future.sequence(events.map { event =>
-          McpStudioAlerts.remember(wsId, event).flatMap { _ =>
-            Future.sequence(channels.map(c => McpStudioAlerts.post(c, McpStudioAlertMessages.payload((c \ "format").asOpt[String].getOrElse("generic"), event, com.cloud.apim.otoroshi.extensions.aigateway.studio.McpStudioConfig.current(env).labelOf(ws.name)))))
-          }
-        }).map(_ => ExportResult.ExportResultSuccess).recover { case e: Throwable =>
+        McpStudioAlertChannels.of(ws.id, ws.settings).map(_.filterNot(c => (c \ "enabled").asOpt[Boolean].contains(false))).flatMap { channels =>
+          Future.sequence(events.map { event =>
+            McpStudioAlerts.remember(wsId, event).flatMap { _ =>
+              Future.sequence(channels.map(c => McpStudioAlerts.post(c, McpStudioAlertMessages.payload((c \ "format").asOpt[String].getOrElse("generic"), event, com.cloud.apim.otoroshi.extensions.aigateway.studio.McpStudioConfig.current(env).labelOf(ws.name)))))
+            }
+          })
+        }.map(_ => ExportResult.ExportResultSuccess).recover { case e: Throwable =>
           logger.error(s"error while posting the alerts of the workspace $wsId", e)
           ExportResult.ExportResultFailure(e.getMessage)
         }
@@ -135,6 +136,41 @@ class McpStudioAlertsNotifier extends CustomDataExporter {
 
   override def startExporter(ctx: CustomDataExporterContext)(using ec: ExecutionContext, env: Env): Future[Unit] = ().vfuture
   override def stopExporter(ctx: CustomDataExporterContext)(using ec: ExecutionContext, env: Env): Future[Unit] = ().vfuture
+}
+
+/**
+ * The channels of a workspace. Their names and formats are in the settings of the workspace, their urls in a key of
+ * their own. A channel written with its url in the workspace keeps it there until the channels are saved again.
+ */
+object McpStudioAlertChannels {
+
+  private def urlsKey(wsId: String)(using env: Env): String = s"${env.storageRoot}:extensions:cloud-apim_extensions_LlmExtension:mcpstudio:alert-channels:$wsId"
+
+  // a reference to a vault, alone: filled when a message is posted
+  def isVaultReference(url: String): Boolean = url.matches("""\$\{vault://[^{}\s]+\}""")
+
+  def isHttp(url: String): Boolean = url.startsWith("https://") || url.startsWith("http://")
+
+  private def urlsOf(wsId: String)(using env: Env, ec: ExecutionContext): Future[Map[String, String]] =
+    env.datastores.rawDataStore.get(urlsKey(wsId)).map(_.flatMap(b => Try(Json.parse(b.utf8String).as[Map[String, String]]).toOption).getOrElse(Map.empty))
+
+  // the channels, each with its url
+  def of(wsId: String, settings: JsObject)(using env: Env, ec: ExecutionContext): Future[Seq[JsObject]] = {
+    val channels = (settings \ "alert_channels").asOpt[Seq[JsObject]].getOrElse(Seq.empty)
+    if (channels.forall(c => (c \ "url").asOpt[String].isDefined)) channels.vfuture
+    else urlsOf(wsId).map { urls =>
+      channels.map { c =>
+        if ((c \ "url").asOpt[String].isDefined) c
+        else c ++ (c \ "id").asOpt[String].flatMap(urls.get).map(u => Json.obj("url" -> u)).getOrElse(Json.obj())
+      }
+    }
+  }
+
+  def saveUrls(wsId: String, urls: Map[String, String])(using env: Env, ec: ExecutionContext): Future[Unit] =
+    if (urls.isEmpty) forget(wsId) else env.datastores.rawDataStore.set(urlsKey(wsId), Json.toJson(urls).stringify.byteString, None).map(_ => ())
+
+  def forget(wsId: String)(using env: Env, ec: ExecutionContext): Future[Unit] =
+    env.datastores.rawDataStore.del(Seq(urlsKey(wsId))).map(_ => ())
 }
 
 object McpStudioAlerts {
@@ -157,11 +193,13 @@ object McpStudioAlerts {
   def forget(wsId: String)(using env: Env, ec: ExecutionContext): Future[Unit] =
     env.datastores.rawDataStore.del(Seq(historyKey(wsId))).map(_ => ())
 
-  // a channel takes an http(s) url only
+  // a channel takes an http(s) url only, given as it is or by a reference to a vault
   def post(channel: JsValue, payload: JsValue)(using env: Env, ec: ExecutionContext): Future[Either[String, Int]] = {
-    (channel \ "url").asOpt[String].filter(u => u.startsWith("https://") || u.startsWith("http://")) match {
-      case None => Future.successful(Left("the channel has no http(s) url"))
-      case Some(url) =>
+    val url = (channel \ "url").asOpt[String].getOrElse("")
+    val filled = if (McpStudioAlertChannels.isVaultReference(url)) env.vaults.fillSecretsAsync("mcp-studio-alert-channel", url) else url.vfuture
+    filled.flatMap {
+      case url if !McpStudioAlertChannels.isHttp(url) => Future.successful(Left("the channel has no http(s) url"))
+      case url =>
         env.Ws.url(url).withRequestTimeout(10.seconds).withHttpHeaders("Content-Type" -> "application/json").post(payload).map { resp =>
           if (resp.status >= 200 && resp.status < 300) Right(resp.status) else Left(s"the channel answered ${resp.status}")
         }.recover { case e: Throwable => Left(e.getMessage) }
