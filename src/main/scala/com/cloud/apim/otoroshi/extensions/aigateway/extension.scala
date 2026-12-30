@@ -350,6 +350,16 @@ class AiExtension(val env: Env) extends AdminExtension {
     LettuceRedisClientManager.shutdownAll()
   }
 
+  // a field of the AI Studio form of the danger zone, on its own: a literal of the page below cannot grow past 64 kB
+  private val freeOffersDangerZone =
+    s"[`extensions.${AiExtension.id.value.replace(".", "_")}.aistudio.free_offers`]: " + Json.obj(
+      "type" -> "bool",
+      "props" -> Json.obj(
+        "label" -> "Free offers",
+        "help" -> "Let the users of the studio try the free models of the providers, after accepting their conditions. On by default",
+      ),
+    ).stringify + ","
+
   override def frontendExtensions(): Seq[AdminExtensionFrontendExtension] = Seq(
     AdminExtensionFrontendExtension(
       path = "/extensions/assets/cloud-apim/extensions/ai-extension/extension.js"
@@ -1270,8 +1280,10 @@ class AiExtension(val env: Env) extends AdminExtension {
             |            `extensions.$${extensionId.replace(/\\./g, '_')}.aistudio.conversations_postgresql_uri`,
             |            `extensions.$${extensionId.replace(/\\./g, '_')}.aistudio.conversations_postgresql_schema`,
             |            `extensions.$${extensionId.replace(/\\./g, '_')}.aistudio.conversations_postgresql_pool_size`,
+            |            `extensions.$${extensionId.replace(/\\./g, '_')}.aistudio.free_offers`,
             |          ],
             |          schema: {
+            |            ${freeOffersDangerZone}
             |            [`extensions.$${extensionId.replace(/\\./g, '_')}.aistudio.enabled`]: {
             |              type: 'bool',
             |              props: { label: 'AI Studio enabled', help: 'Expose the AI Studio console at /extensions/cloud-apim/ai-studio' },

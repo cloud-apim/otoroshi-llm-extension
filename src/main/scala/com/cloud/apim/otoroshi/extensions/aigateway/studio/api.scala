@@ -1,6 +1,6 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.studio
 
-import com.cloud.apim.otoroshi.extensions.aigateway.catalog.ModelsMetadata
+import com.cloud.apim.otoroshi.extensions.aigateway.catalog.{FreeOffer, FreeOffers, ModelsMetadata}
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiBudget, AiProvider, ApikeyOwner, BudgetPartition}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.SystemOneProviders
 import org.apache.pekko.stream.Materializer
@@ -158,6 +158,14 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
   private val MetaConnection = "ai_studio_connection"
   private val MetaDisabled = "ai_studio_disabled"
   private val MetaKeyLimit = "ai_studio_key_limit"
+  // the free offer a provider was connected from, with who accepted its conditions, when, and which version of them
+  private val MetaFreeOffer = FreeOffers.offerKey
+  private val MetaFreeAcceptedBy = "ai_studio_free_offer_accepted_by"
+  private val MetaFreeAcceptedAt = "ai_studio_free_offer_accepted_at"
+  private val MetaFreeVersion = "ai_studio_free_offer_version"
+  // the router over the free offers of a workspace, and the workspace made to try them
+  private val MetaFreeRouter = FreeOffers.routerKey
+  private val MetaFreeWorkspace = "ai_studio_free_workspace"
   // the person the usage of an api key counts for, in the analytics and the budgets scoped to users
   private val MetaOwner = ApikeyOwner.MetadataKey
   private val OwnerPattern = "^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$".r
@@ -542,6 +550,8 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
     // the raw options of the text provider (temperature, max tokens…), `None` to keep the ones it has. Its model
     // is the one of the text capability, its tools the ones of `tools`
     options: Option[JsObject] = None,
+    // what the entities of a new connection start with: what comes with a free offer
+    seed: JsObject = Json.obj(),
   )
 
   private def catalogEntry(kind: String): Option[JsObject] = AiStudioCatalog.json.value.collectFirst {
@@ -637,7 +647,9 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
     "entities" -> JsObject(conn.entities.toSeq.map { case (id, entity) => id -> JsString(modalities.find(_.id == id).get.entities.idOf(entity)) }),
     "tools" -> conn.entities.get("text").map(t => toolKinds.flatMap(k => stringsOf(t.select("options").select(k.option)))).getOrElse(Seq.empty[String]),
     "options" -> conn.entities.get("text").map(t => objOf(t.select("options"))).getOrElse(Json.obj()).as[JsValue],
-  )
+  ) ++ freeOfferOf(conn).map(id => Json.obj("free_offer" -> id)).getOrElse(Json.obj())
+
+  private def freeOfferOf(conn: Connection): Option[String] = conn.entities.get("text").flatMap(metaOf(_, MetaFreeOffer))
 
   private def buildConnection(conn: Connection, entry: Option[JsObject]): JsObject = {
     val kind = conn.kind
@@ -680,7 +692,7 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
     val mod = conn.modalities.getOrElse(modality, ModalityConf(false, "", None))
     val model = mod.model.trim
     val connection = buildConnection(conn, entry)
-    val prev = existing.getOrElse(Json.obj())
+    val prev = existing.getOrElse(conn.seed)
     val metadata = {
       val m = objOf(prev.select("metadata")) ++ workspaceMetadata(ws.id, modalities.find(_.id == modality).get.kind, MetaConnection -> conn.id)
       if (!conn.enabled) m ++ Json.obj(MetaDisabled -> "true") else m - MetaDisabled
@@ -903,7 +915,7 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
     connection(ws.id, connId).flatMap { conn =>
       sequentially(modalities) { m =>
         conn.entities.get(m.id).map(e => m.entities.delete(m.entities.idOf(e))).getOrElse(().vfuture)
-      }
+      }.flatMap(_ => if (freeOfferOf(conn).isDefined) syncFreeRouter(ws, Seq.empty).map(_ => ()) else ().vfuture)
     }.flatMap(_ => syncWorkspaceRefs(ws.id)).map(_ => ())
 
   // asks the provider for its models, using the draft text provider built from the connection
@@ -1849,7 +1861,8 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
         .flatMap(saved => syncWorkspaceRefs(ws.id).map(_ => balancerJson(saved)))
     }
 
-  private def saveRouter(ws: Workspace, form: JsObject, existing: Option[JsObject])(using call: AiStudioApiRequest): Future[JsObject] =
+  // `marks`: metadata set on the router
+  private def saveRouter(ws: Workspace, form: JsObject, existing: Option[JsObject], marks: JsObject = Json.obj())(using call: AiStudioApiRequest): Future[JsObject] =
     modalities.find(_.id == "decision").get.entities.list(ws.id).zip(Providers.list(ws.id)).flatMap { case (decisionModels, providers) =>
       val real = providers.filterNot(p => p.select("provider").asOptString.exists(VirtualKinds.contains)).map(Providers.idOf)
       val current = existing.map(routerJson).getOrElse(Json.obj(
@@ -1948,12 +1961,275 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
         mode.map("mode" -> _).toSeq ++
           endpoints.map(e => "endpoints" -> (if (e.isEmpty) JsNull else JsObject(e))).toSeq
       ))
-      (if (existing.isDefined) Providers.update(entity) else Providers.create(entity))
+      val marked = if (marks.value.isEmpty) entity else entity ++ Json.obj("metadata" -> (objOf(entity.select("metadata")) ++ marks))
+      (if (existing.isDefined) Providers.update(marked) else Providers.create(marked))
         .flatMap(saved => syncWorkspaceRefs(ws.id).map(_ => routerJson(saved)))
     }
 
   private def deleteVirtual(ws: Workspace, id: String, kind: String)(using call: AiStudioApiRequest): Future[Unit] =
     virtualProvider(ws, id, kind).flatMap(_ => Providers.delete(id)).flatMap(_ => syncWorkspaceRefs(ws.id)).map(_ => ())
+
+  /////////////////////////////////////////////////////////////////////////////////////////////////
+  // free offers (see catalog/freeoffers.scala)
+  /////////////////////////////////////////////////////////////////////////////////////////////////
+
+  // An offer becomes a provider like the others, with the models that are free and who accepted its conditions, and one
+  // router goes from an account to the next. Nothing is connected without `accept`, and an offer has one account in a
+  // workspace: giving another key replaces the first one, several accounts being what most providers forbid.
+
+  private val FreeEndpoint = "auto"
+
+  private def freeOffers: FreeOffers = {
+    if (!AiStudioConfig.current(env).freeOffers) throw forbidden("the free offers are turned off on this gateway")
+    FreeOffers.current
+  }
+
+  private def checkAccepted(form: JsObject): Unit =
+    if (!boolean(form, "accept").contains(true)) throw badRequest("the conditions of a free offer have to be accepted: 'accept' must be true")
+
+  // an account given for an offer: its key, none for an offer that works without one, and the fields of its url
+  private final case class FreeAccount(offer: FreeOffer, token: String, fields: Map[String, String])
+
+  private def freeAccountFrom(form: JsObject): FreeAccount = {
+    val id = string(form, "offer").getOrElse(throw badRequest("'offer' is required"))
+    val offer = freeOffers.find(id).getOrElse(throw badRequest(s"unknown free offer '$id'"))
+    val token = string(form, "token").map(_.trim).getOrElse("")
+    if (token.isEmpty && !offer.start) throw badRequest(s"${offer.name} needs an api key")
+    if (token.exists(c => c.isWhitespace || c.isControl)) throw badRequest(s"the key of ${offer.name} is not an api key: it has spaces")
+    // each comma separated part would be an account of its own
+    if (token.contains(",")) throw badRequest(s"give one key for ${offer.name}")
+    val given_ = obj(form, "fields").getOrElse(Json.obj())
+    val fields = offer.fields.map { f =>
+      val name = f.select("name").asString
+      val label = f.select("label").asOptString.getOrElse(name)
+      val value = string(given_, name).map(_.trim).filter(_.nonEmpty).getOrElse(throw badRequest(s"${offer.name} needs its ${label.toLowerCase}"))
+      if (!value.matches(f.select("pattern").asOptString.getOrElse("^[A-Za-z0-9_.-]+$"))) throw badRequest(s"the ${label.toLowerCase} of ${offer.name} is not valid")
+      name -> value
+    }.toMap
+    FreeAccount(offer, token, fields)
+  }
+
+  private def freeConnection(account: FreeAccount, entry: JsObject, names: Seq[String])(using call: AiStudioApiRequest): Connection = {
+    val offer = account.offer
+    val base = connectionName(if (offer.provider == FreeOffers.genericKind) offer.id else offer.provider)
+    val name = LazyList.from(1).map(i => if (i == 1) base else s"${base}_$i").find(n => !names.contains(n)).get
+    newConnection(entry, names).copy(
+      name = name,
+      description = s"${offer.name}, free offer",
+      baseUrl = offer.baseUrl(account.fields).getOrElse(entry.select("base_url").asOptString.getOrElse("")),
+      token = account.token,
+      seed = Json.obj(
+        "metadata" -> Json.obj(
+          MetaFreeOffer -> offer.id,
+          MetaFreeAcceptedBy -> call.user.flatMap(_.select("email").asOptString).getOrElse(call.apikey.clientName),
+          MetaFreeAcceptedAt -> nowIso(),
+          MetaFreeVersion -> freeOffers.version,
+        ),
+        "models" -> Json.obj("include" -> offer.include, "exclude" -> Json.arr()),
+      ),
+    )
+  }
+
+  // The provider a connection would be, to try it before it is one
+  private def tryFree(account: FreeAccount, conn: Connection, entry: JsObject): Future[FreeOfferTrial.Outcome] = {
+    val id = s"free_${account.offer.id}"
+    val draft = Json.obj(
+      "id" -> id, "name" -> conn.name, "provider" -> conn.kind, "connection" -> buildConnection(conn, Some(entry)), "options" -> Json.obj(),
+      "models" -> Json.obj("include" -> account.offer.include),
+    )
+    // the key may be a reference to a vault
+    env.vaults.fillSecretsAsync(id, draft.stringify).flatMap(filled => AiProvider.format.reads(filled.parseJson) match {
+      case JsError(_)             => FreeOfferTrial.Unavailable("the provider is not valid").vfuture
+      case JsSuccess(provider, _) => FreeOfferTrial.run(account.offer, provider)
+    })
+  }
+
+  private def freeResult(offer: FreeOffer, status: String, message: Option[String] = None, conn: Option[Connection] = None): JsObject =
+    Json.obj("offer" -> offer.id, "name" -> offer.name, "status" -> status) ++
+      message.map(m => Json.obj("message" -> m)).getOrElse(Json.obj()) ++
+      conn.map(c => Json.obj("connection" -> Json.obj("id" -> c.id, "name" -> c.name))).getOrElse(Json.obj())
+
+  // the kind of the gateway that calls an offer
+  private def freeEntry(offer: FreeOffer): JsObject = catalogEntry(offer.provider).getOrElse(throw AiStudioApiError(500, "internal_error", s"unknown provider kind '${offer.provider}'"))
+
+  /**
+   * Connects accounts: each one is tried first, all at once, then the ones that answer are saved one after the other. What
+   * comes of each is told apart, so a file with one bad key still connects the others.
+   */
+  private def connectFree(ws: Workspace, accounts: Seq[FreeAccount])(using call: AiStudioApiRequest): Future[Seq[JsObject]] = {
+    if (!Providers.canWrite(Json.obj("_loc" -> ws.location))) throw forbidden("you cannot write the providers of this workspace")
+    accounts.groupBy(_.offer.id).collectFirst { case (_, same) if same.size > 1 => same.head.offer }.foreach { offer =>
+      throw badRequest(s"give one account for ${offer.name}: a workspace has one for each offer")
+    }
+    realConnections(ws.id).flatMap { before =>
+      def current(all: Seq[Connection], account: FreeAccount): Option[Connection] = all.find(c => freeOfferOf(c).contains(account.offer.id))
+      // the connection of an account as it would be: the one of its offer with the new key, or a new one
+      def draftOf(all: Seq[Connection], account: FreeAccount): Connection = current(all, account) match {
+        case Some(conn) => conn.copy(token = account.token, baseUrl = account.offer.baseUrl(account.fields).getOrElse(conn.baseUrl), enabled = true)
+        case None       => freeConnection(account, freeEntry(account.offer), all.map(_.name))
+      }
+      Future.sequence(accounts.map(a => tryFree(a, draftOf(before, a), freeEntry(a.offer)).map(a -> _))).flatMap { tried =>
+        tried.foldLeft((Seq.empty[JsObject], Seq.empty[String]).vfuture) { case (acc, (account, outcome)) =>
+          acc.flatMap { case (results, added) => outcome match {
+            case FreeOfferTrial.Refused(message)     => (results :+ freeResult(account.offer, "refused", message.some), added).vfuture
+            case FreeOfferTrial.Unavailable(message) => (results :+ freeResult(account.offer, "unavailable", message.some), added).vfuture
+            case FreeOfferTrial.Works(model, notice) =>
+              realConnections(ws.id).flatMap { all =>
+                val known = current(all, account)
+                val draft = draftOf(all, account)
+                // the default model of who already has the account is theirs
+                val text = known.flatMap(_.modalities.get("text")).filter(_.model.nonEmpty).getOrElse(ModalityConf(true, model, None))
+                val conn = draft.copy(modalities = draft.modalities + ("text" -> text.copy(enabled = true)))
+                saveConnection(ws, conn, Some(freeEntry(account.offer))).flatMap(_ => connection(ws.id, conn.id)).map { saved =>
+                  val id = saved.entities.get("text").map(Providers.idOf).toSeq
+                  (results :+ freeResult(account.offer, if (known.isDefined) "updated" else "added", notice, saved.some), if (known.isDefined) added else added ++ id)
+                }
+              }
+          }}
+        }
+      }.flatMap { case (results, added) => (if (added.isEmpty) None.vfuture else syncFreeRouter(ws, added)).flatMap(_ => refreshProviders()).map(_ => results) }
+    }
+  }
+
+  // what was just connected answers at once on this node, without waiting for the next refresh of its state: a chat
+  // opened from the form comes before it
+  private def refreshProviders(): Future[Unit] =
+    ext.datastores.providersDatastore.findAllAndFillSecrets().map(all => ext.states.updateProviders(all))
+
+  private def freeRouterOf(providers: Seq[JsObject]): Option[JsObject] = providers.find(metaOf(_, MetaFreeRouter).contains("true"))
+
+  // the model of the free router, as a request names it (see AiStudio.workspaceModels)
+  private def freeModelOf(router: JsObject): Option[String] = AiProvider.format.reads(router).asOpt
+    .filter(p => storedEndpoints(JsDefined(p.options)).exists(_._1 == FreeEndpoint))
+    .map(p => s"${p.slugName}/$FreeEndpoint")
+
+  /**
+   * The router over the free offers of a workspace: it tries them in the order of the catalog, whatever they cost, all of
+   * them being free. The providers `added` join its candidates and the ones that are gone leave them. The rest is as the
+   * workspace has it: a candidate that was removed, moved or added by hand stays so.
+   */
+  private def syncFreeRouter(ws: Workspace, added: Seq[String])(using call: AiStudioApiRequest): Future[Option[JsObject]] = Providers.list(ws.id).flatMap { providers =>
+    val real = providers.filterNot(p => p.select("provider").asOptString.exists(VirtualKinds.contains))
+    def rankOf(p: JsObject): Int = metaOf(p, MetaFreeOffer).flatMap(FreeOffers.current.find).map(_.rank).getOrElse(FreeOffers.defaultRank)
+    def candidate(p: JsObject): JsObject = Json.obj("ref" -> Providers.idOf(p), "score" -> (100 - rankOf(p)), "cost" -> 0)
+    // listed in the order they are tried
+    def insert(entries: Seq[JsValue], entry: JsObject): Seq[JsValue] = {
+      val score = entry.select("score").as[BigDecimal]
+      val (before, after) = entries.span(e => e.select("score").asOpt[BigDecimal].forall(_ >= score))
+      before ++ (entry +: after)
+    }
+    val free = real.filter(p => metaOf(p, MetaFreeOffer).isDefined).sortBy(rankOf)
+    freeRouterOf(providers) match {
+      case None if added.isEmpty || free.isEmpty => None.vfuture
+      case None =>
+        val names = providers.flatMap(_.select("name").asOptString)
+        val name = LazyList.from(1).map(i => if (i == 1) "free" else s"free_$i").find(n => !names.contains(n)).get
+        saveRouter(ws, Json.obj(
+          "name" -> name,
+          "endpoints" -> Json.arr(Json.obj("name" -> FreeEndpoint, "mode" -> "code", "min_coding_score" -> 0, "code_router_refs" -> free.map(candidate))),
+        ), None, Json.obj(MetaFreeRouter -> "true")).map(_.some)
+      case Some(router) =>
+        val endpoints = storedEndpoints(router.select("options"))
+        val live = real.map(Providers.idOf)
+        val updated = endpoints.map {
+          case (FreeEndpoint, cfg) =>
+            val entries = candidateEntries(cfg.select("code_router_refs")).filter(e => live.contains(entryRef(e)))
+            val missing = free.filter(p => added.contains(Providers.idOf(p)) && !entries.exists(e => entryRef(e) == Providers.idOf(p)))
+            (FreeEndpoint, cfg ++ Json.obj("code_router_refs" -> JsArray(missing.map(candidate).foldLeft(entries)(insert))))
+          case other => other
+        }
+        if (updated == endpoints) router.some.vfuture
+        else if (updated.exists { case (name, cfg) => name == FreeEndpoint && refsOf(cfg.select("code_router_refs")).isEmpty }) {
+          Providers.delete(Providers.idOf(router)).flatMap(_ => syncWorkspaceRefs(ws.id)).map(_ => None)
+        } else {
+          val forms = updated.map { case (name, cfg) => Json.obj("name" -> name, "mode" -> nonEmptyString(cfg.select("mode")).getOrElse("smart")) ++ endpointFields(cfg) }
+          saveRouter(ws, Json.obj("endpoints" -> forms), Some(router)).map(_.some)
+        }
+    }
+  }
+
+  private def signInOffer(id: String): FreeOffer = freeOffers.find(id).filter(_.connect.contains("openrouter")).getOrElse(throw notFound(s"no sign in for the free offer '$id'"))
+
+  // the offers, and what this workspace has of them
+  private def freeOffersJson(ws: Workspace)(using call: AiStudioApiRequest): Future[JsObject] = {
+    val offers = freeOffers
+    realConnections(ws.id).zip(Providers.list(ws.id)).map { case (connections, providers) =>
+      offers.json ++ Json.obj(
+        "offers" -> offers.all.map { offer =>
+          offer.json ++ connections.find(c => freeOfferOf(c).contains(offer.id)).map { c =>
+            val text = c.entities("text")
+            Json.obj("connection" -> Json.obj(
+              "id" -> c.id,
+              "name" -> c.name,
+              "enabled" -> c.enabled,
+              "model" -> c.modalities.get("text").map(_.model).getOrElse("").json,
+              "accepted_by" -> optString(metaOf(text, MetaFreeAcceptedBy)),
+              "accepted_at" -> optString(metaOf(text, MetaFreeAcceptedAt)),
+            ))
+          }.getOrElse(Json.obj())
+        },
+        "model" -> optString(freeRouterOf(providers).flatMap(freeModelOf)),
+      )
+    }
+  }
+
+  /**
+   * Trying the studio with nothing: the offer that works without an account, in the workspace that is given, or in one of
+   * its own. The offer is tried before anything is created. Asked twice, it answers with what is already there.
+   */
+  private def startFree(form: JsObject)(using call: AiStudioApiRequest): Future[JsObject] = {
+    checkAccepted(form)
+    val offer = freeOffers.start.getOrElse(throw notFound("no free offer works without an account at the moment"))
+    val config = AiStudioConfig.current(env)
+    val existing: Future[Option[Workspace]] = string(form, "workspace").map(_.trim).filter(_.nonEmpty) match {
+      case Some(id) => workspace(id).map { ws =>
+        if (!Routes.canWrite(ws.route)) throw forbidden("you cannot write this workspace")
+        ws.some
+      }
+      case None => workspaceRoutes().map(_.find(r => metaOf(r, MetaFreeWorkspace).contains("true") && Routes.canWrite(r))
+        .flatMap(r => metaOf(r, MetaWorkspace).map(id => Workspace(id, r))))
+    }
+    def created(): Future[Workspace] = {
+      def attempt(i: Int): Future[JsObject] = createWorkspace(Json.obj(
+        "name" -> (if (i == 1) "Free playground" else s"Free playground $i"),
+        "description" -> "Free models, to try AI Studio",
+      ) ++ JsObject(string(form, "organization").map(o => "organization" -> JsString(o)).toSeq)).recoverWith {
+        case e: AiStudioApiError if e.status == 409 && i < 20 => attempt(i + 1)
+      }
+      attempt(1).flatMap { json =>
+        val id = json.select("id").asString
+        updateWorkspaceRoute(id)(route => route ++ Json.obj("metadata" -> (objOf(route.select("metadata")) ++ Json.obj(MetaFreeWorkspace -> "true"))))
+          .map(route => Workspace(id, route))
+      }
+    }
+    val account = FreeAccount(offer, "", Map.empty)
+    for {
+      found    <- existing
+      ready    <- found.map(ws => realConnections(ws.id).map(_.exists(c => freeOfferOf(c).contains(offer.id) && c.enabled))).getOrElse(false.vfuture)
+      // before a workspace is created for it
+      outcome  <- if (ready || found.isDefined) None.vfuture else tryFree(account, freeConnection(account, freeEntry(offer), Seq.empty), freeEntry(offer)).map(_.some)
+      _         = outcome.foreach {
+        case FreeOfferTrial.Works(_, _)       => ()
+        case FreeOfferTrial.Refused(m)        => throw AiStudioApiError(502, "bad_gateway", m)
+        case FreeOfferTrial.Unavailable(m)    => throw AiStudioApiError(502, "bad_gateway", m)
+      }
+      ws       <- found.map(_.vfuture).getOrElse(created())
+      results  <- if (ready) Seq(freeResult(offer, "ready")).vfuture else connectFree(ws, Seq(account))
+      _         = results.find(r => Set("refused", "unavailable").contains(r.select("status").asString)).foreach { r =>
+        throw AiStudioApiError(502, "bad_gateway", r.select("message").asOptString.getOrElse(s"${offer.name} does not answer"))
+      }
+      router   <- Providers.list(ws.id).map(freeRouterOf).flatMap {
+        case None    => Providers.list(ws.id).flatMap(all => syncFreeRouter(ws, all.filter(p => metaOf(p, MetaFreeOffer).isDefined).map(Providers.idOf))).flatMap(_ => Providers.list(ws.id).map(freeRouterOf))
+        case router  => router.vfuture
+      }
+      _        <- refreshProviders()
+      route    <- workspace(ws.id).map(_.route)
+    } yield Json.obj(
+      "workspace" -> workspaceJson(route, config),
+      "model"     -> optString(router.flatMap(freeModelOf)),
+      "results"   -> results,
+    )
+  }
 
   /////////////////////////////////////////////////////////////////////////////////////////////////
   // presets (see pages/Presets.jsx)
@@ -2369,6 +2645,7 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
     "mcp-server-meta",
     "workspace-permissions",
     "secret-sentinel",
+    "free-offers",
   )
 
   // the Threat Studio of the WAF extension, when it is installed and enabled: the studio offers to cover the route
@@ -2433,6 +2710,15 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
 
     route("GET", "/catalog") {
       AiStudioCatalog.enrichedJson.map(providers => ok(Json.obj("providers" -> providers)))
+    },
+
+    // free offers, for who has no workspace yet
+
+    route("GET", "/free-offers") {
+      ok(freeOffers.json).vfuture
+    },
+    route("POST", "/free-offers/_start", wantsBody = true) {
+      startFree(call.form).map(ok)
     },
 
     // workspaces
@@ -2519,6 +2805,44 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
     },
     route("GET", "/workspaces/:id/providers/:cid/models") {
       withWorkspace(ws => connection(ws.id, call.param("cid")).flatMap(c => fetchProviderModels(ws, c, call.flag("force"), call.flag("enriched"))))
+    },
+
+    // free offers of a workspace: the accounts are given with `accept`, the acceptance of their conditions
+
+    route("GET", "/workspaces/:id/free-offers") {
+      withWorkspace(ws => freeOffersJson(ws).map(ok))
+    },
+    route("POST", "/workspaces/:id/free-offers", wantsBody = true) {
+      withWorkspace { ws =>
+        checkAccepted(call.form)
+        val accounts = call.form.select("accounts").asOpt[Seq[JsObject]].filter(_.nonEmpty).getOrElse(throw badRequest("'accounts' must be a list of { offer, token, fields }"))
+        connectFree(ws, accounts.map(freeAccountFrom)).map(results => ok(Json.obj("results" -> results)))
+      }
+    },
+    // a sign in at the provider instead of a key to copy: where to go, then the code it gave
+    route("POST", "/workspaces/:id/free-offers/:offer/_authorize", wantsBody = true) {
+      withWorkspace { ws =>
+        if (!Routes.canWrite(ws.route)) throw forbidden("you cannot write this workspace")
+        val offer = signInOffer(call.param("offer"))
+        OpenRouterSignIn.authorize(string(call.form, "callback_url").map(_.trim).filter(_.nonEmpty), "AI Studio") match {
+          case Left(error)  => throw badRequest(error)
+          case Right(json)  => ok(json ++ Json.obj("offer" -> offer.id)).vfuture
+        }
+      }
+    },
+    route("POST", "/workspaces/:id/free-offers/:offer/_exchange", wantsBody = true) {
+      withWorkspace { ws =>
+        checkAccepted(call.form)
+        if (!Routes.canWrite(ws.route)) throw forbidden("you cannot write this workspace")
+        val offer = signInOffer(call.param("offer"))
+        val code = string(call.form, "code").map(_.trim).filter(_.nonEmpty).getOrElse(throw badRequest("'code' is required"))
+        val verifier = string(call.form, "code_verifier").filter(_.nonEmpty).getOrElse(throw badRequest("'code_verifier' is required"))
+        val baseUrl = freeEntry(offer).select("base_url").asOptString.getOrElse("")
+        OpenRouterSignIn.exchange(baseUrl, code, verifier).flatMap {
+          case Left(error)  => throw AiStudioApiError(502, "bad_gateway", error)
+          case Right(token) => connectFree(ws, Seq(FreeAccount(offer, token, Map.empty))).map(results => ok(Json.obj("results" -> results)))
+        }
+      }
     },
 
     // api keys
