@@ -75,6 +75,13 @@ object MarkdownAcceptConfig {
 }
 
 object MarkdownAcceptPlugin {
+  // the headers of the connection and of the body of the original request: a variant is asked without body. The cookies
+  // are sent apart
+  private[plugins] val notForwarded: Set[String] = Set(
+    "connection", "keep-alive", "proxy-connection", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade",
+    "content-length", "expect", "cookie",
+  )
+
   // Cache factory: creates a cache per configuration for proper TTL and size management
   // Uses the config object itself as key to avoid hash collisions
   private val caches = new java.util.concurrent.ConcurrentHashMap[MarkdownAcceptConfig, Cache[String, Option[String]]]()
@@ -192,10 +199,13 @@ class MarkdownAcceptPlugin extends NgBackendCall {
     variantPath: String
   )(using env: Env): play.api.libs.ws.WSRequest = {
     val url = s"${ctx.backend.baseUrl}$variantPath"
-    val headers = ctx.request.headers.toSeq
+    // sent the way otoroshi sends the request itself: without its own session cookies, with the tls settings of the target
+    val headers = ctx.request.headers.toSeq.filterNot { case (name, _) => MarkdownAcceptPlugin.notForwarded.contains(name.toLowerCase) }
+    val cookies = ctx.request.cookies.filterNot(c => env.isOtoroshiSessionCookie(c.name))
 
-    env.Ws.url(url)
+    env.MtlsWs.url(url, ctx.backend.tlsConfig.legacy)
       .withHttpHeaders(headers*)
+      .withCookies(cookies*)
       .withMethod(ctx.request.method)
       .withRequestTimeout(ctx.route.backend.client.callTimeout.millis)
   }

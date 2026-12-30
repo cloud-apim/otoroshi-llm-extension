@@ -47,73 +47,48 @@ case class PowConfig(
   blockedUserAgents: Seq[String] = Seq.empty,
   allowedHeaders: Map[String, String] = Map.empty,
   blockedHeaders: Map[String, String] = Map.empty,
+  shareCookie: Boolean = false,
 ) extends NgPluginConfig {
   
   override def json: JsValue = PowConfig.format.writes(this)
 
-  def isIpBypassed(ip: String): Boolean = {
-    if (allowedIps.isEmpty && blockedIps.isEmpty) {
-      false
-    } else if (allowedIps.nonEmpty && allowedIps.exists { regex =>
-      if (regex.contains("/")) {
-        IpFiltering.cidr(regex).contains(ip)
-      } else {
-        otoroshi.utils.RegexPool(regex).matches(ip)
-      }
-    }) {
-      true
-    } else if (blockedIps.nonEmpty && blockedIps.exists { regex =>
-      if (regex.contains("/")) {
-        IpFiltering.cidr(regex).contains(ip)
-      } else {
-        otoroshi.utils.RegexPool(regex).matches(ip)
-      }
-    }) {
-      false
-    } else {
-      false
-    }
+  private def matchesIp(patterns: Seq[String], ip: String): Boolean = patterns.exists { pattern =>
+    if (pattern.contains("/")) IpFiltering.cidr(pattern).contains(ip) else otoroshi.utils.RegexPool(pattern).matches(ip)
   }
 
-  def isUserAgentBypassed(ip: String): Boolean = {
-    if (allowedUserAgents.isEmpty && blockedUserAgents.isEmpty) {
-      false
-    } else if (allowedUserAgents.nonEmpty && allowedUserAgents.exists { regex =>
-      otoroshi.utils.RegexPool(regex).matches(ip)
-    }) {
-      true
-    } else if (blockedUserAgents.nonEmpty && blockedUserAgents.exists { regex =>
-      otoroshi.utils.RegexPool(regex).matches(ip)
-    }) {
-      false
-    } else {
-      false
-    }
+  private def matchesUserAgent(patterns: Seq[String], ua: String): Boolean = patterns.exists(pattern => otoroshi.utils.RegexPool(pattern).matches(ua))
+
+  private def matchesHeader(patterns: Map[String, String], req: RequestHeader): Boolean = patterns.exists {
+    case (key, pattern) => req.headers.getAll(key).exists(value => otoroshi.utils.RegexPool(pattern).matches(value))
   }
 
-  def isHeaderBypassed(req: RequestHeader)(using env: Env): Boolean = {
-    if (allowedHeaders.isEmpty && blockedHeaders.isEmpty) {
-      false
-    } else if (allowedHeaders.nonEmpty && allowedHeaders.exists {
-      case (key, regex) => req.headers.get(key).exists(value => otoroshi.utils.RegexPool(regex).matches(value))
-    }) {
-      true
-    } else if (blockedHeaders.nonEmpty && blockedHeaders.exists {
-      case (key, regex) => req.headers.get(key).exists(value => otoroshi.utils.RegexPool(regex).matches(value))
-    }) {
-      false
-    } else {
-      false
-    }
-  }
+  def isIpBypassed(ip: String): Boolean = matchesIp(allowedIps, ip)
+
+  def isUserAgentBypassed(ua: String): Boolean = matchesUserAgent(allowedUserAgents, ua)
+
+  def isHeaderBypassed(req: RequestHeader)(using env: Env): Boolean = matchesHeader(allowedHeaders, req)
 
   def isBypassed(req: RequestHeader)(using env: Env): Boolean = {
     isIpBypassed(req.theIpAddress) && isUserAgentBypassed(req.theUserAgent) && isHeaderBypassed(req)
   }
+
+  /** refused whatever it solved and whatever allows it: one of the blocked lists is enough */
+  def isBlocked(req: RequestHeader)(using env: Env): Boolean = {
+    matchesIp(blockedIps, req.theIpAddress) || matchesUserAgent(blockedUserAgents, req.theUserAgent) || matchesHeader(blockedHeaders, req)
+  }
+
+  /** signs the challenges and the cookies */
+  def signingSecret(using env: Env): String = secret.getOrElse(env.otoroshiSecret)
+
+  /** signs the cookies of a route: they are good for this route only, unless it shares them */
+  def cookieSecret(routeId: String)(using env: Env): String = if (shareCookie) signingSecret else Pow.routeSecret(routeId, signingSecret)
 }
 
 object PowConfig {
-  val default = PowConfig(secret = "veryveryverysecretysecret".some)
+  // the former default value of the secret, read as no secret: the one of otoroshi is used
+  private val formerDefaultSecret = "veryveryverysecretysecret"
+
+  val default = PowConfig()
   val format: Format[PowConfig] = new Format[PowConfig] {
 
     override def reads(json: JsValue): JsResult[PowConfig] = Try {
@@ -127,13 +102,14 @@ object PowConfig {
           cookieSameSite = json.select("cookie_same_site").asOptString.getOrElse("Lax"),
           bindIp = json.select("bind_ip").asOptBoolean.getOrElse(true),
           bindUa = json.select("bind_ua").asOptBoolean.getOrElse(true),
-          secret = json.select("secret").asOptString,
+          secret = json.select("secret").asOptString.filterNot(s => s.isBlank || s == formerDefaultSecret),
           allowedIps = json.select("allowed_ips").asOpt[Seq[String]].getOrElse(Seq.empty),
           blockedIps = json.select("blocked_ips").asOpt[Seq[String]].getOrElse(Seq.empty),
           allowedUserAgents = json.select("allowed_user_agents").asOpt[Seq[String]].getOrElse(Seq.empty),
           blockedUserAgents = json.select("blocked_user_agents").asOpt[Seq[String]].getOrElse(Seq.empty),
           allowedHeaders = json.select("allowed_headers").asOpt[Map[String, String]].getOrElse(Map.empty),
           blockedHeaders = json.select("blocked_headers").asOpt[Map[String, String]].getOrElse(Map.empty),
+          shareCookie = json.select("share_cookie").asOptBoolean.getOrElse(false),
         )
     } match {
       case Success(value) => JsSuccess(value)
@@ -158,6 +134,7 @@ object PowConfig {
       "blocked_user_agents" -> o.blockedUserAgents,
       "allowed_headers" -> o.allowedHeaders,
       "blocked_headers" -> o.blockedHeaders,
+      "share_cookie" -> o.shareCookie,
     )
   }
   val configFlow = Seq(
@@ -168,6 +145,7 @@ object PowConfig {
     "cookie_domain",
     "cookie_path",
     "cookie_same_site",
+    "share_cookie",
     "bind_ip",
     "bind_ua",
     "secret",
@@ -205,6 +183,11 @@ object PowConfig {
     "cookie_path" -> Json.obj(
       "type" -> "string",
       "label" -> "Cookie path",
+    ),
+    "share_cookie" -> Json.obj(
+      "type" -> "bool",
+      "label" -> "Share cookie",
+      "help" -> "The cookie is good for the other routes that share it too, when they have the same secret",
     ),
     "secret" -> Json.obj(
       "type" -> "string",
@@ -279,6 +262,9 @@ object Pow {
     mac.init(new SecretKeySpec(secret.getBytes("UTF-8"), "HmacSHA256"))
     mac.doFinal(data.getBytes("UTF-8")).map("%02x".format(_)).mkString
   }
+
+  // the key a route signs its cookies with
+  def routeSecret(routeId: String, secret: String): String = hmacSha256(s"pow-cookie:$routeId", secret)
 
   case class PowToken(exp: Long, ip: Option[String], ua: Option[String])
   object PowToken {
@@ -575,7 +561,9 @@ class ProofOfWorkPlugin extends NgRequestTransformer {
 
   override def transformRequest(ctx: NgTransformerRequestContext)(using env: Env, ec: ExecutionContext, mat: Materializer): Future[Either[Result, NgPluginHttpRequest]] = {
     val config = ctx.cachedConfig(internalName)(PowConfig.format).getOrElse(PowConfig.default)
-    if (config.isBypassed(ctx.request)) {
+    if (config.isBlocked(ctx.request)) {
+      Results.Forbidden("forbidden").leftf
+    } else if (config.isBypassed(ctx.request)) {
       ctx.otoroshiRequest.rightf
     } else {
       val ip = ctx.request.theIpAddress.some
@@ -584,7 +572,7 @@ class ProofOfWorkPlugin extends NgRequestTransformer {
         case Some(header) => powVerify(Try(header.parseJson).getOrElse(Json.obj()), config, ctx.route.id, ctx.request).map(r => r.left)
         case None => {
           ctx.request.cookies.get(config.cookieName) match {
-            case Some(c) if Pow.verifyToken(c.value, config.secret.getOrElse(env.otoroshiSecret), if (config.bindIp) ip else None, if (config.bindUa) ua else None) =>
+            case Some(c) if Pow.verifyToken(c.value, config.cookieSecret(ctx.route.id), if (config.bindIp) ip else None, if (config.bindUa) ua else None) =>
               ctx.otoroshiRequest.rightf
             case _ => {
               val state = java.net.URLEncoder.encode(ctx.request.uri, "UTF-8")
@@ -683,7 +671,7 @@ class ProofOfWorkPlugin extends NgRequestTransformer {
 
   private def powChallenge(state: String, conf: PowConfig, routeId: String)(using env: Env): JsObject = {
     Json.obj(
-      "challenge" -> Pow.PowChallenge.create(conf.difficulty).sign(routeId, conf.secret.getOrElse(env.otoroshiSecret)),
+      "challenge" -> Pow.PowChallenge.create(conf.difficulty).sign(routeId, conf.signingSecret),
       "difficulty"-> conf.difficulty,
       "alg"       -> "sha256-leading-zero-bits",
       "expiresIn" -> conf.challengeTtlSeconds,
@@ -695,7 +683,7 @@ class ProofOfWorkPlugin extends NgRequestTransformer {
     val raw   = (body \ "challenge").asOpt[String].getOrElse("")
     val nonce = (body \ "nonce").asOpt[String].getOrElse("")
     val hash  = (body \ "hash").asOpt[String].getOrElse("")
-    Pow.PowChallenge.verify(raw, routeId, conf.secret.getOrElse(env.otoroshiSecret)).filter(_.timeLeft(conf.challengeTtlSeconds) > 0L) match {
+    Pow.PowChallenge.verify(raw, routeId, conf.signingSecret).filter(_.timeLeft(conf.challengeTtlSeconds) > 0L) match {
       case None => Results.Forbidden("invalid or expired challenge").vfuture
       case Some(challenge) =>
         val expected = Pow.sha256Hex(s"$raw:$nonce")
@@ -711,7 +699,7 @@ class ProofOfWorkPlugin extends NgRequestTransformer {
               val ip  = if (conf.bindIp) Some(req.theIpAddress) else None
               val ua  = if (conf.bindUa) req.headers.get("User-Agent") else None
               val tok = Pow.PowToken(exp = exp, ip = ip, ua = ua)
-              val cookieValue = Pow.signToken(tok, conf.secret.getOrElse(env.otoroshiSecret))
+              val cookieValue = Pow.signToken(tok, conf.cookieSecret(routeId))
               val sameSite: Option[Cookie.SameSite] = conf.cookieSameSite.toLowerCase match {
                 case "lax"   => Some(Cookie.SameSite.Lax)
                 case "strict"=> Some(Cookie.SameSite.Strict)

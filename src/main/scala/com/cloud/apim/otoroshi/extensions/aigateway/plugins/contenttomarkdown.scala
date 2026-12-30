@@ -1,8 +1,7 @@
 package otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins
 
 import org.apache.pekko.stream.Materializer
-import org.apache.pekko.util.ByteString
-import com.cloud.apim.otoroshi.extensions.aigateway.KreuzbergHelper
+import com.cloud.apim.otoroshi.extensions.aigateway.{DocumentConverter, KreuzbergHelper}
 import otoroshi.env.Env
 import otoroshi.next.plugins.api.*
 import otoroshi.next.proxy.NgProxyEngineError
@@ -28,7 +27,7 @@ object ContentToMarkdownConfig {
       "type" -> "number",
       "label" -> "Max body size (bytes)",
       "props" -> Json.obj(
-        "description" -> "Maximum size of the body to process (default: 10MB)"
+        "description" -> "Maximum size of the body to process, and of the document to fetch (default: 10MB)"
       )
     )
   ))
@@ -68,37 +67,39 @@ class ContentToMarkdownPlugin extends NgBackendCall {
     ().vfuture
   }
 
-  override def callBackend(ctx: NgbBackendCallContext, delegates: () => Future[Either[NgProxyEngineError, BackendCallResponse]])(using env: Env, ec: ExecutionContext, mat: Materializer): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
-    if (!KreuzbergHelper.canExecuteKreuzberg) {
-      return Left(NgProxyEngineError.NgResultProxyEngineError(
-        Results.InternalServerError(Json.obj("error" -> KreuzbergHelper.errorMsg))
-      )).vfuture
-    }
-    val config = ctx.cachedConfig(internalName)(ContentToMarkdownConfig.format).getOrElse(ContentToMarkdownConfig.default)
-    val urlOpt = ctx.request.queryParam("url")
+  // what converts the documents, none when they cannot be converted in this environment
+  protected def converter(using env: Env): Option[DocumentConverter] = KreuzbergHelper.converter
 
-    urlOpt match {
-      case Some(encodedUrl) =>
-        val url = java.net.URLDecoder.decode(encodedUrl, "UTF-8")
-        KreuzbergHelper.extractFromUrl(url).map { case (markdown, sourceType) =>
-          Right(BackendCallResponse(NgPluginHttpResponse.fromResult(
-            Results.Ok(markdown).as("text/markdown; charset=utf-8")
-              .withHeaders("X-Source-Content-Type" -> sourceType)
-          ), None))
-        }.recover {
-          case e: Exception =>
-            Left(NgProxyEngineError.NgResultProxyEngineError(
-              Results.InternalServerError(Json.obj("error" -> s"conversion failed: ${e.getMessage}"))
-            ))
-        }
-      case None if ctx.request.hasBody =>
-        ctx.request.body.runFold(ByteString.empty)(_ ++ _).flatMap { bodyRaw =>
-          if (bodyRaw.length > config.maxBodySize) {
-            Left(NgProxyEngineError.NgResultProxyEngineError(
-              Results.EntityTooLarge(Json.obj("error" -> s"body exceeds max size of ${config.maxBodySize} bytes"))
-            )).vfuture
-          } else {
-            Try(bodyRaw.utf8String.parseJson) match {
+  private def error(status: Results.Status, message: String, headers: (String, String)*): Either[NgProxyEngineError, BackendCallResponse] =
+    Left(NgProxyEngineError.NgResultProxyEngineError(status(Json.obj("error" -> message)).withHeaders(headers*)))
+
+  // the markdown of a document and its content type
+  private def converted(document: Future[(String, String)])(using ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
+    document.map { case (markdown, sourceType) =>
+      Right(BackendCallResponse(NgPluginHttpResponse.fromResult(
+        Results.Ok(markdown).as("text/markdown; charset=utf-8")
+          .withHeaders("X-Source-Content-Type" -> sourceType)
+      ), None))
+    }.recover {
+      case e: DocumentConverter.TooLarge => error(Results.EntityTooLarge, e.getMessage)
+      case e: DocumentConverter.Busy => error(Results.ServiceUnavailable, e.getMessage, "Retry-After" -> "5")
+      case e: DocumentConverter.TooLong => error(Results.GatewayTimeout, e.getMessage)
+      case e: Exception => error(Results.InternalServerError, s"conversion failed: ${e.getMessage}")
+    }
+  }
+
+  override def callBackend(ctx: NgbBackendCallContext, delegates: () => Future[Either[NgProxyEngineError, BackendCallResponse]])(using env: Env, ec: ExecutionContext, mat: Materializer): Future[Either[NgProxyEngineError, BackendCallResponse]] = converter match {
+    case None => error(Results.InternalServerError, KreuzbergHelper.errorMsg).vfuture
+    case Some(converter) =>
+      val config = ctx.cachedConfig(internalName)(ContentToMarkdownConfig.format).getOrElse(ContentToMarkdownConfig.default)
+      ctx.request.queryParam("url") match {
+        case Some(encodedUrl) =>
+          val url = java.net.URLDecoder.decode(encodedUrl, "UTF-8")
+          converted(converter.fromUrl(url, maxSize = config.maxBodySize))
+        case None if ctx.request.hasBody =>
+          DocumentConverter.read(ctx.request.body, config.maxBodySize).map(_.some).recover { case _: DocumentConverter.TooLarge => None }.flatMap {
+            case None => error(Results.EntityTooLarge, s"body exceeds max size of ${config.maxBodySize} bytes").vfuture
+            case Some(bodyRaw) => Try(bodyRaw.utf8String.parseJson) match {
               case scala.util.Success(json) =>
                 val bodyUrl = json.select("url").asOpt[String]
                 val method = json.select("method").asOpt[String].getOrElse("GET").toUpperCase
@@ -107,57 +108,19 @@ class ContentToMarkdownPlugin extends NgBackendCall {
                 val contentType = json.select("content_type").asOpt[String]
 
                 (bodyUrl, content, contentType) match {
-                  case (Some(url), _, _) =>
-                    KreuzbergHelper.extractFromUrl(url, method, headers).map { case (markdown, sourceType) =>
-                      Right(BackendCallResponse(NgPluginHttpResponse.fromResult(
-                        Results.Ok(markdown).as("text/markdown; charset=utf-8")
-                          .withHeaders("X-Source-Content-Type" -> sourceType)
-                      ), None))
-                    }.recover {
-                      case e: Exception =>
-                        Left(NgProxyEngineError.NgResultProxyEngineError(
-                          Results.InternalServerError(Json.obj("error" -> s"conversion failed: ${e.getMessage}"))
-                        ))
-                    }
+                  case (Some(url), _, _) => converted(converter.fromUrl(url, method, headers, config.maxBodySize))
                   case (_, Some(b64Content), Some(ct)) =>
                     val bytes = java.util.Base64.getDecoder.decode(b64Content)
-                    KreuzbergHelper.extractFromBytes(bytes, ct).map { markdown =>
-                      Right(BackendCallResponse(NgPluginHttpResponse.fromResult(
-                        Results.Ok(markdown).as("text/markdown; charset=utf-8")
-                          .withHeaders("X-Source-Content-Type" -> ct)
-                      ), None))
-                    }.recover {
-                      case e: Exception =>
-                        Left(NgProxyEngineError.NgResultProxyEngineError(
-                          Results.InternalServerError(Json.obj("error" -> s"conversion failed: ${e.getMessage}"))
-                        ))
-                    }
-                  case _ =>
-                    Left(NgProxyEngineError.NgResultProxyEngineError(
-                      Results.BadRequest(Json.obj("error" -> "provide 'url' or 'content' + 'content_type' in JSON body"))
-                    )).vfuture
+                    converted(converter.fromBytes(bytes, ct).map(markdown => (markdown, ct)))
+                  case _ => error(Results.BadRequest, "provide 'url' or 'content' + 'content_type' in JSON body").vfuture
                 }
               case scala.util.Failure(_) =>
                 // Body is not JSON, treat as raw document content
                 val contentType = ctx.request.contentType.getOrElse("application/octet-stream").split(";").head.trim
-                KreuzbergHelper.extractFromBytes(bodyRaw.toArray, contentType).map { markdown =>
-                  Right(BackendCallResponse(NgPluginHttpResponse.fromResult(
-                    Results.Ok(markdown).as("text/markdown; charset=utf-8")
-                      .withHeaders("X-Source-Content-Type" -> contentType)
-                  ), None))
-                }.recover {
-                  case e: Exception =>
-                    Left(NgProxyEngineError.NgResultProxyEngineError(
-                      Results.InternalServerError(Json.obj("error" -> s"conversion failed: ${e.getMessage}"))
-                    ))
-                }
+                converted(converter.fromBytes(bodyRaw.toArray, contentType).map(markdown => (markdown, contentType)))
             }
           }
-        }
-      case None =>
-        Left(NgProxyEngineError.NgResultProxyEngineError(
-          Results.BadRequest(Json.obj("error" -> "provide a 'url' query parameter or a request body"))
-        )).vfuture
-    }
+        case None => error(Results.BadRequest, "provide a 'url' query parameter or a request body").vfuture
+      }
   }
 }

@@ -9,7 +9,7 @@ import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{CostsTracking, C
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.*
 import com.cloud.apim.otoroshi.extensions.aigateway.guardrails.LLMGuardrailsHardcodedItems
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.*
-import com.cloud.apim.otoroshi.extensions.aigateway.{ChatMessage, ChatPrompt, InputChatMessage, KreuzbergHelper, WorkflowFunctionsInitializer}
+import com.cloud.apim.otoroshi.extensions.aigateway.{ChatMessage, ChatPrompt, DocumentConverter, DocumentConverterSettings, InputChatMessage, KreuzbergHelper, WorkflowFunctionsInitializer}
 import com.github.blemale.scaffeine.Scaffeine
 import com.typesafe.config.ConfigMemorySize
 import otoroshi.env.Env
@@ -299,6 +299,12 @@ class AiExtension(val env: Env) extends AdminExtension {
   lazy val maxErrorBodySize: Int = configuration.getOptional[ConfigMemorySize]("providers.max-error-body-size")
     .map(_.toBytes.max(0L).min(Int.MaxValue.toLong).toInt)
     .getOrElse(ProviderHelpers.defaultMaxErrorBodySize)
+
+  // converts documents to markdown for the http plugin, the workflows, the http functions and the agents
+  lazy val documentConverter: DocumentConverter = {
+    given ev: Env = env
+    new DocumentConverter(DocumentConverterSettings.from(configuration.getOptional[Configuration]("documents").getOrElse(Configuration.empty)))(KreuzbergHelper.extract(_, _))
+  }
 
   // how often the table of the states pushed by the monitoring tools is refreshed (datastore on leaders, a leader on workers)
   lazy val providerStatesRefreshEvery: FiniteDuration = configuration.getOptional[Long]("provider-states.refresh-every")
