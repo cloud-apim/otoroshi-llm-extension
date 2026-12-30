@@ -157,6 +157,7 @@ Agents can be equipped with a library of built-in tools that require no external
 | `shell` | boolean | Enable `run_command` tool, see [Shell commands](#shell-commands) |
 | `http` | boolean | Enable `http_call` tool |
 | `content_to_markdown` | boolean | Enable `content_to_markdown` tool (document conversion via Kreuzberg) |
+| `content_to_markdown_allowed_hosts` | array | Hosts the `content_to_markdown` tool can fetch documents from in addition to the public ones (`*` is accepted) |
 | `tasks` | boolean | Enable `task_create`, `task_update`, `task_get`, `task_list` |
 | `plan` | boolean | Enable `plan_set`, `plan_get` |
 | `memory` | boolean | Enable `memory_set`, `memory_get`, `memory_list` |
@@ -303,6 +304,19 @@ The `content_to_markdown` tool uses [Kreuzberg](https://github.com/kreuzberg-dev
 ```
 
 The tool accepts `url` (fetches and converts the document) or `content` + `content_type` (base64-encoded bytes with MIME type).
+
+The model chooses the URL: the document is only fetched from a host with a public address, and so is each redirect. To let the agent read documents of your own network, name their hosts:
+
+```json
+{
+  "built_in_tools": {
+    "content_to_markdown": true,
+    "content_to_markdown_allowed_hosts": ["docs.example.internal", "*.wiki.example.internal"]
+  }
+}
+```
+
+This list is only the one of `content_to_markdown`: the `http_call` tool calls any URL the gateway has access to.
 
 ### Persistent KV memory
 

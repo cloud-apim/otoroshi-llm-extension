@@ -2,7 +2,7 @@ package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
 import com.cloud.apim.otoroshi.extensions.aigateway.assistant.logic.DocResource
 import com.cloud.apim.otoroshi.extensions.aigateway.assistant.logic.DocResource.FetchResult
-import com.cloud.apim.otoroshi.extensions.aigateway.a2a.{A2AErrors, A2APush, A2APushConfig, AgentCapabilities, AuthenticationInfo, PublicAddresses}
+import com.cloud.apim.otoroshi.extensions.aigateway.a2a.{A2AErrors, A2APush, A2APushConfig, AgentCapabilities, AuthenticationInfo}
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.*
 import com.cloud.apim.otoroshi.extensions.aigateway.mcp.OpenApiMcpClient
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.*
@@ -257,15 +257,15 @@ class OutgoingCallsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     given ec: scala.concurrent.ExecutionContext = env.otoroshiExecutionContext
     val asked = new ConcurrentLinkedQueue[String]()
     def destination(url: String, allowed: Seq[String] = Seq.empty, found: Seq[InetAddress] = addresses("8.8.8.8")) =
-      A2APush.destinationOf(url, allowed, host => { asked.add(host); found }).awaitf(10.seconds)
+      PublicUrls.destinationOf(url, allowed, httpsOnly = true, host => { asked.add(host); found }).awaitf(10.seconds)
 
-    assertEquals(destination("https://hooks.example.com/done?a=1"), Right(A2APush.Destination(new URI("https://hooks.example.com/done?a=1"), addresses("8.8.8.8").headOption)))
+    assertEquals(destination("https://hooks.example.com/done?a=1"), Right(PublicUrls.Destination(new URI("https://hooks.example.com/done?a=1"), addresses("8.8.8.8").headOption)))
     assertEquals(asked.asScala.toSeq, Seq("hooks.example.com"))
     Seq(Seq.empty, addresses("10.0.0.1"), addresses("8.8.8.8", "10.0.0.1"), addresses("::1")).foreach { found =>
       assert(destination("https://hooks.example.com/", found = found).isLeft, found.toString)
     }
     Seq("127.0.0.1", "[::1]", "2130706433", "localhost", "169.254.169.254").foreach { host =>
-      assert(A2APush.destinationOf(s"https://$host/", Seq.empty).awaitf(10.seconds).isLeft, host)
+      assert(PublicUrls.destinationOf(s"https://$host/", Seq.empty).awaitf(10.seconds).isLeft, host)
     }
     asked.clear()
     Seq("http://hooks.example.com/", "ftp://hooks.example.com/", "file:///etc/hosts", "hooks.example.com", "/done", "", "https://", "https://a b/").foreach { url =>
@@ -274,7 +274,7 @@ class OutgoingCallsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     }
     // the hosts of the server are taken as they are
     Seq("http://hooks.internal/", "https://HOOKS.internal:8443/", "http://a.jobs.internal/").foreach { url =>
-      assertEquals(destination(url, Seq("Hooks.internal", "*.jobs.internal")), Right(A2APush.Destination(new URI(url), None)), url)
+      assertEquals(destination(url, Seq("Hooks.internal", "*.jobs.internal")), Right(PublicUrls.Destination(new URI(url), None)), url)
     }
     Seq("http://jobs.internal/", "http://hooks.internal.example.com/", "ftp://hooks.internal/", "http://hooks.internal@other.internal/").foreach { url =>
       assert(destination(url, Seq("hooks.internal", "*.jobs.internal")).isLeft, url)
@@ -282,11 +282,29 @@ class OutgoingCallsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assertEquals(asked.size(), 0)
   }
 
+  test("a url that does not have to be in https leads to a public address too") {
+    given ec: scala.concurrent.ExecutionContext = env.otoroshiExecutionContext
+    def destination(url: String, found: Seq[InetAddress] = addresses("8.8.8.8")) = PublicUrls.destinationOf(url, Seq.empty, resolve = _ => found).awaitf(10.seconds)
+    Seq(
+      "http://docs.example.com/a.pdf" -> "http://docs.example.com/a.pdf",
+      " https://docs.example.com/a b.pdf?q={x}|\"y\" " -> "https://docs.example.com/a%20b.pdf?q=%7Bx%7D%7C%22y%22",
+      "http://docs.example.com/%C3%A9t%C3%A9.pdf" -> "http://docs.example.com/%C3%A9t%C3%A9.pdf",
+      "http://docs.example.com/été.pdf" -> "http://docs.example.com/%C3%A9t%C3%A9.pdf",
+    ).foreach { case (url, called) =>
+      assertEquals(destination(url).toOption.map(d => (d.uri.toASCIIString, d.address)), Some((called, addresses("8.8.8.8").headOption)), url)
+      assert(destination(url, addresses("10.0.0.1")).isLeft, url)
+    }
+    // the same answer for a name of the network and for a name that does not exist
+    assertEquals(destination("http://docs.internal/", addresses("10.0.0.1")), destination("http://docs.internal/", Seq.empty))
+    assert(destination("http://docs.example.com\\@docs.internal/", addresses("10.0.0.1")).isLeft)
+    Seq("ftp://docs.example.com/", "file:///etc/hosts", "docs.example.com", "").foreach(url => assert(destination(url).isLeft, url))
+  }
+
   test("a push notification is sent to the address that was checked, without going further") {
     given ec: scala.concurrent.ExecutionContext = env.otoroshiExecutionContext
     // a name that leads nowhere: only the address is used
     val sent = notifications(assertEquals(
-      A2APush.send(A2APush.Destination(new URI(s"http://hooks.example.invalid:$hooksPort/done?a=1"), addresses("127.0.0.1").headOption), Seq("Content-Type" -> "application/a2a+json", "Authorization" -> "Bearer t"), Json.obj("a" -> 1), 10.seconds).awaitf(15.seconds), 204))
+      A2APush.send(PublicUrls.Destination(new URI(s"http://hooks.example.invalid:$hooksPort/done?a=1"), addresses("127.0.0.1").headOption), Seq("Content-Type" -> "application/a2a+json", "Authorization" -> "Bearer t"), Json.obj("a" -> 1), 10.seconds).awaitf(15.seconds), 204))
     assertEquals(sent, Seq(Notified("/done?a=1", s"hooks.example.invalid:$hooksPort", "Bearer t".some, "application/a2a+json".some, """{"a":1}""")))
 
     def push(url: String, allowed: Seq[String]) = notifications(
