@@ -11,7 +11,7 @@ import dev.langchain4j.mcp.client.transport.stdio.StdioMcpTransport
 import dev.langchain4j.mcp.client.transport.websocket.WebSocketMcpTransport
 import dev.langchain4j.mcp.client.*
 import dev.langchain4j.model.chat.request.json.*
-import otoroshi.api.{GenericResourceAccessApiWithState, Resource, ResourceVersion}
+import otoroshi.api.{GenericResourceAccessApiWithStateAndWriteValidation, Resource, ResourceVersion}
 import otoroshi.env.Env
 import otoroshi.events.AuditEvent
 import otoroshi.models.{EntityLocation, EntityLocationSupport}
@@ -19,7 +19,7 @@ import otoroshi.next.extensions.AdminExtensionId
 import otoroshi.security.IdGenerator
 import otoroshi.storage.{BasicStore, RedisLike, RedisLikeStore}
 import otoroshi.utils.syntax.implicits.*
-import otoroshi.utils.{JsonPathValidator, TypedMap}
+import otoroshi.utils.{JsonPathValidator, RegexPool, TypedMap}
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.{AiExtension, AiGatewayExtensionDatastores, AiGatewayExtensionState}
 import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.McpOAuthFilterUtils
 import play.api.libs.json.*
@@ -165,17 +165,147 @@ case class McpConnectorPoolSettings(size: Int = 1) {
   def json: JsValue = Json.obj("size" -> size)
 }
 
+/**
+ * What restricts the items of an MCP connector or of an MCP server (its lists of names, its rules, the scopes and the
+ * rate limits of its tools) is read entry by entry. An entry that can not be read closes what it was written for, it
+ * never counts as an absent one: it is said by the logs, and an entity holding one is not saved.
+ */
+object McpRestrictions {
+
+  private val Unreadable = "(unreadable)"
+  // a scope no caller has, whatever its token says (see McpProxyEndpointConfig.toolAllowedForScopes)
+  val UnreadableScope: String = Unreadable
+  // a rate limit that lets no call through (zero and the other negative ones are no limit)
+  val UnreadableLimit: Long = Long.MinValue
+  // a pattern no name matches, and one every name matches
+  private val NoName = s"(?!)$Unreadable"
+  private val AnyName = s"(?s).*|$Unreadable"
+
+  private val NameFields = Seq("functions", "resources", "resource_templates", "resource_template_uris", "prompts")
+    .flatMap(kind => Seq(s"include_$kind", s"exclude_$kind"))
+
+  // null, and what a form leaves in a field nobody filled
+  def isBlank(value: JsValue): Boolean = value match {
+    case JsNull          => true
+    case JsString(text)  => text.trim.isEmpty
+    case JsArray(values) => values.isEmpty
+    case JsObject(keys)  => keys.isEmpty
+    case _               => false
+  }
+
+  private def field(json: JsValue, name: String): Option[JsValue] = json match {
+    case JsObject(fields) => fields.get(name).filterNot(isBlank)
+    case _                => None
+  }
+
+  // an `include_*` or `exclude_*` field: a list of patterns, or a single one
+  def names(json: JsValue, name: String): Seq[String] = {
+    val closed = if (name.startsWith("include_")) NoName else AnyName
+    field(json, name) match {
+      case None                    => Seq.empty
+      case Some(JsString(pattern)) => Seq(pattern)
+      case Some(JsArray(values))   => values.toSeq.map(_.asOpt[String].getOrElse(closed))
+      case Some(_)                 => Seq(closed)
+    }
+  }
+
+  // the patterns are regular expressions, `*` alone is every name
+  private def isPattern(pattern: String): Boolean = pattern == "*" || Try(java.util.regex.Pattern.compile(pattern)).isSuccess
+
+  // a pattern that is not a regular expression includes nothing, and excludes everything
+  def allowsName(name: String, include: Seq[String], exclude: Seq[String]): Boolean = {
+    def matches(pattern: String, otherwise: Boolean): Boolean = pattern == "*" || Try(RegexPool.regex(pattern).matches(name)).getOrElse(otherwise)
+    (include.isEmpty || include.exists(p => matches(p, otherwise = false))) && !exclude.exists(p => matches(p, otherwise = true))
+  }
+
+  private def perTool[T](json: JsValue, name: String, unreadable: T)(read: JsValue => Option[T]): Map[String, T] = field(json, name) match {
+    case None                  => Map.empty
+    case Some(JsObject(tools)) => tools.toMap.map { case (tool, value) => tool -> read(value).getOrElse(unreadable) }
+    case Some(_)               => Map("*" -> unreadable)
+  }
+
+  // the scopes of each tool: a list, or a text separated by commas
+  def toolScopes(json: JsValue): Map[String, Seq[String]] = perTool(json, "tool_scopes", Seq(UnreadableScope)) {
+    case JsString(scopes) => Some(scopes.split(",").map(_.trim).toSeq).filter(_.nonEmpty)
+    case scopes           => scopes.asOpt[Seq[String]]
+  }
+
+  // the calls per minute of each tool: a number, or a text holding one
+  def toolRateLimits(json: JsValue): Map[String, Long] = perTool(json, "tool_rate_limits", UnreadableLimit) {
+    case JsString(limit) => limit.trim.toLongOption
+    case limit           => limit.asOpt[Long]
+  }
+
+  // a condition of a rule that can not be read, or whose path is not one: kept as it was written, it lets nobody
+  // through in `allow_rules` and stops everybody in `disallow_rules`
+  def unreadableCondition(json: JsValue): JsonPathValidator = JsonPathValidator(Unreadable, json)
+  def isUnreadable(condition: JsonPathValidator): Boolean = condition.path == Unreadable
+  def condition(json: JsValue): JsonPathValidator =
+    JsonPathValidator.format.reads(json).asOpt
+      .filter(c => Try(com.jayway.jsonpath.JsonPath.compile(c.path)).isSuccess)
+      .getOrElse(unreadableCondition(json))
+
+  // the fields of a connector, or of the config of a server, that can not be read
+  def unreadable(json: JsValue): Seq[String] = {
+    val lists = NameFields.flatMap { f =>
+      names(json, f).zipWithIndex.collect { case (p, idx) if p == NoName || p == AnyName || !isPattern(p) => s"$f[$idx]" }
+    }
+    val scopes = toolScopes(json).toSeq.collect { case (tool, s) if s.contains(UnreadableScope) => s"tool_scopes.$tool" }
+    val limits = toolRateLimits(json).toSeq.collect { case (tool, UnreadableLimit) => s"tool_rate_limits.$tool" }
+    val rules = Seq("allow_rules", "disallow_rules").flatMap { f =>
+      field(json, f) match {
+        case None                       => Seq.empty
+        case Some(JsObject(categories)) => categories.toSeq.flatMap {
+          case (category, _) if !McpConnectorRules.Categories.contains(category) => Seq(s"$f.$category")
+          case (category, value) => McpConnectorCategoryRules.format.reads(value).asOpt.toSeq.flatMap(_.rules.toSeq).flatMap {
+            case (name, conditions) => conditions.zipWithIndex.collect { case (c, idx) if isUnreadable(c) => s"$f.$category.$name[$idx]" }
+          }
+        }
+        case Some(_)                    => Seq(f)
+      }
+    }
+    lists ++ scopes.sorted ++ limits.sorted ++ rules
+  }
+
+  private def said(fields: Seq[String]): String = fields.take(10).map(f => s"'$f'").mkString(", ") + (if (fields.size > 10) ", ..." else "")
+
+  // asked before an entity is saved
+  def validateJson(json: JsValue): Either[String, Unit] = unreadable(json) match {
+    case Seq()  => Right(())
+    case fields => Left(s"these restrictions can not be read: ${said(fields)}")
+  }
+
+  // the last time something was said by the logs, to say it once a minute
+  private val lastSaid = new TrieMap[String, Long]()
+  def onceAMinute(key: String)(say: => Unit): Unit = {
+    val now = System.currentTimeMillis()
+    if (lastSaid.get(key).forall(_ < now - 60000L)) {
+      if (lastSaid.size > 1000) lastSaid.clear()
+      lastSaid.put(key, now)
+      say
+    }
+  }
+
+  def warnUnreadable(what: String, json: JsValue): Unit = {
+    val fields = unreadable(json)
+    if (fields.nonEmpty) {
+      val message = s"$what has restrictions that can not be read, what they are written for is closed: ${said(fields)}"
+      onceAMinute(message)(AiExtension.logger.warn(message))
+    }
+  }
+}
+
 case class McpConnectorCategoryRules(rules: Map[String, Seq[JsonPathValidator]] = Map.empty) {
   def json: JsValue = McpConnectorCategoryRules.format.writes(this)
   def rulesFor(name: String): Option[Seq[JsonPathValidator]] = {
     rules.get(name).orElse(rules.get("*"))
   }
-  def validate(name: String, ctx: JsValue)(using env: Env): Boolean = {
-    rulesFor(name) match {
-      case None => true
-      case Some(validators) => validators.forall(_.validate(ctx))
-    }
-  }
+  // as `allow_rules`: an item without a rule is allowed, one with a rule needs all its conditions
+  def allows(name: String, ctx: => JsValue)(using env: Env): Boolean =
+    rulesFor(name).forall(_.forall(c => !McpRestrictions.isUnreadable(c) && c.validate(ctx)))
+  // as `disallow_rules`: an item is refused when all the conditions of its rule are met
+  def refuses(name: String, ctx: => JsValue)(using env: Env): Boolean =
+    rulesFor(name).exists(_.forall(c => McpRestrictions.isUnreadable(c) || c.validate(ctx)))
   def merge(other: McpConnectorCategoryRules): McpConnectorCategoryRules = {
     val allKeys = rules.keySet ++ other.rules.keySet
     val merged = allKeys.map { k =>
@@ -189,17 +319,16 @@ object McpConnectorCategoryRules {
   val empty = McpConnectorCategoryRules()
   val format = new Format[McpConnectorCategoryRules] {
     override def writes(o: McpConnectorCategoryRules): JsValue = JsObject(o.rules.map {
-      case (k, v) => k -> JsArray(v.map(JsonPathValidator.format.writes))
+      case (k, v) => k -> JsArray(v.map(c => if (McpRestrictions.isUnreadable(c)) c.value else JsonPathValidator.format.writes(c)))
     })
-    override def reads(json: JsValue): JsResult[McpConnectorCategoryRules] = Try {
-      val rules = json.asOpt[JsObject].map(_.value.map {
-        case (k, v) => k -> v.asOpt[Seq[JsObject]].getOrElse(Seq.empty).flatMap(obj => JsonPathValidator.format.reads(obj).asOpt)
-      }.toMap).getOrElse(Map.empty)
-      McpConnectorCategoryRules(rules)
-    } match {
-      case Failure(ex) => JsError(ex.getMessage)
-      case Success(value) => JsSuccess(value)
-    }
+    override def reads(json: JsValue): JsResult[McpConnectorCategoryRules] = JsSuccess(McpConnectorCategoryRules(json match {
+      case JsObject(rules)                => rules.toMap.map {
+        case (name, JsArray(conditions)) => name -> conditions.toSeq.map(McpRestrictions.condition)
+        case (name, other)               => name -> Seq(McpRestrictions.unreadableCondition(other))
+      }
+      case blank if McpRestrictions.isBlank(blank) => Map.empty
+      case other                          => Map("*" -> Seq(McpRestrictions.unreadableCondition(other)))
+    }))
   }
 }
 
@@ -220,6 +349,7 @@ case class McpConnectorRules(
 
 object McpConnectorRules {
   val empty = McpConnectorRules()
+  val Categories = Seq("tool_rules", "prompt_rules", "resource_rules", "resource_templates_rules")
   val format = new Format[McpConnectorRules] {
     override def writes(o: McpConnectorRules): JsValue = Json.obj(
       "tool_rules" -> o.toolRules.json,
@@ -228,17 +358,63 @@ object McpConnectorRules {
       "resource_templates_rules" -> o.resourceTemplatesRules.json,
     )
     override def reads(json: JsValue): JsResult[McpConnectorRules] = Try {
+      // rules that are not an object can not be read: they are the ones of every category
+      def category(name: String): McpConnectorCategoryRules = (json match {
+        case JsObject(categories) => categories.get(name)
+        case other                => Some(other)
+      }).flatMap(McpConnectorCategoryRules.format.reads(_).asOpt).getOrElse(McpConnectorCategoryRules.empty)
       McpConnectorRules(
-        toolRules = json.select("tool_rules").asOpt(using McpConnectorCategoryRules.format).getOrElse(McpConnectorCategoryRules.empty),
-        promptRules = json.select("prompt_rules").asOpt(using McpConnectorCategoryRules.format).getOrElse(McpConnectorCategoryRules.empty),
-        resourceRules = json.select("resource_rules").asOpt(using McpConnectorCategoryRules.format).getOrElse(McpConnectorCategoryRules.empty),
-        resourceTemplatesRules = json.select("resource_templates_rules").asOpt(using McpConnectorCategoryRules.format).getOrElse(McpConnectorCategoryRules.empty),
+        toolRules = category("tool_rules"),
+        promptRules = category("prompt_rules"),
+        resourceRules = category("resource_rules"),
+        resourceTemplatesRules = category("resource_templates_rules"),
       )
     } match {
       case Failure(ex) => JsError(ex.getMessage)
       case Success(value) => JsSuccess(value)
     }
   }
+}
+
+// The filters and the rules of a connector, or of a server that serves it: an item has to pass the lists of names, then
+// the rules. They look at the names the items have on the server they come from.
+case class McpItemFilters(
+  includeFunctions: Seq[String] = Seq.empty,
+  excludeFunctions: Seq[String] = Seq.empty,
+  includeResources: Seq[String] = Seq.empty,
+  excludeResources: Seq[String] = Seq.empty,
+  includeResourceTemplates: Seq[String] = Seq.empty,
+  excludeResourceTemplates: Seq[String] = Seq.empty,
+  includeResourceTemplateUris: Seq[String] = Seq.empty,
+  excludeResourceTemplateUris: Seq[String] = Seq.empty,
+  includePrompts: Seq[String] = Seq.empty,
+  excludePrompts: Seq[String] = Seq.empty,
+  allowRules: McpConnectorRules = McpConnectorRules.empty,
+  disallowRules: McpConnectorRules = McpConnectorRules.empty,
+) {
+  private def rulesAllow(name: String, ctx: => JsValue)(category: McpConnectorRules => McpConnectorCategoryRules)(using env: Env): Boolean =
+    !category(disallowRules).refuses(name, ctx) && category(allowRules).allows(name, ctx)
+
+  def hasToolRules: Boolean = allowRules.toolRules.rules.nonEmpty || disallowRules.toolRules.rules.nonEmpty
+
+  def allowsTool(name: String, ctx: => JsValue)(using env: Env): Boolean =
+    McpRestrictions.allowsName(name, includeFunctions, excludeFunctions) && rulesAllow(name, ctx)(_.toolRules)
+
+  // the rules of a resource are written under its name, or under its uri
+  def allowsResource(name: String, uri: String, ctx: => JsValue)(using env: Env): Boolean = {
+    val ruleOnUri = Seq(allowRules, disallowRules).exists(_.resourceRules.rules.contains(uri))
+    McpRestrictions.allowsName(name, includeResources, excludeResources) &&
+      rulesAllow(name, ctx)(_.resourceRules) && (!ruleOnUri || allowsResourceUri(uri, ctx))
+  }
+  def allowsResourceUri(uri: String, ctx: => JsValue)(using env: Env): Boolean = rulesAllow(uri, ctx)(_.resourceRules)
+
+  def allowsResourceTemplate(name: String, uriTemplate: String, ctx: => JsValue)(using env: Env): Boolean =
+    McpRestrictions.allowsName(name, includeResourceTemplates, excludeResourceTemplates) &&
+      McpRestrictions.allowsName(uriTemplate, includeResourceTemplateUris, excludeResourceTemplateUris) &&
+      rulesAllow(name, ctx)(_.resourceTemplatesRules)
+
+  def allowsPrompt(name: String, ctx: => JsValue)(using env: Env): Boolean =
+    McpRestrictions.allowsName(name, includePrompts, excludePrompts) && rulesAllow(name, ctx)(_.promptRules)
 }
 
 // Audit for the MCP *client* side: every call this gateway makes to an upstream MCP server through an
@@ -334,6 +510,9 @@ case class McpConnector(
   // the hints of the client of the call (ChatGPT: its end user, its conversation) and the request id go to the
   // upstream server, as headers and in the `_meta` of the tool calls (see ClientHints). Off: nothing of the client.
   forwardClientHints: Boolean = false,
+  // the filters of the server serving it (see McpProxyEndpointConfig.applyFiltersTo), on top of its own: an item has to
+  // pass all of them. Never written
+  restrictedBy: Seq[McpItemFilters] = Seq.empty,
 ) extends EntityLocationSupport {
   override def internalId: String = id
 
@@ -499,7 +678,7 @@ case class McpConnector(
       toolsF.map { tools =>
         tools.filter { tool =>
           val tname = (tool \ "name").asOpt[String].getOrElse("")
-          matchesByName(tname, includeFunctions, excludeFunctions) && matchesRules(tname, ctx, allowRules.toolRules, disallowRules.toolRules)
+          allowsTool(tname, ctx)
         }
       }
     }
@@ -509,7 +688,7 @@ case class McpConnector(
   def rawCallTool(name: String, args: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[JsObject] = {
     val ctx = attrs.json
     McpClientAudit.audited[JsObject](this, "tools/call", Json.obj("raw" -> true, "name" -> name, "arguments" -> (Try(Json.parse(args)).getOrElse(JsString(args)): JsValue)), attrs)(res => res) {
-      if (matchesByName(name, includeFunctions, excludeFunctions) && matchesRules(name, ctx, allowRules.toolRules, disallowRules.toolRules)) {
+      if (allowsTool(name, ctx)) {
         val argsJson: JsValue = Try(Json.parse(args)).getOrElse(Json.obj())
         val hintsMeta = if (forwardClientHints) otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.ClientHints.upstreamMeta(attrs) else Json.obj()
         rawHttpRpc("tools/call", Json.obj("name" -> name, "arguments" -> argsJson) ++ (if (hintsMeta.keys.isEmpty) Json.obj() else Json.obj("_meta" -> hintsMeta)), attrs).map {
@@ -530,7 +709,8 @@ case class McpConnector(
       rawHttpRpc("resources/list", Json.obj(), attrs).map(result => (result \ "resources").asOpt[Seq[JsObject]].getOrElse(Seq.empty)).map { resources =>
         resources.filter { r =>
           val rname = (r \ "name").asOpt[String].getOrElse("")
-          matchesByName(rname, includeResources, excludeResources) && matchesRules(rname, ctx, allowRules.resourceRules, disallowRules.resourceRules)
+          val ruri = (r \ "uri").asOpt[String].getOrElse("")
+          filters.forall(_.allowsResource(rname, ruri, ctx))
         }
       }
     }
@@ -545,9 +725,7 @@ case class McpConnector(
         templates.filter { t =>
           val tname = (t \ "name").asOpt[String].getOrElse("")
           val turi = (t \ "uriTemplate").asOpt[String].getOrElse("")
-          matchesByName(tname, includeResourceTemplates, excludeResourceTemplates) &&
-            matchesByName(turi, includeResourceTemplateUris, excludeResourceTemplateUris) &&
-            matchesRules(tname, ctx, allowRules.resourceTemplatesRules, disallowRules.resourceTemplatesRules)
+          filters.forall(_.allowsResourceTemplate(tname, turi, ctx))
         }
       }
     }
@@ -557,7 +735,7 @@ case class McpConnector(
   // None when the rules refuse the uri or the call fails, as `readResource`
   def rawReadResource(uri: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Option[Seq[JsObject]]] = {
     val ctx = attrs.json
-    if (matchesRules(uri, ctx, allowRules.resourceRules, disallowRules.resourceRules)) {
+    if (filters.forall(_.allowsResourceUri(uri, ctx))) {
       McpClientAudit.audited[Seq[JsObject]](this, "resources/read", Json.obj("raw" -> true, "uri" -> uri), attrs)(cs => Json.obj("contents" -> JsArray(cs))) {
         rawHttpRpc("resources/read", Json.obj("uri" -> uri), attrs).map(result => (result \ "contents").asOpt[Seq[JsObject]].getOrElse(Seq.empty))
       }.map(Option(_)).recover { case _ => None }
@@ -648,47 +826,35 @@ case class McpConnector(
       .build()
   }
 
-  private def matchesByName(name: String, includeFunctions: Seq[String], excludeFunctions: Seq[String]): Boolean = {
-    if (!(includeFunctions.isEmpty && excludeFunctions.isEmpty)) {
-      val canpass    = if (includeFunctions.isEmpty) true else includeFunctions.exists(p => otoroshi.utils.RegexPool.regex(p).matches(name))
-      val cannotpass =
-        if (excludeFunctions.isEmpty) false else excludeFunctions.exists(p => otoroshi.utils.RegexPool.regex(p).matches(name))
-      canpass && !cannotpass
-    } else {
-      true
-    }
-  }
+  // its own filters, then the ones of the server serving it
+  lazy val filters: Seq[McpItemFilters] = McpItemFilters(
+    includeFunctions = includeFunctions,
+    excludeFunctions = excludeFunctions,
+    includeResources = includeResources,
+    excludeResources = excludeResources,
+    includeResourceTemplates = includeResourceTemplates,
+    excludeResourceTemplates = excludeResourceTemplates,
+    includeResourceTemplateUris = includeResourceTemplateUris,
+    excludeResourceTemplateUris = excludeResourceTemplateUris,
+    includePrompts = includePrompts,
+    excludePrompts = excludePrompts,
+    allowRules = allowRules,
+    disallowRules = disallowRules,
+  ) +: restrictedBy
 
-  private def matchesRules(name: String, ctx: JsValue, allowCategory: McpConnectorCategoryRules, disallowCategory: McpConnectorCategoryRules)(using env: Env): Boolean = {
-    val disallowed = disallowCategory.rulesFor(name) match {
-      case None => false
-      case Some(validators) => validators.forall(_.validate(ctx))
-    }
-    if (disallowed) return false
-    allowCategory.rulesFor(name) match {
-      case None => true
-      case Some(validators) => validators.forall(_.validate(ctx))
-    }
-  }
+  def allowsTool(name: String, ctx: => JsValue)(using env: Env): Boolean = filters.forall(_.allowsTool(name, ctx))
 
-  private def matchesTool(tool: ToolSpecification, ctx: JsValue, attrs: TypedMap)(using env: Env): Boolean = {
-    matchesByName(tool.name(), includeFunctions, excludeFunctions) &&
-      matchesRules(tool.name(), ctx, allowRules.toolRules, disallowRules.toolRules)
-  }
+  private def matchesTool(tool: ToolSpecification, ctx: JsValue, attrs: TypedMap)(using env: Env): Boolean =
+    allowsTool(tool.name(), ctx)
 
-  def matchesResource(resource: McpResource, ctx: JsValue, attrs: TypedMap)(using env: Env): Boolean = {
-    matchesByName(resource.name(), includeResources, excludeResources) &&
-      matchesRules(resource.name(), ctx, allowRules.resourceRules, disallowRules.resourceRules)
-  }
-  def matchesResourceTemplate(resourceTemplate: McpResourceTemplate, ctx: JsValue, attrs: TypedMap)(using env: Env): Boolean = {
-    matchesByName(resourceTemplate.name(), includeResourceTemplates, excludeResourceTemplates) &&
-      matchesByName(resourceTemplate.uriTemplate(), includeResourceTemplateUris, excludeResourceTemplateUris) &&
-      matchesRules(resourceTemplate.name(), ctx, allowRules.resourceTemplatesRules, disallowRules.resourceTemplatesRules)
-  }
-  def matchesPrompt(prompt: McpPrompt, ctx: JsValue, attrs: TypedMap)(using env: Env): Boolean = {
-    matchesByName(prompt.name(), includePrompts, excludePrompts) &&
-      matchesRules(prompt.name(), ctx, allowRules.promptRules, disallowRules.promptRules)
-  }
+  def matchesResource(resource: McpResource, ctx: JsValue, attrs: TypedMap)(using env: Env): Boolean =
+    filters.forall(_.allowsResource(resource.name(), resource.uri(), ctx))
+
+  def matchesResourceTemplate(resourceTemplate: McpResourceTemplate, ctx: JsValue, attrs: TypedMap)(using env: Env): Boolean =
+    filters.forall(_.allowsResourceTemplate(resourceTemplate.name(), resourceTemplate.uriTemplate(), ctx))
+
+  def matchesPrompt(prompt: McpPrompt, ctx: JsValue, attrs: TypedMap)(using env: Env): Boolean =
+    filters.forall(_.allowsPrompt(prompt.name(), ctx))
 
   def listToolsBlocking(attrs: TypedMap)(using ec: ExecutionContext, env: Env): Seq[ToolSpecification] = Await.result(listTools(attrs), 10.seconds)
   def listResources(attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[McpResource]] = {
@@ -718,7 +884,7 @@ case class McpConnector(
 
   def readResource(uri: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Option[McpReadResourceResult]] = {
     val ctx = attrs.json
-    if (matchesRules(uri, ctx, allowRules.resourceRules, disallowRules.resourceRules)) {
+    if (filters.forall(_.allowsResourceUri(uri, ctx))) {
       McpClientAudit.audited[McpReadResourceResult](this, "resources/read", Json.obj("uri" -> uri), attrs)(r => Json.obj("contents" -> JsArray(r.contents().asScala.toSeq.map(McpSupport.resourceContentsToJson)))) {
         withClient(attrs)(_.readResource(uri))
       }.map(Option(_)).recover { case _ => None }
@@ -728,7 +894,7 @@ case class McpConnector(
   }
   def getPrompt(name: String, arguments: Map[String, Object], attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Option[McpGetPromptResult]] = {
     val ctx = attrs.json
-    if (matchesByName(name, includePrompts, excludePrompts) && matchesRules(name, ctx, allowRules.promptRules, disallowRules.promptRules)) {
+    if (filters.forall(_.allowsPrompt(name, ctx))) {
       val request = Json.obj("name" -> name, "arguments" -> JsArray(arguments.keys.toSeq.map(JsString.apply)))
       McpClientAudit.audited[McpGetPromptResult](this, "prompts/get", request, attrs)(r => Json.obj(
         "description" -> Option(r.description()).map(JsString.apply).getOrElse(JsNull).asValue,
@@ -745,7 +911,7 @@ case class McpConnector(
   }
   def call(name: String, args: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[String] = McpClientAudit.audited[String](this, "tools/call", Json.obj("name" -> name, "arguments" -> (Try(Json.parse(args)).getOrElse(JsString(args)): JsValue)), attrs)(res => Json.obj("result" -> res)) {
     val ctx = attrs.json
-    if (matchesByName(name, includeFunctions, excludeFunctions) && matchesRules(name, ctx, allowRules.toolRules, disallowRules.toolRules)) {
+    if (allowsTool(name, ctx)) {
       val request = ToolExecutionRequest.builder().id(UUID.randomUUID().toString()).name(name).arguments(args).build()
       val possibleNode = attrs.get(InlineFunctions.InlineMcpWfrKey).flatMap(_.get(id))
       possibleNode.foreach { tool =>
@@ -761,7 +927,7 @@ case class McpConnector(
           }
         }
       }
-      withClient(attrs)(_.executeTool(request)).map { res =>
+      executeTool(request, attrs).map { case (isError, resultText) =>
         possibleNode.foreach { tool =>
           attrs.get(InlineFunctions.InlineFunctionWfrKey).flatten.foreach { wfr =>
             wfr.attrs.get(otoroshi.next.workflow.WorkflowAdminExtension.liveUpdatesSourceKey).foreach { source =>
@@ -775,14 +941,24 @@ case class McpConnector(
             }
           }
         }
-        if (res.isError) {
-          s"an error occurred while executing request: ${res.resultText()}"
+        if (isError) {
+          s"an error occurred while executing request: $resultText"
         } else {
-          res.resultText()
+          resultText
         }
       }
     } else {
       s"you cannot call tool named: '${name}'".future
+    }
+  }
+
+  // whether the call failed, and the text of its result. The interface of the clients has no place for the caller: the
+  // meta client, that calls other connectors for it, is not called through it
+  private def executeTool(request: ToolExecutionRequest, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[(Boolean, String)] = {
+    if (enabled && transport.kind == McpConnectorTransportKind.Meta) {
+      new MetaMcpClient(this, env, ec).callTool(request.name(), request.arguments(), attrs)
+    } else {
+      withClient(attrs)(_.executeTool(request)).map(res => (res.isError, res.resultText()))
     }
   }
 
@@ -881,6 +1057,7 @@ object McpConnector {
     ) ++ (if (o.forwardClientHints) Json.obj("forward_client_hints" -> true) else Json.obj())
 
     override def reads(json: JsValue): JsResult[McpConnector] = Try {
+      McpRestrictions.warnUnreadable(s"the MCP connector '${json.select("name").asOptString.getOrElse("")}' (${json.select("id").asOptString.getOrElse("")})", json)
       McpConnector(
         location = otoroshi.models.EntityLocation.readFromKey(json),
         id = (json \ "id").as[String],
@@ -892,16 +1069,16 @@ object McpConnector {
         pool = McpConnectorPoolSettings((json \ "pool" \ "size").asOpt[Int].filter(_ >= 0).getOrElse(1)),
         transport = (json \ "transport").asOpt(using McpConnectorTransport.format).getOrElse(McpConnectorTransport()),
         strict = (json \ "strict").asOpt[Boolean].getOrElse(true),
-        includeFunctions = json.select("include_functions").asOpt[Seq[String]].getOrElse(Seq.empty),
-        excludeFunctions = json.select("exclude_functions").asOpt[Seq[String]].getOrElse(Seq.empty),
-        includeResources = json.select("include_resources").asOpt[Seq[String]].getOrElse(Seq.empty),
-        excludeResources = json.select("exclude_resources").asOpt[Seq[String]].getOrElse(Seq.empty),
-        includeResourceTemplates = json.select("include_resource_templates").asOpt[Seq[String]].getOrElse(Seq.empty),
-        excludeResourceTemplates = json.select("exclude_resource_templates").asOpt[Seq[String]].getOrElse(Seq.empty),
-        includeResourceTemplateUris = json.select("include_resource_template_uris").asOpt[Seq[String]].getOrElse(Seq.empty),
-        excludeResourceTemplateUris = json.select("exclude_resource_template_uris").asOpt[Seq[String]].getOrElse(Seq.empty),
-        includePrompts = json.select("include_prompts").asOpt[Seq[String]].getOrElse(Seq.empty),
-        excludePrompts = json.select("exclude_prompts").asOpt[Seq[String]].getOrElse(Seq.empty),
+        includeFunctions = McpRestrictions.names(json, "include_functions"),
+        excludeFunctions = McpRestrictions.names(json, "exclude_functions"),
+        includeResources = McpRestrictions.names(json, "include_resources"),
+        excludeResources = McpRestrictions.names(json, "exclude_resources"),
+        includeResourceTemplates = McpRestrictions.names(json, "include_resource_templates"),
+        excludeResourceTemplates = McpRestrictions.names(json, "exclude_resource_templates"),
+        includeResourceTemplateUris = McpRestrictions.names(json, "include_resource_template_uris"),
+        excludeResourceTemplateUris = McpRestrictions.names(json, "exclude_resource_template_uris"),
+        includePrompts = McpRestrictions.names(json, "include_prompts"),
+        excludePrompts = McpRestrictions.names(json, "exclude_prompts"),
         allowRules = json.select("allow_rules").asOpt(using McpConnectorRules.format).getOrElse(McpConnectorRules.empty),
         disallowRules = json.select("disallow_rules").asOpt(using McpConnectorRules.format).getOrElse(McpConnectorRules.empty),
         forwardAuth = json.select("forward_auth").asOpt[Boolean].getOrElse(false),
@@ -921,7 +1098,7 @@ object McpConnector {
       "mcp-connectors",
       "ai-gateway.extensions.cloud-apim.com",
       ResourceVersion("v1", true, false, true),
-      GenericResourceAccessApiWithState[McpConnector](
+      GenericResourceAccessApiWithStateAndWriteValidation[McpConnector](
         format = McpConnector.format,
         clazz = classOf[McpConnector],
         keyf = id => datastores.mcpConnectorsDatastore.key(id),
@@ -959,7 +1136,12 @@ object McpConnector {
         canBulk = true,
         stateAll = () => states.allMcpConnectors(),
         stateOne = id => states.mcpConnector(id),
-        stateUpdate = values => states.updateMcpConnectors(values)
+        stateUpdate = values => states.updateMcpConnectors(values),
+        writeValidator = (entity, body, _, _, _, _, _) => McpRestrictions.validateJson(body) match {
+          // the admin api answers with this status instead of a 500
+          case Left(error) => Json.obj("error" -> error, "http_status_code" -> 400).leftf
+          case Right(_)    => entity.rightf
+        },
       )
     )
   }

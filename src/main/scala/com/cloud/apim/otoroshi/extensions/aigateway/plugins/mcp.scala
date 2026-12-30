@@ -9,6 +9,7 @@ import com.cloud.apim.otoroshi.extensions.aigateway.ChatMessage
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{GuardrailItem, GuardrailResult, Guardrails}
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.{McpApp, McpConnector, McpConnectorRules, McpConnectorTransport, McpConnectorTransportKind, McpSupport, McpVirtualServer}
 import com.cloud.apim.otoroshi.extensions.aigateway.mcp.McpProtocol
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{McpItemFilters, McpRestrictions}
 import dev.langchain4j.agent.tool.ToolSpecification
 import dev.langchain4j.mcp.client.McpResourceContents
 import otoroshi.auth.OAuth2ModuleConfig
@@ -91,18 +92,16 @@ object McpOAuthFilterUtils {
       .recover { case _ => None }
   }
 
-  // Audience binding (RFC 8707): the token `aud` claim (string OR array) must match this MCP server's
-  // URL, mirroring the core getSession check but array-aware. Used locally until the core patch ships.
-  // TODO(otoroshi with array-aware getSession published): remove and rely on getSession validateAudience.
-  def audienceMatches(token: String, ctx: NgAccessContext)(using env: Env): Boolean = {
+  // Audience binding (RFC 8707): the token `aud` claim (string OR array) must name this MCP server.
+  def audienceMatches(token: String, config: McpProxyEndpointConfig, ctx: NgAccessContext)(using env: Env): Boolean = {
     Try {
       val parts = token.split("\\.")
-      if (parts.length < 2) false else audienceOfClaimsMatches(parts(1).decodeBase64.parseJson, ctx)
+      if (parts.length < 2) false else audienceOfClaimsMatches(parts(1).decodeBase64.parseJson, config, ctx)
     }.getOrElse(false)
   }
 
   // the same check on claims already read: the ones of a JWT, or the answer of an introspection (RFC 7662)
-  def audienceOfClaimsMatches(claims: JsValue, ctx: NgAccessContext)(using env: Env): Boolean = {
+  def audienceOfClaimsMatches(claims: JsValue, config: McpProxyEndpointConfig, ctx: NgAccessContext)(using env: Env): Boolean = {
     val audiences: Seq[String] = claims
       .select("aud")
       .asOpt[String]
@@ -111,26 +110,38 @@ object McpOAuthFilterUtils {
       .getOrElse(Seq.empty)
       .map(_.trim)
       .filter(_.nonEmpty)
-    val currentUrl             = s"${ctx.request.theProtocol}://${ctx.request.theDomain}${ctx.request.thePath}"
-    audiences.exists(aud => currentUrl.startsWith(aud))
+    val currentUrl             = s"${ctx.request.theProtocol}://${ctx.request.theHost}${ctx.request.thePath}"
+    val matches                = audiences.exists(aud => config.allowedAudiences.contains(aud) || audienceNames(aud, currentUrl))
+    if (!matches) McpRestrictions.onceAMinute(s"refused-audience:${ctx.route.id}") {
+      val received = audiences.take(5).map(_.replaceAll("\\p{Cntrl}", " ").take(200)).mkString("'", "', '", "'")
+      AiExtension.logger.warn(s"the MCP server of the route '${ctx.route.name}' (${ctx.route.id}) refuses a token made for $received: it is called on '$currentUrl'")
+    }
+    matches
   }
 
-  // the last time a route was said to ask for an audience that can not be read, to say it once a minute
-  private val unreadableAudiences = new TrieMap[String, Long]()
+  // whether an audience is the url of a request, or the one of a parent path of it: same scheme, host and port
+  def audienceNames(audience: String, url: String): Boolean = Try {
+    val (aud, current) = (Uri(audience), Uri(url))
+    val path = aud.path.toString.stripSuffix("/")
+    aud.isAbsolute && !aud.authority.host.isEmpty && aud.authority.userinfo.isEmpty && aud.rawQueryString.isEmpty && aud.fragment.isEmpty &&
+      aud.scheme.equalsIgnoreCase(current.scheme) &&
+      aud.authority.host.address.equalsIgnoreCase(current.authority.host.address) &&
+      aud.effectivePort == current.effectivePort &&
+      (current.path.toString.stripSuffix("/") == path || current.path.toString.startsWith(s"$path/"))
+  }.getOrElse(false)
 
   private def unreadableAudience(ctx: NgAccessContext)(using env: Env): NgAccess = {
-    val now = System.currentTimeMillis()
-    if (unreadableAudiences.get(ctx.route.id).forall(_ < now - 60000L)) {
-      unreadableAudiences.put(ctx.route.id, now)
-      env.adminExtensions.extension[AiExtension].foreach(_.logger.error(
-        s"the MCP server of the route '${ctx.route.name}' (${ctx.route.id}) refuses its calls: ${McpProxyEndpointConfig.UnreadableAudience}"
-      ))
-    }
+    McpRestrictions.onceAMinute(s"unreadable-audience:${ctx.route.id}")(AiExtension.logger.error(
+      s"the MCP server of the route '${ctx.route.name}' (${ctx.route.id}) refuses its calls: ${McpProxyEndpointConfig.UnreadableAudience}"
+    ))
     NgAccess.NgDenied(Results.BadRequest(Json.obj("error" -> "the audience of the tokens can not be checked with the settings of this server")))
   }
 
   def access(ctx: NgAccessContext, internalName: String)(using env: Env, ec: ExecutionContext): Future[NgAccess] = {
-    check(ctx, ctx.cachedConfig(internalName)(McpProxyEndpointConfig.format).getOrElse(McpProxyEndpointConfig.default).resolve())
+    ctx.cachedConfig(internalName)(McpProxyEndpointConfig.format).getOrElse(McpProxyEndpointConfig.default).resolve() match {
+      case None         => NgAccess.NgDenied(McpProxyEndpointConfig.NotServed).vfuture
+      case Some(config) => check(ctx, config)
+    }
   }
 
   // the check of a server served by a plugin without a step of access (the unified api)
@@ -184,7 +195,7 @@ object McpOAuthFilterUtils {
                       //   to core — add `useIntrospection = true` to OIDCAuthTokenConfig in the userinfo
                       //   branch below and reuse it (getSession then routes to introspection).
                       introspectToken(oidcModule, token).map {
-                        case Some(resp) if config.validateAudience && !audienceOfClaimsMatches(resp, ctx) => NgAccess.NgDenied(customResult)
+                        case Some(resp) if config.validateAudience && !audienceOfClaimsMatches(resp, config, ctx) => NgAccess.NgDenied(customResult)
                         case Some(resp) =>
                           ctx.attrs.put(McpGrantedScopesKey -> scopesFromClaims(resp))
                           resp.select("sub").asOpt[String].map(_.trim).filter(_.nonEmpty).map(s => s"sub:$s")
@@ -246,7 +257,7 @@ object McpOAuthFilterUtils {
                         // array on stock Otoroshi 17.11.0 (core getSession only checks a single-string aud).
                         // TODO(otoroshi with array-aware getSession published): drop the audienceMatches
                         //   check and pass `validateAudience = config.validateAudience` to getSession below.
-                        if (config.validateAudience && !audienceMatches(token, ctx)) {
+                        if (config.validateAudience && !audienceMatches(token, config, ctx)) {
                           Future.successful[Either[Result, NgAccess]](Left(customResult))
                         } else {
                           OIDCAuthToken.getSession(
@@ -884,10 +895,12 @@ case class McpProxyEndpointConfig(
   name: Option[String],
   version: Option[String],
   enforceOAuth: Boolean = false,
-  // RFC 8707 audience binding: when true, the token `aud` claim must match this MCP server's URL
-  // (the core checks `currentRequestUrl.startsWith(aud)`). Prevents token-passthrough / confused-deputy.
+  // RFC 8707 audience binding: when true, the token `aud` claim must be the URL of this MCP server, or the one of a
+  // parent path (see McpOAuthFilterUtils.audienceNames). Prevents token-passthrough / confused-deputy.
   // Defaults to false for backward compatibility; enable it for MCP-spec-compliant OAuth.
   validateAudience: Boolean = false,
+  // the other audiences taken as the one of this server, for the identity providers that give a name instead of a url
+  allowedAudiences: Seq[String] = Seq.empty,
   // Accept opaque (non-JWT) access tokens: validate them remotely (userinfo endpoint by default, or
   // RFC 7662 introspection when `useIntrospection` is set) instead of local JWT signature verification.
   // The audience is then the `aud` of the introspection; userinfo has none, so `validateAudience` needs
@@ -961,9 +974,16 @@ case class McpProxyEndpointConfig(
   // on a server enforcing OAuth2, the tools (names or patterns) anyone can call without signing in: a call without a
   // token is let through and only gets these (ChatGPT: a "mixed" app). Empty: every call needs a token, as before.
   publicTools: Seq[String] = Seq.empty,
+  // the same for the resources and the templates (by name or by uri) and for the prompts: a caller that did not sign in
+  // gets no other one, except the ones of the apps of the server bound to an open tool.
+  publicResources: Seq[String] = Seq.empty,
+  publicPrompts: Seq[String] = Seq.empty,
   // the virtual server this config was read from, set by `resolve` and never written: what is counted per server is
   // counted under it
   resolvedFrom: Option[String] = None,
+  // the rules (allow, disallow) of the virtual server and the ones of the plugin, kept apart by `overriddenBy` as an item
+  // has to pass both, and never written. Empty: the rules are `allowRules` and `disallowRules`
+  ruleSets: Seq[(McpConnectorRules, McpConnectorRules)] = Seq.empty,
 ) extends NgPluginConfig {
   def json: JsValue = McpProxyEndpointConfig.format.writes(this)
   def exposedProtocolVersion: String = protocolVersion.filter(McpProtocol.ExposableVersions.contains).getOrElse(McpProtocol.DefaultExposedVersion)
@@ -971,13 +991,15 @@ case class McpProxyEndpointConfig(
 
   // Merge this config (treated as the override/plugin side) on top of `base` (the McpVirtualServer entity).
   // Hybrid rule: a field overrides the base only when it carries a meaningful value — Option => Some wins,
-  // Seq => non-empty wins, the two enable-flags are OR'd, and allow/disallow rules are merged additively.
+  // Seq => non-empty wins, the two enable-flags are OR'd, and allow/disallow rules are added: an item has to pass the
+  // ones of both sides.
   def overriddenBy(o: McpProxyEndpointConfig): McpProxyEndpointConfig = copy(
     serverRef = None,
     name = o.name.orElse(name),
     version = o.version.orElse(version),
     enforceOAuth = enforceOAuth || o.enforceOAuth,
     validateAudience = validateAudience || o.validateAudience,
+    allowedAudiences = if (o.allowedAudiences.nonEmpty) o.allowedAudiences else allowedAudiences,
     opaqueToken = opaqueToken || o.opaqueToken,
     useIntrospection = useIntrospection || o.useIntrospection,
     toolScopes = toolScopes ++ o.toolScopes,
@@ -1002,6 +1024,7 @@ case class McpProxyEndpointConfig(
     excludePrompts = if (o.excludePrompts.nonEmpty) o.excludePrompts else excludePrompts,
     allowRules = allowRules.merge(o.allowRules),
     disallowRules = disallowRules.merge(o.disallowRules),
+    ruleSets = rulesApart ++ o.rulesApart,
     // resources are additive: override entries win, then base entries whose uri isn't overridden
     resources = o.resources ++ resources.filterNot(r => o.resources.exists(_.uri == r.uri)),
     resourceFetchAllowedHosts = if (o.resourceFetchAllowedHosts.nonEmpty) o.resourceFetchAllowedHosts else resourceFetchAllowedHosts,
@@ -1022,25 +1045,41 @@ case class McpProxyEndpointConfig(
     appBindings = if (o.appBindings.nonEmpty) o.appBindings else appBindings,
     chatgptCompat = chatgptCompat || o.chatgptCompat,
     publicTools = if (o.publicTools.nonEmpty) o.publicTools else publicTools,
+    publicResources = if (o.publicResources.nonEmpty) o.publicResources else publicResources,
+    publicPrompts = if (o.publicPrompts.nonEmpty) o.publicPrompts else publicPrompts,
   )
 
-  def hybrid: Boolean = enforceOAuth && publicTools.nonEmpty
+  def hybrid: Boolean = enforceOAuth && (publicTools.nonEmpty || publicResources.nonEmpty || publicPrompts.nonEmpty)
 
   // the audience of the tokens is asked for, and nothing says it: opaque tokens checked with the userinfo endpoint
   def audienceUnreadable: Boolean = enforceOAuth && validateAudience && opaqueToken && !useIntrospection
-  def isPublicTool(name: String): Boolean = publicTools.exists(p => p == name || Try(otoroshi.utils.RegexPool.regex(p).matches(name)).getOrElse(false))
+  private def isOpen(patterns: Seq[String], name: String): Boolean = patterns.exists(p => p == name || Try(otoroshi.utils.RegexPool.regex(p).matches(name)).getOrElse(false))
+  def isPublicTool(name: String): Boolean = isOpen(publicTools, name)
   // a caller of a hybrid server that did not sign in
   def anonymous(attrs: TypedMap): Boolean = hybrid && attrs.get(McpOAuthFilterUtils.McpUserAuthTokenKey).isEmpty
   // whether a caller can call a tool: its scopes, or, signed out of a hybrid server, the tool being open
   def toolAllowedFor(name: String, attrs: TypedMap): Boolean =
     if (anonymous(attrs)) isPublicTool(name) else toolAllowedForScopes(name, grantedScopes(attrs))
 
+  // whether a caller can reach a resource or a template (its uri template being its uri), and a prompt: all of them,
+  // or, signed out of a hybrid server, the open ones
+  def resourceAllowedFor(name: String, uri: String, attrs: TypedMap)(using env: Env): Boolean =
+    !anonymous(attrs) || isOpen(publicResources, name) || isOpen(publicResources, uri) || openAppUris.contains(uri)
+  def promptAllowedFor(name: String, attrs: TypedMap): Boolean = !anonymous(attrs) || isOpen(publicPrompts, name)
+
+  // a client needs the app a tool is bound to, to show what this tool answers
+  private def openAppUris(using env: Env): Seq[String] = {
+    val open = appBindings.filter(_.tools.exists(isPublicTool)).map(_.appRef)
+    if (open.isEmpty) Seq.empty else apps.filter(a => open.contains(a.id)).map(_.uri)
+  }
+
   // whether the api key of the caller may use a tool (see McpKeyTools): a caller without one is not restricted
   def keyAllowsTool(name: String, attrs: TypedMap): Boolean =
     attrs.get(otoroshi.plugins.Keys.ApiKeyKey).forall(key => McpKeyTools.allows(key.metadata, name))
 
   // the scopes a tool needs: its own entry, or the "*" default
-  def requiredScopes(toolName: String): Seq[String] = toolScopes.getOrElse(toolName, toolScopes.getOrElse("*", Seq.empty))
+  def requiredScopes(toolName: String): Seq[String] =
+    toolScopes.getOrElse(toolName, toolScopes.getOrElse("*", Seq.empty)).filterNot(_ == McpRestrictions.UnreadableScope)
 
   // how a tool is authenticated, the way ChatGPT reads it
   def withSecuritySchemes(tool: JsObject): JsObject = {
@@ -1093,24 +1132,41 @@ case class McpProxyEndpointConfig(
     }
   }
 
-  // When `serverRef` points to an existing McpVirtualServer, start from its config and overlay these inline
-  // overrides. Otherwise return this config unchanged (full backward compatibility for ref-less routes).
-  def resolve()(using env: Env): McpProxyEndpointConfig = {
-    serverRef.flatMap(r => env.adminExtensions.extension[AiExtension].get.states.mcpVirtualServer(r)) match {
-      case Some(server) => server.config.overriddenBy(this).copy(resolvedFrom = server.id.some)
-      case None => this
-    }
+  // When `serverRef` points to a McpVirtualServer, start from its config and overlay these inline overrides. None when
+  // this server does not exist or is disabled: nothing is served then. Without a ref, this config is the one served.
+  def resolve()(using env: Env): Option[McpProxyEndpointConfig] = serverRef match {
+    case None      => Some(this)
+    case Some(ref) => McpProxyEndpointConfig.enabledServer(ref).map(server => server.config.overriddenBy(this).copy(resolvedFrom = server.id.some))
   }
-  private def matchesByName(name: String, include: Seq[String], exclude: Seq[String]): Boolean = {
-    if (include.isEmpty && exclude.isEmpty) {
-      true
-    } else {
-      val canpass = if (include.isEmpty) true else include.exists(p => otoroshi.utils.RegexPool.regex(p).matches(name))
-      val excluded = if (exclude.isEmpty) false else exclude.exists(p => otoroshi.utils.RegexPool.regex(p).matches(name))
-      canpass && !excluded
-    }
-  }
-  def matchesFunction(name: String): Boolean = matchesByName(name, includeFunctions, excludeFunctions)
+  // whether the server a config was resolved from can still be served, for the connections that stay open
+  def stillServed(using env: Env): Boolean = resolvedFrom.forall(id => McpProxyEndpointConfig.enabledServer(id).isDefined)
+
+  private def rulesApart: Seq[(McpConnectorRules, McpConnectorRules)] =
+    if (ruleSets.nonEmpty) ruleSets else Seq((allowRules, disallowRules)).filterNot(_ == (McpConnectorRules.empty, McpConnectorRules.empty))
+
+  // what this server lets through: its lists of names, and each of its sets of rules. An item has to pass all of them,
+  // on top of the filters of the connector it comes from
+  lazy val filters: Seq[McpItemFilters] = McpItemFilters(
+    includeFunctions = includeFunctions,
+    excludeFunctions = excludeFunctions,
+    includeResources = includeResources,
+    excludeResources = excludeResources,
+    includeResourceTemplates = includeResourceTemplates,
+    excludeResourceTemplates = excludeResourceTemplates,
+    includeResourceTemplateUris = includeResourceTemplateUris,
+    excludeResourceTemplateUris = excludeResourceTemplateUris,
+    includePrompts = includePrompts,
+    excludePrompts = excludePrompts,
+  ) +: rulesApart.map { case (allow, disallow) => McpItemFilters(allowRules = allow, disallowRules = disallow) }
+
+  def applyFiltersTo(connector: McpConnector): McpConnector = connector.copy(restrictedBy = connector.restrictedBy ++ filters)
+
+  // the functions, the resources and the prompts of the server itself pass its filters as the ones of its connectors do.
+  // `ctx` is the json of the request, what the rules look at
+  def exposesFunction(name: String, ctx: => JsValue)(using env: Env): Boolean = filters.forall(_.allowsTool(name, ctx))
+  def exposesResource(name: String, uri: String, ctx: => JsValue)(using env: Env): Boolean = filters.forall(_.allowsResource(name, uri, ctx))
+  def exposesPrompt(name: String, ctx: => JsValue)(using env: Env): Boolean = filters.forall(_.allowsPrompt(name, ctx))
+
   // scope→tool authorization: the tool's required scopes (its own entry, or the "*" default) must all be
   // present in the caller's granted scopes. No entry (and no "*") => the tool is open.
   // the scopes `toolScopes` are checked against: the ones of the OAuth token of the caller, else the ones its api key
@@ -1125,38 +1181,19 @@ case class McpProxyEndpointConfig(
 
   def toolAllowedForScopes(toolName: String, granted: Set[String]): Boolean = {
     val required = toolScopes.getOrElse(toolName, toolScopes.getOrElse("*", Seq.empty))
-    required.forall(granted.contains)
+    required.forall(s => s != McpRestrictions.UnreadableScope && granted.contains(s))
   }
-  def matchesResource(name: String): Boolean = matchesByName(name, includeResources, excludeResources)
-  def matchesResourceTemplate(name: String, uri: String): Boolean = {
-    matchesByName(name, includeResourceTemplates, excludeResourceTemplates) &&
-      matchesByName(uri, includeResourceTemplateUris, excludeResourceTemplateUris)
-  }
-  def matchesPrompt(name: String): Boolean = matchesByName(name, includePrompts, excludePrompts)
-  def applyFiltersTo(connector: McpConnector): McpConnector = connector.copy(
-    includeFunctions = (connector.includeFunctions ++ includeFunctions).distinct,
-    excludeFunctions = (connector.excludeFunctions ++ excludeFunctions).distinct,
-    includeResources = (connector.includeResources ++ includeResources).distinct,
-    excludeResources = (connector.excludeResources ++ excludeResources).distinct,
-    includeResourceTemplates = (connector.includeResourceTemplates ++ includeResourceTemplates).distinct,
-    excludeResourceTemplates = (connector.excludeResourceTemplates ++ excludeResourceTemplates).distinct,
-    includeResourceTemplateUris = (connector.includeResourceTemplateUris ++ includeResourceTemplateUris).distinct,
-    excludeResourceTemplateUris = (connector.excludeResourceTemplateUris ++ excludeResourceTemplateUris).distinct,
-    includePrompts = (connector.includePrompts ++ includePrompts).distinct,
-    excludePrompts = (connector.excludePrompts ++ excludePrompts).distinct,
-    allowRules = connector.allowRules.merge(allowRules),
-    disallowRules = connector.disallowRules.merge(disallowRules),
-  )
 
   /**
    * Build the `capabilities` block advertised in the MCP `initialize` response based on
    * what's actually configured. Probes the referenced connectors and includes each
    * capability only when at least one connector exposes something in it. Local workflow
-   * functions (`functionRefs`) count as tools.
+   * functions (`functionRefs`) count as tools. The resources and the prompts are the ones the caller can list.
    */
   def computeCapabilities(attrs: TypedMap, includeLogging: Boolean)(using env: Env, ec: ExecutionContext): Future[JsObject] = {
     val ext = env.adminExtensions.extension[AiExtension].get
-    val hasLocalFunctions = functionRefs.flatMap(r => ext.states.toolFunction(r)).nonEmpty
+    lazy val ctx = attrs.json
+    val hasLocalFunctions = functionRefs.flatMap(r => ext.states.toolFunction(r)).exists(f => exposesFunction(f.name, ctx))
     val connectors = mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(applyFiltersTo)
 
     def anyNonEmpty[T](probe: McpConnector => Future[Seq[T]]): Future[Boolean] =
@@ -1165,9 +1202,9 @@ case class McpProxyEndpointConfig(
         .map(_.exists(_.nonEmpty))
 
     val toolsF     = if (connectors.isEmpty) Future.successful(false) else anyNonEmpty(_.listTools(attrs))
-    val resourcesF = if (connectors.isEmpty) Future.successful(false) else anyNonEmpty(_.listResources(attrs))
-    val templatesF = if (connectors.isEmpty) Future.successful(false) else anyNonEmpty(_.listResourceTemplates(attrs))
-    val promptsF   = if (connectors.isEmpty) Future.successful(false) else anyNonEmpty(_.listPrompts(attrs))
+    val resourcesF = McpProxyLogic.resourcesList(this, attrs).map(_.nonEmpty)
+    val templatesF = McpProxyLogic.templatesList(this, attrs).map(_.nonEmpty)
+    val promptsF   = McpProxyLogic.promptsList(this, attrs).map(_.nonEmpty)
 
     for {
       hasTools     <- toolsF
@@ -1177,9 +1214,9 @@ case class McpProxyEndpointConfig(
     } yield {
       var caps: JsObject = Json.obj()
       if (hasLocalFunctions || hasTools) caps = caps ++ Json.obj("tools" -> Json.obj())
-      val hasApps = apps.nonEmpty
-      if (hasResources || hasTemplates || resources.nonEmpty || hasApps) caps = caps ++ Json.obj("resources" -> Json.obj())
-      if (hasPrompts || prompts.nonEmpty) caps = caps ++ Json.obj("prompts" -> Json.obj())
+      val hasApps = apps.exists(a => resourceAllowedFor(a.name, a.uri, attrs))
+      if (hasResources || hasTemplates) caps = caps ++ Json.obj("resources" -> Json.obj())
+      if (hasPrompts) caps = caps ++ Json.obj("prompts" -> Json.obj())
       if (includeLogging)                caps = caps ++ Json.obj("logging" -> Json.obj())
       // the MCP Apps extension, only when the server serves an app
       if (hasApps) caps = caps ++ Json.obj("extensions" -> Json.obj(McpApp.ExtensionId -> Json.obj("mimeTypes" -> Json.arr(McpApp.MimeType))))
@@ -1192,6 +1229,15 @@ object McpProxyEndpointConfig {
   // said by the logs and at the save of a server (see `audienceUnreadable`)
   val UnreadableAudience = "'validate_audience' needs 'use_introspection' when 'opaque_token' is on: the userinfo endpoint does not tell the audience of a token"
 
+  // the answer of a route whose virtual server does not exist or is disabled
+  val NotServed: Result = Results.NotFound(Json.obj(
+    "error" -> "not_found",
+    "error_details" -> "no MCP virtual server is exposed on this route"
+  ))
+
+  def enabledServer(id: String)(using env: Env): Option[McpVirtualServer] =
+    env.adminExtensions.extension[AiExtension].flatMap(_.states.mcpVirtualServer(id)).filter(_.enabled)
+
   val configFlow: Seq[String] = Seq(
     "server_ref",
     "name", "version",
@@ -1201,6 +1247,7 @@ object McpProxyEndpointConfig {
     "expose_as_meta", "meta_semantic_search",
     "enforce_oauth",
     "validate_audience",
+    "allowed_audiences",
     "opaque_token",
     "use_introspection",
     "tool_scopes",
@@ -1261,6 +1308,11 @@ object McpProxyEndpointConfig {
     "validate_audience" -> Json.obj(
       "type" -> "bool",
       "label" -> "Validate token audience (RFC 8707). With opaque tokens, needs the introspection"
+    ),
+    "allowed_audiences" -> Json.obj(
+      "type" -> "string",
+      "array" -> true,
+      "label" -> "Other audiences accepted, besides the URL of the server"
     ),
     "opaque_token" -> Json.obj(
       "type" -> "bool",
@@ -1504,8 +1556,12 @@ object McpProxyEndpointConfig {
       Option.when(o.appBindings.nonEmpty)("app_bindings" -> JsArray(o.appBindings.map(_.json))),
       Option.when(o.chatgptCompat)("chatgpt_compat" -> JsBoolean(true)),
       Option.when(o.publicTools.nonEmpty)("public_tools" -> JsArray(o.publicTools.map(JsString.apply))),
+      Option.when(o.publicResources.nonEmpty)("public_resources" -> JsArray(o.publicResources.map(JsString.apply))),
+      Option.when(o.publicPrompts.nonEmpty)("public_prompts" -> JsArray(o.publicPrompts.map(JsString.apply))),
+      Option.when(o.allowedAudiences.nonEmpty)("allowed_audiences" -> JsArray(o.allowedAudiences.map(JsString.apply))),
     ).flatten)
     override def reads(json: JsValue): JsResult[McpProxyEndpointConfig] = Try {
+      McpRestrictions.warnUnreadable(json.select("name").asOptString.orElse(json.select("server_ref").asOptString).map(n => s"the MCP server '$n'").getOrElse("an MCP server set in a plugin"), json)
       val singleRef = json.select("ref").asOpt[String].map(r => Seq(r)).getOrElse(Seq.empty)
       val refs = json.select("refs").asOpt[Seq[String]].getOrElse(Seq.empty)
       val allRefs = refs ++ singleRef
@@ -1517,11 +1573,9 @@ object McpProxyEndpointConfig {
         validateAudience = json.select("validate_audience").asOptBoolean.getOrElse(false),
         opaqueToken = json.select("opaque_token").asOptBoolean.getOrElse(false),
         useIntrospection = json.select("use_introspection").asOptBoolean.getOrElse(false),
-        toolScopes = json.select("tool_scopes").asOpt[Map[String, Seq[String]]].orElse(
-          json.select("tool_scopes").asOpt[Map[String, String]].map(_.view.mapValues(_.split(",").map(_.trim).toSeq).toMap),
-        ).getOrElse(Map.empty),
+        toolScopes = McpRestrictions.toolScopes(json),
         toolCacheTtls = json.select("tool_cache_ttls").asOpt[Map[String, Long]].getOrElse(Map.empty),
-        toolRateLimits = json.select("tool_rate_limits").asOpt[Map[String, Long]].getOrElse(Map.empty),
+        toolRateLimits = McpRestrictions.toolRateLimits(json),
         authModuleRef = json.select("auth_module_ref").asOptString,
         authPrmUrl = json.select("auth_prm_url").asOptString,
         functionRefs = allRefs,
@@ -1529,16 +1583,16 @@ object McpProxyEndpointConfig {
         exposeAsMeta = json.select("expose_as_meta").asOptBoolean.getOrElse(false),
         metaSemanticSearch = json.select("meta_semantic_search").asOptBoolean.getOrElse(false),
         emitAuditEvents = json.select("emit_audit_events").asOptBoolean.getOrElse(false),
-        includeFunctions = json.select("include_functions").asOpt[Seq[String]].getOrElse(Seq.empty),
-        excludeFunctions = json.select("exclude_functions").asOpt[Seq[String]].getOrElse(Seq.empty),
-        includeResources = json.select("include_resources").asOpt[Seq[String]].getOrElse(Seq.empty),
-        excludeResources = json.select("exclude_resources").asOpt[Seq[String]].getOrElse(Seq.empty),
-        includeResourceTemplates = json.select("include_resource_templates").asOpt[Seq[String]].getOrElse(Seq.empty),
-        excludeResourceTemplates = json.select("exclude_resource_templates").asOpt[Seq[String]].getOrElse(Seq.empty),
-        includeResourceTemplateUris = json.select("include_resource_template_uris").asOpt[Seq[String]].getOrElse(Seq.empty),
-        excludeResourceTemplateUris = json.select("exclude_resource_template_uris").asOpt[Seq[String]].getOrElse(Seq.empty),
-        includePrompts = json.select("include_prompts").asOpt[Seq[String]].getOrElse(Seq.empty),
-        excludePrompts = json.select("exclude_prompts").asOpt[Seq[String]].getOrElse(Seq.empty),
+        includeFunctions = McpRestrictions.names(json, "include_functions"),
+        excludeFunctions = McpRestrictions.names(json, "exclude_functions"),
+        includeResources = McpRestrictions.names(json, "include_resources"),
+        excludeResources = McpRestrictions.names(json, "exclude_resources"),
+        includeResourceTemplates = McpRestrictions.names(json, "include_resource_templates"),
+        excludeResourceTemplates = McpRestrictions.names(json, "exclude_resource_templates"),
+        includeResourceTemplateUris = McpRestrictions.names(json, "include_resource_template_uris"),
+        excludeResourceTemplateUris = McpRestrictions.names(json, "exclude_resource_template_uris"),
+        includePrompts = McpRestrictions.names(json, "include_prompts"),
+        excludePrompts = McpRestrictions.names(json, "exclude_prompts"),
         allowRules = json.select("allow_rules").asOpt(using McpConnectorRules.format).getOrElse(McpConnectorRules.empty),
         disallowRules = json.select("disallow_rules").asOpt(using McpConnectorRules.format).getOrElse(McpConnectorRules.empty),
         resources = json.select("resources").asOpt[Seq[JsValue]].getOrElse(Seq.empty).flatMap(v => McpStaticResource.format.reads(v).asOpt),
@@ -1559,6 +1613,9 @@ object McpProxyEndpointConfig {
         appBindings = json.select("app_bindings").asOpt[Seq[JsValue]].getOrElse(Seq.empty).flatMap(v => McpAppBinding.format.reads(v).asOpt),
         chatgptCompat = json.select("chatgpt_compat").asOptBoolean.getOrElse(false),
         publicTools = json.select("public_tools").asOpt[Seq[String]].getOrElse(Seq.empty).map(_.trim).filter(_.nonEmpty),
+        publicResources = json.select("public_resources").asOpt[Seq[String]].getOrElse(Seq.empty).map(_.trim).filter(_.nonEmpty),
+        publicPrompts = json.select("public_prompts").asOpt[Seq[String]].getOrElse(Seq.empty).map(_.trim).filter(_.nonEmpty),
+        allowedAudiences = json.select("allowed_audiences").asOpt[Seq[String]].getOrElse(Seq.empty).map(_.trim).filter(_.nonEmpty),
       )
     } match {
       case Failure(exception) => JsError(exception.getMessage)
@@ -1578,11 +1635,22 @@ object McpAuditHelper {
   }
   def recorded(attrs: TypedMap): JsValue = attrs.get(responseKey).getOrElse(JsNull)
 
+  // the methods that have metrics of their own: a method is written by the caller, the others are counted together
+  private val MeteredMethods = Set(
+    "initialize", "ping", "shutdown", "exit", "cancelled",
+    "tools/list", "tools/call",
+    "resources/list", "resources/read", "resources/templates/list",
+    "prompts/list", "prompts/get",
+    "server/discover", "subscriptions/listen",
+    "notifications/initialized", "notifications/cancelled", "notifications/progress", "notifications/roots/list_changed",
+  )
+  def metricNameOf(method: String): String = if (MeteredMethods.contains(method)) method.replace('/', '.') else "other"
+
   // Real-time metrics for the MCP server/exposition side (always on when env metrics are enabled,
   // independent of the opt-in `emit_audit_events`). Flat metric names with the method encoded in the name.
   def markMetrics(method: String, durationMs: Long, isError: Boolean)(using env: Env): Unit = {
     if (!env.metricsEnabled) return
-    val m = method.replace('/', '.')
+    val m = metricNameOf(method)
     env.metrics.counterInc("mcp.server.calls")
     env.metrics.counterInc(s"mcp.server.$m.calls")
     if (isError) {
@@ -1993,7 +2061,8 @@ object McpProxyLogic {
 
   def toolsList(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsValue]] = {
     val ext = env.adminExtensions.extension[AiExtension].get
-    val functions = config.functionRefs.flatMap(r => ext.states.toolFunction(r))
+    lazy val ctx = attrs.json
+    val functions = config.functionRefs.flatMap(r => ext.states.toolFunction(r)).filter(f => config.exposesFunction(f.name, ctx))
     val mcpConnectors = toolConnectors(config)
     val localThunks: Seq[JsValue] = functions.map { wf =>
       val required: JsArray = wf.required.map(v => JsArray(v.map(_.json))).getOrElse(JsArray(wf.parameters.value.keySet.toSeq.map(_.json)))
@@ -2094,7 +2163,8 @@ object McpProxyLogic {
   // Per-tool, per-consumer fixed-window (60s) rate limit of a server, backed by the shared datastore (cluster-wide).
   private def rateLimitAllows(config: McpProxyEndpointConfig, name: String, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Boolean] = {
     val limit = config.toolRateLimits.get(name).orElse(config.toolRateLimits.get("*")).getOrElse(0L)
-    if (limit <= 0L) Future.successful(true)
+    if (limit == McpRestrictions.UnreadableLimit) Future.successful(false)
+    else if (limit <= 0L) Future.successful(true)
     else {
       val window = System.currentTimeMillis() / 60000L
       val key = s"${env.storageRoot}:llmext:mcp:rl:${rateLimitIdent(config)}:${consumerKey(attrs)}:$name:$window"
@@ -2121,12 +2191,20 @@ object McpProxyLogic {
         }
       env.datastores.rawDataStore.get(key).flatMap {
         case Some(bs) => Try(Json.parse(bs.utf8String).as[JsObject]).toOption match {
-          case Some(jo) => Future.successful(Right(jo))
+          case Some(jo) => rulesAllowCached(config, name, attrs).map(allowed => if (allowed) Right(jo) else Left(name))
           case None     => computeAndStore()
         }
         case None     => computeAndStore()
       }
     }
+  }
+
+  // The cache is shared by the callers, and a rule can refuse a tool to some of them: with rules, a cached result is only
+  // given to a caller the tool is listed to
+  private def rulesAllowCached(config: McpProxyEndpointConfig, name: String, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Boolean] = {
+    val ruled = (config.filters ++ toolConnectors(config).flatMap(_.filters)).exists(_.hasToolRules)
+    if (!ruled) Future.successful(true)
+    else toolsList(config, attrs).map(_.exists(t => (t \ "name").asOpt[String].contains(name)))
   }
 
   // Text content of a tool result payload (the main prompt-injection vector seen by the LLM).
@@ -2234,7 +2312,8 @@ object McpProxyLogic {
 
   private def callToolInternal(config: McpProxyEndpointConfig, name: String, arguments: JsObject, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Either[String, JsObject]] = {
     val ext = env.adminExtensions.extension[AiExtension].get
-    val functions = config.functionRefs.flatMap(r => ext.states.toolFunction(r))
+    lazy val ctx = attrs.json
+    val functions = config.functionRefs.flatMap(r => ext.states.toolFunction(r)).filter(f => config.exposesFunction(f.name, ctx))
     val functionsMap = functions.map(f => (f.name, f)).toMap
     functionsMap.get(name) match {
       case Some(function) if config.structuredResults => function.callDetailed(arguments.stringify, attrs).map(res => Right(structuredPayload(res)))
@@ -2255,11 +2334,22 @@ object McpProxyLogic {
     }
   }
 
+  // The connectors asked for their resources and their templates, and for their prompts: none for a caller that did not
+  // sign in when the server opens none of them
+  private def resourceConnectors(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env): Seq[McpConnector] =
+    if (config.anonymous(attrs) && config.publicResources.isEmpty) Seq.empty else itemConnectors(config)
+  private def promptConnectors(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env): Seq[McpConnector] =
+    if (config.anonymous(attrs) && config.publicPrompts.isEmpty) Seq.empty else itemConnectors(config)
+  private def itemConnectors(config: McpProxyEndpointConfig)(using env: Env): Seq[McpConnector] = {
+    val ext = env.adminExtensions.extension[AiExtension].get
+    config.mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(config.applyFiltersTo)
+  }
+
   // Full "resources" array: this server's managed (static) resources + every connector's resources.
   def resourcesList(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsValue]] = {
-    val ext = env.adminExtensions.extension[AiExtension].get
-    val mcpConnectors = config.mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(config.applyFiltersTo)
-    val staticJson: Seq[JsValue] = config.resources.filter(r => config.matchesResource(r.name)).map(_.listJson)
+    lazy val ctx = attrs.json
+    val mcpConnectors = resourceConnectors(config, attrs)
+    val staticJson: Seq[JsValue] = config.resources.filter(r => config.exposesResource(r.name, r.uri, ctx) && config.resourceAllowedFor(r.name, r.uri, attrs)).map(_.listJson)
     // recover per connector: a connector that doesn't support resources/list (-32601) must not break the aggregate
     Future.sequence(mcpConnectors.map { c =>
       if (config.resourcesPassthrough && c.isRawHttpTransport) c.rawListResources(attrs).recover { case _ => Nil }
@@ -2271,28 +2361,32 @@ object McpProxyLogic {
       val apps = config.apps.filterNot(a => own.contains(a.uri))
       val taken = own ++ apps.map(_.uri)
       val seen = scala.collection.mutable.Set.empty[String]
-      val fromConnectors = perConnector.flatten.filter(r => (r \ "uri").asOpt[String].forall(u => !taken.contains(u) && seen.add(u)))
+      val fromConnectors = perConnector.flatten
+        .filter(r => config.resourceAllowedFor((r \ "name").asOpt[String].getOrElse(""), (r \ "uri").asOpt[String].getOrElse(""), attrs))
+        .filter(r => (r \ "uri").asOpt[String].forall(u => !taken.contains(u) && seen.add(u)))
       (staticJson ++ fromConnectors).map {
         case o: JsObject => config.overlays.applyResource(o)
         case other => other
-      } ++ apps.map(_.listJson)
+      } ++ apps.filter(a => config.resourceAllowedFor(a.name, a.uri, attrs)).map(_.listJson)
     }
   }
 
   // Reads a resource by uri. Managed (static) resources take precedence; otherwise it falls back to the
-  // upstream connectors. Returns the `contents` array (empty when nothing matches).
+  // upstream connectors. Returns the `contents` array (empty when nothing matches, or when the caller can not list it).
   def readResource(config: McpProxyEndpointConfig, uri: String, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsObject]] = {
+    lazy val ctx = attrs.json
     config.resources.find(_.uri == uri) match {
-      case Some(res) => res.read(attrs, config.resourceFetchAllowedHosts, config.emitAuditEvents).map(Seq(_))
+      case Some(res) if config.exposesResource(res.name, res.uri, ctx) && config.resourceAllowedFor(res.name, res.uri, attrs) =>
+        res.read(attrs, config.resourceFetchAllowedHosts, config.emitAuditEvents).map(Seq(_))
+      case Some(_) => Future.successful(Seq.empty)
       case None if config.appBindings.nonEmpty && config.apps.exists(_.uri == uri) =>
-        Future.successful(config.apps.find(_.uri == uri).map(_.contentsJson).toSeq)
+        Future.successful(config.apps.find(_.uri == uri).filter(a => config.resourceAllowedFor(a.name, a.uri, attrs)).map(_.contentsJson).toSeq)
       case None =>
-        val ext = env.adminExtensions.extension[AiExtension].get
-        val mcpConnectors = config.mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(config.applyFiltersTo)
-        if (config.resourcesPassthrough) readResourcePassthrough(mcpConnectors, uri, attrs)
+        val mcpConnectors = resourceConnectors(config, attrs)
+        if (config.resourcesPassthrough) readResourcePassthrough(config, mcpConnectors, uri, attrs)
         else Future.sequence(mcpConnectors.map(c => c.listResources(attrs).recover { case _ => Nil }.map(resources => (c, resources)))).flatMap { connectorsWithResources =>
           val matchingConnectors = connectorsWithResources.collect {
-            case (connector, resources) if resources.exists(_.uri() == uri) => connector
+            case (connector, resources) if resources.exists(r => r.uri() == uri && config.resourceAllowedFor(r.name(), uri, attrs)) => connector
           }
           Future.sequence(matchingConnectors.map(_.readResource(uri, attrs))).map { results =>
             results.flatten.headOption.map(_.contents().asScala.toSeq.map(McpSupport.resourceContentsToJson)).getOrElse(Seq.empty)
@@ -2303,19 +2397,19 @@ object McpProxyLogic {
 
   // `resources/read` with `resourcesPassthrough`: the http connectors answer as their server does (with the `_meta`
   // of the contents), the others through langchain4j, as before. The first connector listing the uri answers.
-  private def readResourcePassthrough(connectors: Seq[McpConnector], uri: String, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsObject]] = {
+  private def readResourcePassthrough(config: McpProxyEndpointConfig, connectors: Seq[McpConnector], uri: String, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsObject]] = {
     connectors.foldLeft(Future.successful(Option.empty[Seq[JsObject]])) { (acc, c) =>
       acc.flatMap {
         case found @ Some(_) => Future.successful(found)
         case None =>
           if (c.isRawHttpTransport) {
             c.rawListResources(attrs).recover { case _ => Nil }.flatMap { resources =>
-              if (resources.exists(r => (r \ "uri").asOpt[String].contains(uri))) c.rawReadResource(uri, attrs)
+              if (resources.exists(r => (r \ "uri").asOpt[String].contains(uri) && config.resourceAllowedFor((r \ "name").asOpt[String].getOrElse(""), uri, attrs))) c.rawReadResource(uri, attrs)
               else Future.successful(None)
             }
           } else {
             c.listResources(attrs).recover { case _ => Nil }.flatMap { resources =>
-              if (resources.exists(_.uri() == uri)) c.readResource(uri, attrs).map(_.map(_.contents().asScala.toSeq.map(McpSupport.resourceContentsToJson)))
+              if (resources.exists(r => r.uri() == uri && config.resourceAllowedFor(r.name(), uri, attrs))) c.readResource(uri, attrs).map(_.map(_.contents().asScala.toSeq.map(McpSupport.resourceContentsToJson)))
               else Future.successful(None)
             }
           }
@@ -2325,35 +2419,37 @@ object McpProxyLogic {
 
   // Full "resourceTemplates" array: every connector's resource templates (no managed templates), overlaid.
   def templatesList(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsValue]] = {
-    val ext = env.adminExtensions.extension[AiExtension].get
-    val mcpConnectors = config.mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(config.applyFiltersTo)
+    val mcpConnectors = resourceConnectors(config, attrs)
     // recover per connector: a connector that doesn't support resources/templates/list (-32601) must not break the aggregate
     Future.sequence(mcpConnectors.map { c =>
       if (config.resourcesPassthrough && c.isRawHttpTransport) c.rawListResourceTemplates(attrs).recover { case _ => Nil }
       else c.listResourceTemplates(attrs).recover { case _ => Nil }.map(_.map(McpSupport.resourceTemplateToJson))
-    }).map(perConnector => perConnector.flatten.map(config.overlays.applyResourceTemplate).map(_.asInstanceOf[JsValue]))
+    }).map(perConnector => perConnector.flatten
+      .filter(t => config.resourceAllowedFor((t \ "name").asOpt[String].getOrElse(""), (t \ "uriTemplate").asOpt[String].getOrElse(""), attrs))
+      .map(config.overlays.applyResourceTemplate).map(_.asInstanceOf[JsValue]))
   }
 
   // Full "prompts" array: this server's managed (static) prompts + every connector's prompts.
   def promptsList(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsValue]] = {
-    val ext = env.adminExtensions.extension[AiExtension].get
-    val mcpConnectors = config.mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(config.applyFiltersTo)
-    val staticJson: Seq[JsValue] = config.prompts.filter(p => config.matchesPrompt(p.name) && p.available).map(_.listJson)
+    lazy val ctx = attrs.json
+    val mcpConnectors = promptConnectors(config, attrs)
+    val staticJson: Seq[JsValue] = config.prompts.filter(p => config.exposesPrompt(p.name, ctx) && config.promptAllowedFor(p.name, attrs) && p.available).map(_.listJson)
     // recover per connector: a connector that doesn't support prompts/list (-32601) must not break the aggregate
-    Future.sequence(mcpConnectors.map(c => c.listPrompts(attrs).recover { case _ => Nil })).map(perConnector => (staticJson ++ perConnector.flatten.map(McpSupport.promptToJson)).map {
+    Future.sequence(mcpConnectors.map(c => c.listPrompts(attrs).recover { case _ => Nil })).map(perConnector => (staticJson ++ perConnector.flatten.filter(p => config.promptAllowedFor(p.name(), attrs)).map(McpSupport.promptToJson)).map {
       case o: JsObject => config.overlays.applyPrompt(o)
       case other => other
     })
   }
 
   // Resolves a prompts/get. Managed (static) prompts take precedence; otherwise it falls back to the upstream
-  // connectors. Returns the `{ description, messages }` payload.
+  // connectors. Returns the `{ description, messages }` payload (empty when the caller can not list the prompt).
   def getPrompt(config: McpProxyEndpointConfig, name: String, arguments: Map[String, Object], attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[JsObject] = {
+    lazy val ctx = attrs.json
     config.prompts.find(p => p.name == name && p.available) match {
-      case Some(prompt) => Future.successful(prompt.getJson(arguments.view.mapValues(_.toString).toMap, attrs))
-      case None =>
-        val ext = env.adminExtensions.extension[AiExtension].get
-        val mcpConnectors = config.mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(config.applyFiltersTo)
+      case Some(prompt) if config.exposesPrompt(name, ctx) && config.promptAllowedFor(name, attrs) =>
+        Future.successful(prompt.getJson(arguments.view.mapValues(_.toString).toMap, attrs))
+      case own =>
+        val mcpConnectors = if (own.isDefined || !config.promptAllowedFor(name, attrs)) Seq.empty else promptConnectors(config, attrs)
         Future.sequence(mcpConnectors.map(c => c.listPrompts(attrs).recover { case _ => Nil }.map(prompts => (c, prompts)))).flatMap { connectorsWithPrompts =>
           val matchingConnectors = connectorsWithPrompts.collect {
             case (connector, prompts) if prompts.exists(_.name() == name) => connector
@@ -2564,7 +2660,13 @@ class McpSseEndpoint extends NgBackendCall with NgAccessValidator {
   }
 
   override def callBackend(ctx: NgbBackendCallContext, delegates: () => Future[Either[NgProxyEngineError, BackendCallResponse]])(using env: Env, ec: ExecutionContext, mat: Materializer): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
-    val config = ctx.cachedConfig(internalName)(McpProxyEndpointConfig.format).getOrElse(McpProxyEndpointConfig.default).resolve()
+    ctx.cachedConfig(internalName)(McpProxyEndpointConfig.format).getOrElse(McpProxyEndpointConfig.default).resolve() match {
+      case None         => NgProxyEngineError.NgResultProxyEngineError(McpProxyEndpointConfig.NotServed).leftf
+      case Some(config) => serve(ctx, config)
+    }
+  }
+
+  private def serve(ctx: NgbBackendCallContext, config: McpProxyEndpointConfig)(using env: Env, ec: ExecutionContext, mat: Materializer): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
     if (ctx.request.method.toLowerCase() == "get") {
       val sessionId = if (env.isDev) ctx.request.queryParam("sessionId").getOrElse(IdGenerator.token(16)) else IdGenerator.token(16)
       val session = SseSession(sessionId)
@@ -2707,9 +2809,12 @@ class McpWebsocketEndpoint extends NgWebsocketBackendPlugin with NgAccessValidat
   }
 
   override def callBackend(ctx: NgWebsocketPluginContext)(using env: Env, ec: ExecutionContext): Flow[Message, Message, ?] = {
-    val config = ctx.cachedConfig(internalName)(McpProxyEndpointConfig.format).getOrElse(McpProxyEndpointConfig.default).resolve()
-    ActorFlow
-      .actorRef(out => McpActor.props(out, config, env, ctx.attrs))(using env.otoroshiActorSystem, env.otoroshiMaterializer)
+    ctx.cachedConfig(internalName)(McpProxyEndpointConfig.format).getOrElse(McpProxyEndpointConfig.default).resolve() match {
+      // refused by `access` already
+      case None         => Flow.fromSinkAndSourceCoupled(Sink.ignore, Source.empty[Message])
+      case Some(config) => ActorFlow
+        .actorRef(out => McpActor.props(out, config, env, ctx.attrs))(using env.otoroshiActorSystem, env.otoroshiMaterializer)
+    }
   }
 }
 
@@ -2834,7 +2939,9 @@ class McpActor(out: ActorRef, config: McpProxyEndpointConfig, env: Env, attrs: T
 
   def handle(data: String): Unit = {
     // println(s"handle ws raw message: ${data}")
-    Try(data.parseJson) match {
+    // a server that is disabled, or deleted, closes the connections opened before
+    if (!config.stillServed(using env)) self ! PoisonPill
+    else Try(data.parseJson) match {
       case Failure(_) => send(jsonRpcError(0, 400, "error while parsing json-rpc payload", Json.obj()))
       case Success(json) => {
         val id = json.select("id").asOpt[Long].getOrElse(0L)
@@ -2931,8 +3038,10 @@ class McpRespEndpoint extends NgBackendCall with NgAccessValidator {
   }
 
   override def callBackend(ctx: NgbBackendCallContext, delegates: () => Future[Either[NgProxyEngineError, BackendCallResponse]])(using env: Env, ec: ExecutionContext, mat: Materializer): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
-    val config = ctx.cachedConfig(internalName)(McpProxyEndpointConfig.format).getOrElse(McpProxyEndpointConfig.default).resolve()
-    McpStreamableHttpServer.handle(ctx, McpProxyEndpointBackend(config))
+    ctx.cachedConfig(internalName)(McpProxyEndpointConfig.format).getOrElse(McpProxyEndpointConfig.default).resolve() match {
+      case None         => NgProxyEngineError.NgResultProxyEngineError(McpProxyEndpointConfig.NotServed).leftf
+      case Some(config) => McpStreamableHttpServer.handle(ctx, McpProxyEndpointBackend(config))
+    }
   }
 }
 

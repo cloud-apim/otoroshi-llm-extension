@@ -266,8 +266,7 @@ class OpenAiCompatApi extends NgBackendCall {
   private def mcpServerConfig(config: OpenAiCompatApiConfig)(using env: Env): Option[McpProxyEndpointConfig] = {
     for {
       ref    <- config.mcpServerRef
-      ext    <- env.adminExtensions.extension[AiExtension]
-      server <- ext.states.mcpVirtualServer(ref) if server.enabled
+      server <- McpProxyEndpointConfig.enabledServer(ref)
     } yield server.config.copy(resolvedFrom = server.id.some)
   }
 
@@ -288,10 +287,7 @@ class OpenAiCompatApi extends NgBackendCall {
             McpProxyEndpointBackend(mcpConfig.copy(protocolVersion = mcpConfig.protocolVersion.orElse("2026-07-28".some)))
           )
         }
-        case None            => Left(NgProxyEngineError.NgResultProxyEngineError(Results.NotFound(Json.obj(
-          "error" -> "not_found",
-          "error_details" -> "no MCP virtual server is exposed on this route"
-        )))).vfuture
+        case None            => Left(NgProxyEngineError.NgResultProxyEngineError(McpProxyEndpointConfig.NotServed)).vfuture
       }
 
     } else if (method == "GET" && path.endsWith("/contexts")) {

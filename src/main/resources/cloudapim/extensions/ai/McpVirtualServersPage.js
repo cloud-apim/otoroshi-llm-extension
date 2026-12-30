@@ -170,7 +170,11 @@ class McpVirtualServersPage extends Component {
     },
     'config.validate_audience': {
       type: 'bool',
-      props: { label: 'Validate token audience (RFC 8707)', help: 'Require the token `aud` to match this MCP server URL. Prevents token passthrough / confused-deputy.' },
+      props: { label: 'Validate token audience (RFC 8707)', help: 'Require the token `aud` to be the URL of this MCP server, or the one of a parent path (same scheme, host and port). Prevents token passthrough / confused-deputy.' },
+    },
+    'config.allowed_audiences': {
+      type: 'array',
+      props: { label: 'Other audiences', placeholder: 'account', help: 'The other `aud` accepted when the audience is validated, exactly as the identity provider writes them.' },
     },
     'config.opaque_token': {
       type: 'bool',
@@ -463,6 +467,7 @@ class McpVirtualServersPage extends Component {
     '>>> Authentication',
     'config.enforce_oauth',
     'config.validate_audience',
+    'config.allowed_audiences',
     'config.opaque_token',
     'config.use_introspection',
     'config.auth_module_ref',
