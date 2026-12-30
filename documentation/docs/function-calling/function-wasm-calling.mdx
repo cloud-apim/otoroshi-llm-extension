@@ -66,6 +66,8 @@ The `jsPath` option supports multiple sources:
 
 The JavaScript runtime has **HTTP access enabled**, so your tool functions can make HTTP calls to external APIs.
 
+A script that is not inline is read again every 2 minutes. When it can not be anymore, the last one that was read is still used for an hour. Without one, the model gets an error as the result of the call.
+
 ---
 
 ## WasmPlugin backend

@@ -47,7 +47,7 @@ This guardrail can only be applied **before** sending the prompt to the LLM (not
 |-----------|------|:--------:|---------|-------------|
 | `url` | string | Yes | — | The URL of the external validation service |
 | `headers` | object | No | `{}` | HTTP headers to include in the webhook request (e.g. for authentication) |
-| `ttl` | number | No | — | Cache duration in milliseconds for validation results. Identical messages will use cached results within this window. |
+| `ttl` | number | No | `300000` | Cache duration in milliseconds for validation results, 5 minutes by default. Identical messages will use cached results within this window. `0` calls the webhook each time. |
 
 ### Webhook request format
 
@@ -77,4 +77,4 @@ The webhook must return a `200` status code with a JSON body:
 
 ### Caching
 
-Validation results are cached based on a SHA-512 hash of the messages. This means identical message sequences will not trigger a new webhook call within the TTL window, reducing latency and load on the external service. The cache holds up to 5000 entries.
+Validation results are cached for a provider, a webhook (its url and its headers) and what was sent to it: the whole messages, with their images, files and tool calls. This means identical message sequences will not trigger a new webhook call within the TTL window, reducing latency and load on the external service. The cache holds up to 5000 entries.

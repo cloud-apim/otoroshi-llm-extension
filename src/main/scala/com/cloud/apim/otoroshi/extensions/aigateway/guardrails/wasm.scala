@@ -99,26 +99,15 @@ class QuickJsGuardrail extends Guardrail {
 
   override def manyMessages: Boolean = true
 
-  def getDefaultGuardrailCallCode(): Future[String] = {
-    s"""'inline module';
-       |
-       |exports.guardrail_call = function(args) {
-       |  const { messages } = JSON.parse(args);
-       |  return JSON.stringify({
-       |    pass: true,
-       |    reason: "none"
-       |  });
-       |};
-       |""".stripMargin.vfuture
-  }
-
   override def pass(messages: Seq[ChatMessage], config: JsObject, provider: Option[AiProvider], chatClient: Option[ChatClient], attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[GuardrailResult] = {
     val jsPath: Option[String] = config.select("jsPath").asOpt[String].orElse(config.select("quickjs_path").asOpt[String]).filter(_.trim.nonEmpty)
     jsPath match {
       case None => GuardrailResult.GuardrailError("error, not wasm plugin ref").vfuture
       case Some(path) => {
-        getCode(path, Map.empty, getDefaultGuardrailCallCode).flatMap { code =>
-          env.wasmIntegration.wasmVmFor(LlmToolFunction.wasmConfigRef).flatMap {
+        getCode(path, Map.empty).flatMap {
+          // nothing judged the messages
+          case Left(err) => GuardrailResult.GuardrailError(err).vfuture
+          case Right(code) => env.wasmIntegration.wasmVmFor(LlmToolFunction.wasmConfigRef).flatMap {
             case None =>  GuardrailResult.GuardrailError("unable to create wasm vm").vfuture
             case Some((vm, _)) => {
               val arr = messages.map {

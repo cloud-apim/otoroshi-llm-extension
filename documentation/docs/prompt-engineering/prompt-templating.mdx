@@ -49,9 +49,27 @@ The context object contains:
 | Expression | Description |
 |------------|-------------|
 | `@{body.text}` | The `text` field from the request body |
-| `@{body.messages[0].content}` | First message content from the request body |
+| `@{body.messages.0.content}` | First message content from the request body |
+| `@{$.body.messages[0].content}` | The same with a JSONPath, that starts with `$` |
 | `@{request.route.name}` | Route name |
 | `@{request.route.id}` | Route ID |
+
+### Values
+
+A value is put in the text the expression is written in, and stays in this text whatever it holds: quotes, new lines, JSON. An object or an array is written as its JSON in the middle of a text. When an expression is the whole text and its value is a list of objects, such as the parts of a content, the list is used as it is.
+
+An expression can also be written outside of the quotes, in place of a JSON value. The value is then used with its type:
+
+```js
+[
+  { "role": "system", "content": "You are a helpful assistant." },
+  @{body.messages.0}
+]
+```
+
+A template made of `@{body.messages}` alone keeps the messages of the consumer.
+
+A template that is not valid JSON once its expressions are left aside is refused when it is saved.
 
 ## Entity structure
 

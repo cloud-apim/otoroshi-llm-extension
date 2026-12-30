@@ -106,82 +106,56 @@ object LlmToolFunctionBackendOptions {
       .recover { case e: S3Exception if e.code == "NoSuchKey" => None }
   }
 
-  def getDefaultToolCallCode(): Future[String] = {
-    s"""'inline module';
-       |exports.tool_call = function(args_str) {
-       |  const args = JSON.parse(args_str);
-       |  return "nothing";
-       |};
-       |""".stripMargin.vfuture
+  // reads a script where it is, whatever was read before
+  private def fetchCode(path: String, headers: Map[String, String])(using env: Env, ec: ExecutionContext): Future[Either[String, String]] = {
+    if (path.startsWith("https://") || path.startsWith("http://")) {
+      env.Ws.url(path)
+        .withFollowRedirects(true)
+        .withRequestTimeout(30.seconds)
+        .withHttpHeaders(headers.toSeq*)
+        .get()
+        .map { response =>
+          if (response.status == 200) Right(response.body: String) else Left(s"the server answered ${response.status}")
+        }
+    } else if (path.startsWith("file://")) {
+      val file = new File(path.replace("file://", ""), "")
+      if (file.exists()) Files.readString(file.toPath).rightf else "the file does not exist".leftf
+    } else if (path.startsWith("'inline module';") || path.startsWith("\"inline module\";")) {
+      path.rightf
+    } else if (path.startsWith("s3://")) {
+      LlmToolFunction.logger.info(s"fetching from S3: ${path}")
+      val config = S3Configuration.format.reads(JsObject(headers.view.mapValues(_.json).toMap)).get
+      fileContent(path.replaceFirst("s3://", ""), config)(using env.otoroshiExecutionContext, env.otoroshiMaterializer).map {
+        case None => Left("the object does not exist")
+        case Some((_, codeRaw)) => Right(codeRaw.utf8String)
+      }
+    } else {
+      "neither an url, nor a file, nor an inline module".leftf
+    }
   }
 
-  def getCode(path: String, headers: Map[String, String], defaultCode: () => Future[String])(using env: Env, ec: ExecutionContext): Future[String] = {
-
+  /**
+   * The script at this path, or an error when it can not be read: what to do without it is up to the caller. A script
+   * that was read is still used for a while when it can not be read anymore.
+   */
+  def getCode(path: String, headers: Map[String, String])(using env: Env, ec: ExecutionContext): Future[Either[String, String]] = {
     LlmToolFunction.modulesCache.getIfPresent(path) match {
-      case Some(code) => code.vfuture
-      case None => {
-        if (path.startsWith("https://") || path.startsWith("http://")) {
-          env.Ws.url(path)
-            .withFollowRedirects(true)
-            .withRequestTimeout(30.seconds)
-            .withHttpHeaders(headers.toSeq*)
-            .get()
-            .flatMap { response =>
-              if (response.status == 200) {
-                LlmToolFunction.modulesCache.put(path, response.body)
-                (response.body: String).vfuture
-              } else {
-                defaultCode().map { code =>
-                  LlmToolFunction.modulesCache.put(path, code)
-                  code
-                }
-              }
-            }
-        } else if (path.startsWith("file://")) {
-          val file = new File(path.replace("file://", ""), "")
-          if (file.exists()) {
-            val code = Files.readString(file.toPath)
+      case Some(code) => code.rightf
+      case None => Try(fetchCode(path, headers)).fold(Future.failed, identity).recover {
+        case t: Throwable => Left(t.getMessage)
+      }.map {
+        case Right(code) =>
+          LlmToolFunction.modulesCache.put(path, code)
+          LlmToolFunction.lastModulesCache.put(path, code)
+          Right(code)
+        case Left(err) => LlmToolFunction.lastModulesCache.getIfPresent(path) match {
+          case Some(code) =>
+            LlmToolFunction.logger.warn(s"unable to read the script '${path.take(200)}' (${err}), the last one that was read is used")
             LlmToolFunction.modulesCache.put(path, code)
-            code.vfuture
-          } else {
-            defaultCode().map { code =>
-              LlmToolFunction.modulesCache.put(path, code)
-              code
-            }
-          }
-        } else if (path.startsWith("'inline module';") || path.startsWith("\"inline module\";")) {
-          LlmToolFunction.modulesCache.put(path, path)
-          path.vfuture
-        } else if (path.startsWith("s3://")) {
-          LlmToolFunction.logger.info(s"fetching from S3: ${path}")
-          val config = S3Configuration.format.reads(JsObject(headers.view.mapValues(_.json).toMap)).get
-          fileContent(path.replaceFirst("s3://", ""), config)(using env.otoroshiExecutionContext, env.otoroshiMaterializer).flatMap {
-            case None => {
-              LlmToolFunction.logger.info(s"unable to fetch from S3: ${path}")
-              defaultCode().map { code =>
-                LlmToolFunction.modulesCache.put(path, code)
-                code
-              }
-            }
-            case Some((_, codeRaw)) => {
-              val code = codeRaw.utf8String
-              LlmToolFunction.modulesCache.put(path, code)
-              code.vfuture
-            }
-          }.recoverWith {
-            case t: Throwable => {
-              LlmToolFunction.logger.error(s"error when fetch from S3: ${path}", t)
-              defaultCode().map { code =>
-                LlmToolFunction.modulesCache.put(path, code)
-                code
-              }
-            }
-          }
-        } else {
-          defaultCode().map { code =>
-            LlmToolFunction.modulesCache.put(path, code)
-            code
-          }
+            Right(code)
+          case None =>
+            LlmToolFunction.logger.error(s"unable to read the script '${path.take(200)}': ${err}")
+            Left("unable to read the script")
         }
       }
     }
@@ -205,8 +179,9 @@ object LlmToolFunctionBackendOptions {
       jsPath match {
         case None => "error, not wasm plugin ref".vfuture
         case Some(path) => {
-          getCode(path, Map.empty, LlmToolFunctionBackendOptions.getDefaultToolCallCode).flatMap { code =>
-            env.wasmIntegration.wasmVmFor(LlmToolFunction.wasmConfigRef).flatMap {
+          getCode(path, Map.empty).flatMap {
+            case Left(err) => s"error, ${err}".vfuture
+            case Right(code) => env.wasmIntegration.wasmVmFor(LlmToolFunction.wasmConfigRef).flatMap {
               case None => "unable to create wasm vm".vfuture
               case Some((vm, _)) => {
                 vm.call(
@@ -617,6 +592,8 @@ object LlmToolFunction {
   )
 
   val modulesCache = Scaffeine().maximumSize(1000).expireAfterWrite(120.seconds).build[String, String]()
+  // the last scripts that were read, for when they can not be anymore
+  val lastModulesCache = Scaffeine().maximumSize(1000).expireAfterWrite(1.hour).build[String, String]()
   val logger = Logger("LlmToolFunction")
 
   //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
