@@ -3,6 +3,7 @@ package com.cloud.apim.otoroshi.extensions.aigateway.assistant.tools
 import org.apache.pekko.http.scaladsl.model.Uri
 import org.apache.pekko.stream.scaladsl.Source
 import org.apache.pekko.util.ByteString
+import com.cloud.apim.otoroshi.extensions.aigateway.assistant.AssistantConfiguration
 import com.cloud.apim.otoroshi.extensions.aigateway.assistant.logic.{AdminClient, AdminCredentials, ExpressionLanguage}
 import otoroshi.env.Env
 import otoroshi.models.ApiKey
@@ -14,7 +15,24 @@ import play.api.libs.typedmap.TypedMap
 import play.api.mvc.request.{Cell, RemoteConnection, RequestAttrKey, RequestTarget}
 import play.api.mvc.{Cookies, Headers, Request, Results}
 
+import java.util.Locale
 import scala.concurrent.{ExecutionContext, Future}
+
+object ExecuteTool {
+
+  private val readMethods: Set[String] = Set("GET", "HEAD", "OPTIONS")
+  private val writeMethods: Set[String] = Set("POST", "PUT", "PATCH")
+  private val deleteMethods: Set[String] = Set("DELETE")
+
+  /** the method of a request as it is sent, or why it is not */
+  def methodOf(request: JsObject, config: AssistantConfiguration): Either[String, String] = {
+    val method = request.select("method").asOpt[String].map(_.trim.toUpperCase(Locale.ROOT)).filter(_.nonEmpty).getOrElse("GET")
+    if (readMethods.contains(method)) Right(method)
+    else if (writeMethods.contains(method)) Either.cond(config.allowApiWrite, method, "Write not allowed")
+    else if (deleteMethods.contains(method)) Either.cond(config.allowApiDelete, method, "Delete not allowed")
+    else Left(s"unsupported method '$method'")
+  }
+}
 
 class ExecuteTool extends AssistantTool {
 
@@ -83,9 +101,7 @@ class ExecuteTool extends AssistantTool {
       val requests = arguments.select("requests").asOpt[Seq[JsObject]].getOrElse(Seq.empty)
       if (requests.isEmpty) return Future.successful("Error: missing or empty 'requests' array.")
 
-      println(s"call tool 'execute': ${JsArray(requests).prettify}")
-
-      val resultF = AdminCredentials.fetch(ctx) match {
+      AdminCredentials.fetch(ctx) match {
         case None =>
           Future.successful("Error: admin API credentials are not configured for the assistant. The 'execute' tool is unavailable until they are wired up. Use 'search' for discovery and answer with concrete payload examples instead.")
         case Some(creds) =>
@@ -93,10 +109,6 @@ class ExecuteTool extends AssistantTool {
           runSequentially(creds, ctx, requests, 0, Vector.empty)
             .map(entries => JsObject(entries))
             .map(json => AssistantTool.truncate(Json.prettyPrint(json)))
-      }
-      resultF.map { response =>
-        println(s"call tool 'execute' response: ${response}\n\n----------------------------------\n\n")
-        response
       }
     }
   }
@@ -123,42 +135,39 @@ class ExecuteTool extends AssistantTool {
       case Left(err) => Future.successful(Json.obj("error" -> s"unresolved expression: $err"))
       case Right(expanded) =>
         val req = expanded.asOpt[JsObject].getOrElse(Json.obj())
-        val method = req.select("method").asOpt[String].map(_.trim).filter(_.nonEmpty).getOrElse("GET")
         val url = req.select("url").asOpt[String].map(_.trim).getOrElse("")
-        if (method != "GET" && method != "DELETE" && !ctx.config.allowApiWrite) {
-          Future.successful(Json.obj("error" -> "Write now allowed"))
-        } else if (method == "DELETE" && !ctx.config.allowApiDelete) {
-          Future.successful(Json.obj("error" -> "Delete now allowed"))
-        } else if (url.isEmpty) Future.successful(Json.obj("error" -> "missing 'url'"))
-        else {
-          val headers = req.select("headers").asOpt[JsObject].map(_.value.toMap.flatMap {
-            case (k, JsString(v)) => Some(k -> v)
-            case (k, v) if v != JsNull => Some(k -> v.toString)
-            case _ => None
-          }).getOrElse(Map.empty)
-          val body = req.value.get("body").filter(_ != JsNull)
-          val opts = AdminClient.CallOptions(
-            pathParams = Map.empty,
-            query = Map.empty,
-            body = body,
-            headers = headers,
-          )
-          println(s"LLM tools exec: ${method} ${url} ${opts.json.prettify}")
-          val host = env.adminApiExposedHost
-          val apikey = creds.apikey
-          val request = new AssistantRequest(host, method, url, opts, apikey, env)
-          val engine = env.scriptManager.getAnyScript[RequestHandler](s"cp:${classOf[ProxyEngine].getName}").toOption.get
-          engine.handle(request, _ => Results.InternalServerError("bad default routing").vfuture).flatMap { resp =>
-            resp.body.dataStream.runFold(ByteString.empty)(_ ++ _)(using env.otoroshiMaterializer).map { bodyRaw =>
-              val ctype = resp.header.headers.getIgnoreCase("content-type").getOrElse("text/plain")
-              val body: JsValue = if (ctype.startsWith("application/json")) bodyRaw.utf8String.parseJson else bodyRaw.utf8String.json
-              Json.obj(
-                "status" -> resp.header.status,
-                "headers" -> JsObject(resp.header.headers.map { case (k, v) => k -> JsString(v) }),
-                "body" -> body,
-              )
+        ExecuteTool.methodOf(req, ctx.config) match {
+          case Left(err) => Future.successful(Json.obj("error" -> err))
+          case Right(_) if url.isEmpty => Future.successful(Json.obj("error" -> "missing 'url'"))
+          case Right(method) =>
+            val headers = req.select("headers").asOpt[JsObject].map(_.value.toMap.flatMap {
+              case (k, JsString(v)) => Some(k -> v)
+              case (k, v) if v != JsNull => Some(k -> v.toString)
+              case _ => None
+            }).getOrElse(Map.empty)
+            val body = req.value.get("body").filter(_ != JsNull)
+            val opts = AdminClient.CallOptions(
+              pathParams = Map.empty,
+              query = Map.empty,
+              body = body,
+              headers = headers,
+            )
+            ctx.ext.logger.debug(s"assistant call: ${method} ${url.takeWhile(c => c != '?' && c != '#')}")
+            val host = env.adminApiExposedHost
+            val apikey = creds.apikey
+            val request = new AssistantRequest(host, method, url, opts, apikey, env)
+            val engine = env.scriptManager.getAnyScript[RequestHandler](s"cp:${classOf[ProxyEngine].getName}").toOption.get
+            engine.handle(request, _ => Results.InternalServerError("bad default routing").vfuture).flatMap { resp =>
+              resp.body.dataStream.runFold(ByteString.empty)(_ ++ _)(using env.otoroshiMaterializer).map { bodyRaw =>
+                val ctype = resp.header.headers.getIgnoreCase("content-type").getOrElse("text/plain")
+                val body: JsValue = if (ctype.startsWith("application/json")) bodyRaw.utf8String.parseJson else bodyRaw.utf8String.json
+                Json.obj(
+                  "status" -> resp.header.status,
+                  "headers" -> JsObject(resp.header.headers.map { case (k, v) => k -> JsString(v) }),
+                  "body" -> body,
+                )
+              }
             }
-          }
         }
     }
   }
@@ -184,7 +193,7 @@ class AssistantRequest(_host: String, m: String, _url: String, opts: AdminClient
 
   override def connection: RemoteConnection = RemoteConnection("127.0.0.1", true, None)
 
-  override def method: String = m.toUpperCase()
+  override def method: String = m
 
   override def target: RequestTarget = RequestTarget(_url, Uri(_url).path.toString(), opts.query.view.mapValues(v => Seq(v)).toMap)
 

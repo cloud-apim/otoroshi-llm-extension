@@ -220,12 +220,9 @@ object LlmToolFunctionBackendOptions {
                   None
                 ).map {
                   case Left(err) =>
-                    err.prettify.debugPrintln
                     err.stringify
                   case Right(output) =>
-                    val out = output._1.debugPrintln
-                    println(s"the function output is: '${out}'")
-                    out
+                    output._1
                 }.andThen {
                   case _ => vm.release()
                 }
@@ -354,7 +351,7 @@ object LlmToolFunctionBackendOptions {
               .extractFromBytes(resp.bodyAsBytes.toArray, mimeType)
               .recover {
                 case t: Throwable =>
-                  s"error: unable to convert the response to markdown: ${t.getMessage}".debugPrintln
+                  LlmToolFunction.logger.warn(s"unable to convert the response to markdown: ${t.getMessage}")
                   resp.body
               }
           } else {
@@ -763,7 +760,7 @@ object LlmToolFunction {
         attrs.get(InlineFunctions.InlineFunctionsKey).flatMap(_.get(fid)) match {
           case None => (s"undefined function ${fid}", toolCall).some.vfuture
           case Some(function) => {
-            println(s"calling function '${function.declaration.name}' with args: '${toolCall.function.arguments}'")
+            logger.debug(s"calling function '${function.declaration.name}'")
             function.call(toolCall.function.arguments, attrs, env, ec).map { r =>
               (r, toolCall).some
             }
@@ -787,7 +784,7 @@ object LlmToolFunction {
         ext.states.toolFunction(nameToFunction(fid)) match {
           case None => (s"undefined function ${fid}", toolCall).some.vfuture
           case Some(function) => {
-            println(s"calling function '${function.name}' with args: '${toolCall.function.arguments}'")
+            logger.debug(s"calling function '${function.name}'")
             function.call(toolCall.function.arguments, attrs).map { r =>
               (r, toolCall).some
             }
@@ -813,7 +810,7 @@ object LlmToolFunction {
         ext.states.toolFunction(nameToFunction(fmap(fid))) match {
           case None => (s"undefined function ${fid}", toolCall).some.vfuture
           case Some(function) => {
-            println(s"calling function '${function.name}' with args: '${toolCall.function.arguments}'")
+            logger.debug(s"calling function '${function.name}'")
             function.call(toolCall.function.arguments, attrs).map { r =>
               (r, toolCall).some
             }
@@ -836,7 +833,7 @@ object LlmToolFunction {
         attrs.get(InlineFunctions.InlineFunctionsKey).flatMap(_.get(fid)) match {
           case None => (s"undefined function ${fid}", toolCall).some.vfuture
           case Some(function) => {
-            println(s"calling function '${function.declaration.name}' with args: '${toolCall.function.arguments}'")
+            logger.debug(s"calling function '${function.declaration.name}'")
             function.call(toolCall.function.arguments, attrs, env, ec).map { r =>
               (r, toolCall).some
             }
@@ -863,7 +860,7 @@ object LlmToolFunction {
           case None => (s"undefined function ${fid}", toolCall).some.vfuture
           case Some(function) => {
             val args = toolCall.arguments
-            println(s"calling function '${function.name}' with args: '${args}'")
+            logger.debug(s"calling function '${function.name}'")
             function.call(args, attrs).map { r =>
               (r, toolCall).some
             }
@@ -886,7 +883,7 @@ object LlmToolFunction {
         attrs.get(InlineFunctions.InlineFunctionsKey).flatMap(_.get(fid)) match {
           case None => (s"undefined function ${fid}", toolCall).some.vfuture
           case Some(function) => {
-            println(s"calling function '${function.declaration.name}' with args: '${toolCall.arguments}'")
+            logger.debug(s"calling function '${function.declaration.name}'")
             function.call(toolCall.arguments, attrs, env, ec).map { r =>
               (r, toolCall).some
             }

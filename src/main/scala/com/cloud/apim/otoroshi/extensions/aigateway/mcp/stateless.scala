@@ -53,8 +53,8 @@ class McpStatelessHttpClient(
   private lazy val definitionsKey: String = (url + "|" + headers.toSeq.sortBy(_._1).map { case (k, v) => s"$k=$v" }.mkString("&")).sha256
 
   private def trace(msg: => String): Unit = {
-    if (log) println(s"[mcp-2026-07-28 $clientName] $msg")
-    if (logger.isDebugEnabled) logger.debug(s"[$clientName] $msg")
+    if (log) logger.info(s"[$clientName] $msg")
+    else if (logger.isDebugEnabled) logger.debug(s"[$clientName] $msg")
   }
 
   private def nextId(): JsValue = JsNumber(ids.getAndIncrement())

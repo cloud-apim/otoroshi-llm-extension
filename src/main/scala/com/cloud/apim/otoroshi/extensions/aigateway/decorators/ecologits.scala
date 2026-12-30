@@ -648,7 +648,7 @@ object Architecture {
     case e: Throwable =>
       val element = e.getStackTrace.filter(_.getClassName == "com.cloud.apim.otoroshi.extensions.aigateway.decorators.Architecture$").head
       val line = s"${element.getFileName} - line ${element.getLineNumber}"
-      println(s"error parsing - ${e.getMessage} - ${line} - \n${json.prettify}")
+      AiExtension.logger.warn(s"error parsing - ${e.getMessage} - ${line}")
       // e.printStackTrace()
       default
   }

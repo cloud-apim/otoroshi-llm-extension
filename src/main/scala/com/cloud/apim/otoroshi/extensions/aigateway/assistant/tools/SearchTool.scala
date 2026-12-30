@@ -47,7 +47,6 @@ class SearchTool extends AssistantTool {
   override def call(arguments: JsValue, ctx: ToolCallContext)(using ec: ExecutionContext): Future[String] = {
     val query = arguments.select("query").asOpt[String].map(_.trim).getOrElse("")
     if (query.isEmpty) return Future.successful("Error: missing 'query' argument.")
-    println(s"call tool 'search': ${query}")
     val catalog = Catalog.cached(ctx.env)
     val (results, totalMatches) = catalog.search(query, Catalog.defaultSearchLimit)
     val response = if (results.isEmpty) {
@@ -66,7 +65,6 @@ class SearchTool extends AssistantTool {
       val header = s"""Found $totalMatches operation(s) for "$query"$cappedNote:\n\n"""
       AssistantTool.truncate(header + formatted)
     }
-    println(s"call tool 'search' response: ${response}\n\n----------------------------------\n\n")
     Future.successful(response)
   }
 

@@ -101,7 +101,6 @@ class AgentProxy extends NgBackendCall {
   }
 
   private def call(jsonBody: JsValue, config: AgentProxyConfig, ctx: NgbBackendCallContext)(using ec: ExecutionContext, env: Env): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
-    println(config.agent.prettify)
     val agent = AgentConfig.from(config.agent)
     val rcfg = AgentRunConfig.from(config.runConfig)
 

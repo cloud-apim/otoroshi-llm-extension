@@ -7,7 +7,7 @@ import org.apache.pekko.stream.{Materializer, OverflowStrategy}
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.ChatMessage
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{GuardrailItem, GuardrailResult, Guardrails}
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{McpApp, McpConnector, McpConnectorRules, McpConnectorTransport, McpConnectorTransportKind, McpSupport, McpVirtualServer}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{EventCaller, McpApp, McpConnector, McpConnectorRules, McpConnectorTransport, McpConnectorTransportKind, McpSupport, McpVirtualServer}
 import com.cloud.apim.otoroshi.extensions.aigateway.mcp.McpProtocol
 import dev.langchain4j.agent.tool.ToolSpecification
 import dev.langchain4j.mcp.client.McpResourceContents
@@ -400,9 +400,9 @@ object McpStaticResource {
         "duration" -> duration,
         "status" -> (if (error.isEmpty) "success" else "error"),
         "error" -> error.map(_.json).getOrElse(JsNull).asValue,
-        "user" -> user.map(_.json).getOrElse(JsNull).asValue,
-        "apikey" -> apikey.map(_.json).getOrElse(JsNull).asValue,
-        "route" -> route.map(_.json).getOrElse(JsNull).asValue,
+        "user" -> EventCaller.user(user),
+        "apikey" -> EventCaller.apikey(apikey),
+        "route" -> EventCaller.route(route),
       )
     }.toAnalytics()
   }
@@ -1682,9 +1682,9 @@ object McpAuditHelper {
         "rpc_error" -> (response \ "error").asOpt[JsValue].getOrElse(JsNull).asValue,
         "duration" -> duration,
         "status" -> (if (error.isEmpty) "success" else "error"),
-        "user" -> attrs.get(otoroshi.plugins.Keys.UserKey).map(_.json).getOrElse(JsNull).asValue,
-        "apikey" -> attrs.get(otoroshi.plugins.Keys.ApiKeyKey).map(_.json).getOrElse(JsNull).asValue,
-        "route" -> attrs.get(otoroshi.next.plugins.Keys.RouteKey).map(_.json).getOrElse(JsNull).asValue,
+        "user" -> EventCaller.user(attrs.get(otoroshi.plugins.Keys.UserKey)),
+        "apikey" -> EventCaller.apikey(attrs.get(otoroshi.plugins.Keys.ApiKeyKey)),
+        "route" -> EventCaller.route(attrs.get(otoroshi.next.plugins.Keys.RouteKey)),
       ) ++ identityOf(requestPayload, attrs) ++ clientIpOf(attrs)
     }.toAnalytics()
   }
@@ -1720,9 +1720,9 @@ object McpAuditHelper {
         "duration" -> duration,
         "status" -> (if (error.isEmpty) "success" else "error"),
         "error" -> error.map(_.json).getOrElse(JsNull).asValue,
-        "user" -> user.map(_.json).getOrElse(JsNull).asValue,
-        "apikey" -> apikey.map(_.json).getOrElse(JsNull).asValue,
-        "route" -> route.map(_.json).getOrElse(JsNull).asValue,
+        "user" -> EventCaller.user(user),
+        "apikey" -> EventCaller.apikey(apikey),
+        "route" -> EventCaller.route(route),
       ) ++ extra
     }.toAnalytics()
   }
@@ -1953,9 +1953,9 @@ object McpZeroTrustAudit {
         "mcp_tool" -> tool,
         "blocked" -> blocked,
         "detail" -> detail,
-        "user" -> user.map(_.json).getOrElse(JsNull).asValue,
-        "apikey" -> apikey.map(_.json).getOrElse(JsNull).asValue,
-        "route" -> route.map(_.json).getOrElse(JsNull).asValue,
+        "user" -> EventCaller.user(user),
+        "apikey" -> EventCaller.apikey(apikey),
+        "route" -> EventCaller.route(route),
       )
     }.toAnalytics()
   }
@@ -2898,7 +2898,7 @@ class McpActor(out: ActorRef, config: McpProxyEndpointConfig, env: Env, attrs: T
     case play.api.http.websocket.CloseMessage(statusCode, reason) => self ! PoisonPill
     case play.api.http.websocket.PongMessage(_)                   => ()
     case m                                                        =>  {
-      println(s"unhandled m: ${m.getClass.getName} - ${m}")
+      AiExtension.logger.debug(s"unhandled websocket message: ${m.getClass.getName}")
     }
   }
 }

@@ -10,9 +10,9 @@ import java.time.{Instant, OffsetDateTime, ZoneOffset}
 /**
  * Json plumbing shared by the projections.
  *
- * Every event of the extension embeds the caller as full entities: the api key with its client secret,
- * the user with its session token, the whole route. None of that belongs in an analytics row, so each
- * one is cut down to an explicit allow-list — anything added to those entities later stays out.
+ * Every event of the extension embeds its caller and the whole route. Most of that does not belong in an
+ * analytics row, so each one is cut down to an explicit allow-list — anything added to those entities
+ * later stays out.
  */
 private[analytics] object EventJson {
 

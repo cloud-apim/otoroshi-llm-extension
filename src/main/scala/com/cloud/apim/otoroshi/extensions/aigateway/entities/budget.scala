@@ -1546,12 +1546,12 @@ object AiBudgetsDataStore {
             if (budgets.exists(_.actionOnExceed.alertOnExceed)) {
               AlertEvent.generic("AiBudgetExceeded", "otoroshi")(Json.obj(
                 "budgets" -> budgetIds,
-                "apikey" -> apikey.map(_.lightJson).getOrElse(JsNull).as[JsValue],
-                "user" -> user.map(_.lightJson).getOrElse(JsNull).as[JsValue],
+                "apikey" -> EventCaller.apikey(apikey),
+                "user" -> EventCaller.user(user),
                 "model" -> model.map(JsString.apply).getOrElse(JsNull).as[JsValue],
                 // id and name only: the provider entity carries its connection credentials
                 "provider" -> provider.map(p => Json.obj("id" -> p.internalId, "name" -> p.theName)).getOrElse(JsNull).as[JsValue],
-                "route" -> route.map(_.json).getOrElse(JsNull).as[JsValue],
+                "route" -> EventCaller.route(route),
               ) ++ (if (partitions.isEmpty) Json.obj() else Json.obj("partitions" -> JsObject(partitions)))).toAnalytics()
             }
             if (soft) {

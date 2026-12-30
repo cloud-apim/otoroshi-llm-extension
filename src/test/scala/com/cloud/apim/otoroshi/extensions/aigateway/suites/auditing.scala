@@ -2,8 +2,9 @@ package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
 import com.cloud.apim.otoroshi.extensions.aigateway.LlmExtensionOneOtoroshiServerPerSuite
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
-import otoroshi.models.{DataExporterConfig, DataExporterConfigFiltering, DataExporterConfigTypeWebhook, EntityLocation, Webhook}
+import otoroshi.models.{ApiKey, ApiKeyRotation, DataExporterConfig, DataExporterConfigFiltering, DataExporterConfigTypeWebhook, EntityLocation, RouteIdentifier, Webhook}
 import otoroshi.next.models.*
+import otoroshi.next.plugins.NgApikeyCallsConfig
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.OpenAiCompatProxy
 import play.api.libs.json.Json
@@ -86,11 +87,22 @@ class AuditingSuite extends LlmExtensionOneOtoroshiServerPerSuite {
       frontend = NgFrontend.empty.copy(domains = Seq(NgDomainAndPath("test.oto.tools/chat"))),
       backend = NgBackend.empty.copy(targets = Seq(NgTarget.default)),
       plugins = NgPlugins(Seq(NgPluginInstance(
+        plugin = "cp:otoroshi.next.plugins.ApikeyCalls",
+        config = NgPluginInstanceConfig(NgApikeyCallsConfig().json.asObject)
+      ), NgPluginInstance(
         plugin = s"cp:${classOf[OpenAiCompatProxy].getName}",
         config = NgPluginInstanceConfig(Json.obj(
           "refs" -> Json.arr(llmProvider1.id)
         ))
       )))
+    )
+    val apikey = ApiKey(
+      clientId = "auditing-key",
+      clientSecret = "auditing-current",
+      clientName = "auditing key",
+      authorizedEntities = Seq(RouteIdentifier(route.id)),
+      rotation = ApiKeyRotation(nextSecret = Some("auditing-next")),
+      metadata = Map("team" -> "auditing-team")
     )
     val exporter = DataExporterConfig(
       enabled = true,
@@ -116,6 +128,7 @@ class AuditingSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     )
     client.forEntity("ai-gateway.extensions.cloud-apim.com", "v1", "providers").upsertEntity(llmProvider1).awaitf(10.seconds)
     client.forEntity("proxy.otoroshi.io", "v1", "routes").upsertEntity(route).awaitf(10.seconds)
+    client.forEntity("apim.otoroshi.io", "v1", "apikeys").upsertEntity(apikey).awaitf(10.seconds)
     client.forEntity("events.otoroshi.io", "v1", "data-exporters").upsertEntity(exporter).awaitf(10.seconds)
     await(20.seconds)
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -123,7 +136,7 @@ class AuditingSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
     def call(model: String): WSResponse = {
-      client.call("POST", s"http://test.oto.tools:${port}/chat", Map.empty, Some(Json.obj(
+      client.call("POST", s"http://test.oto.tools:${port}/chat", Map("Otoroshi-Client-Id" -> apikey.clientId, "Otoroshi-Client-Secret" -> apikey.clientSecret), Some(Json.obj(
         "model" -> model,
         "messages" -> Json.arr(Json.obj(
           "role" -> "user",
@@ -140,10 +153,14 @@ class AuditingSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     await(8.seconds)
     assertEquals(messages.size, 10, "there should be 10 array of 2 messages")
     assert(messages.mkString.contains("\"requested_model\":\"llama3.2\""), "the events should carry the model the caller asked for")
+    assert(messages.mkString.contains(s"\"clientId\":\"${apikey.clientId}\"") && messages.mkString.contains("auditing-team"), "the events should tell the api key of the caller")
+    assert(messages.mkString.contains(s"\"id\":\"${route.id}\""), "the events should tell the route")
+    Seq("auditing-current", "auditing-next").foreach(s => assert(!messages.mkString.contains(s), "the events should not carry the secrets of the api key"))
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     /////////                                  teardown                                                      ///////////
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     client.forEntity("ai-gateway.extensions.cloud-apim.com", "v1", "providers").deleteEntity(llmProvider1).awaitf(10.seconds)
+    client.forEntity("apim.otoroshi.io", "v1", "apikeys").deleteEntity(apikey).awaitf(10.seconds)
     client.forEntity("events.otoroshi.io", "v1", "data-exporters").deleteEntity(exporter).awaitf(10.seconds)
     client.forEntity("proxy.otoroshi.io", "v1", "routes").deleteEntity(route).awaitf(10.seconds)
     await(2.seconds)
