@@ -2,7 +2,7 @@ package com.cloud.apim.otoroshi.extensions.aigateway.decorators
 
 import org.apache.pekko.stream.scaladsl.Source
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiBudgetUsageKind, AiProvider, DecisionModel}
-import com.cloud.apim.otoroshi.extensions.aigateway.providers.{ProviderQuotas, ProviderStates, ProviderTargets, TargetsChatClient}
+import com.cloud.apim.otoroshi.extensions.aigateway.providers.{ProviderQuotas, ProviderStates, ProviderTargets, QuotaMemory, TargetsChatClient}
 import com.cloud.apim.otoroshi.extensions.aigateway.{AiMetrics, ChatCallKind, ChatClient, ChatPrompt, ChatResponse, ChatResponseChunk, DecisionErrors, DecisionModelClient, DecisionModelClientInputOptions, DecisionResponse}
 import otoroshi.env.Env
 import otoroshi.utils.TypedMap
@@ -107,10 +107,14 @@ class ChatClientWithProviderFallback(originalProvider: AiProvider, val chatClien
     }
 
     val now = System.currentTimeMillis()
+    // its quota is known to be used up: the fallback answers without asking it
+    val exhausted = originalProvider.quotaMemory.filter(_.enabled).flatMap(_ => QuotaMemory.exhausted(originalProvider, chatClient.computeModel(originalBody), now))
     if (settings.active && ProviderCircuitBreaker.isOpen(originalProvider.id, now)) {
       callFallback(Json.obj("error" -> "primary provider circuit is open"))
     } else if (!ProviderStates.providerAccepts(originalProvider, now)) {
       callFallback(Json.obj("error" -> "primary provider is not available"))
+    } else if (exhausted.isDefined) {
+      callFallback(QuotaMemory.refusal(exhausted.toSeq, now))
     } else {
       // only what the primary did decides: a fallback that fails is not asked again, and its failure is not
       // counted as one more of the primary

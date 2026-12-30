@@ -5,6 +5,7 @@ import org.apache.pekko.actor.Cancellable
 import org.apache.pekko.stream.Materializer
 import org.apache.pekko.stream.scaladsl.Source
 import org.apache.pekko.util.ByteString
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
 import otoroshi.actions.ApiActionContextCapable
 import otoroshi.cluster.Cluster
 import otoroshi.env.Env
@@ -181,8 +182,8 @@ object ProviderStates {
   }
 
   /** whether an entity is worth a call: it accepts it and, with targets, one of them is usable */
-  def selectable(model: ModelEntity, now: Long): Boolean = {
-    providerAccepts(model, now) && (!ProviderTargets.has(model) || TargetSelection.anyUsable(model, now))
+  def selectable(model: ModelEntity, now: Long, requested: Option[String] = None): Boolean = {
+    providerAccepts(model, now) && !model.quotaExhausted(requested, now) && (!ProviderTargets.has(model) || TargetSelection.anyUsable(model, now))
   }
 }
 
@@ -256,27 +257,35 @@ object ProviderStatesAgent {
     given ev: Env = env
     given ec: ExecutionContext = env.otoroshiExecutionContext
     val providers = ModelEntityTypes.allEntities(ext).filter(_.pushedState.exists(_.enabled))
+    val withMemory = ext.states.allProviders().filter(_.quotaMemory.exists(_.enabled))
     val startedAt = System.currentTimeMillis()
-    if (providers.isEmpty) {
-      ProviderStates.clear()
+    if (providers.isEmpty) ProviderStates.clear()
+    if (withMemory.isEmpty) QuotaMemory.clear()
+    if (providers.isEmpty && withMemory.isEmpty) {
       ().vfuture
     } else if (env.clusterConfig.mode.isWorker) {
-      fromLeader(env).map {
-        case Some(states) => ProviderStates.replace(states, startedAt)
+      // what this worker could not tell first: the leader then answers with it
+      (if (withMemory.isEmpty) ().vfuture else QuotaMemoryStore.flush()).flatMap(_ => fromLeader(env)).map {
+        case Some((states, quotas)) =>
+          if (providers.nonEmpty) ProviderStates.replace(states, startedAt)
+          // an older leader says nothing of the quotas
+          quotas.filter(_ => withMemory.nonEmpty).foreach(QuotaMemory.replace(_, startedAt))
         case None => ()
       }
     } else {
-      ProviderStatesStore.readAll(providers).map(states => ProviderStates.replace(states, startedAt))
+      val states = if (providers.isEmpty) ().vfuture else ProviderStatesStore.readAll(providers).map(states => ProviderStates.replace(states, startedAt))
+      val quotas = if (withMemory.isEmpty) ().vfuture else QuotaMemoryStore.flush().flatMap(_ => QuotaMemoryStore.readAll(withMemory)).map(QuotaMemory.replace(_, startedAt))
+      states.flatMap(_ => quotas)
     }
   }
 
-  private def leaderUrl(env: Env): String = {
+  private[providers] def leaderUrl(env: Env): String = {
     val config = env.clusterConfig
     val count = counter.incrementAndGet() % (if (config.leader.urls.nonEmpty) config.leader.urls.size else 1)
     config.leader.urls.zipWithIndex.find(t => t._2 == count).map(_._1).getOrElse(config.leader.urls.head)
   }
 
-  private def fromLeader(env: Env): Future[Option[Seq[PushedState]]] = {
+  private def fromLeader(env: Env): Future[Option[(Seq[PushedState], Option[Seq[ExhaustedQuota]])]] = {
     import otoroshi.utils.http.Implicits.*
     given ec: ExecutionContext = env.otoroshiExecutionContext
     val config = env.clusterConfig
@@ -290,9 +299,11 @@ object ProviderStatesAgent {
       .map { resp =>
         if (resp.status == 200) {
           val receivedAt = System.currentTimeMillis()
-          Some(Json.parse(resp.body).select("states").asOpt[Seq[JsObject]].getOrElse(Seq.empty).flatMap { json =>
+          val answer = Json.parse(resp.body)
+          val states = answer.select("states").asOpt[Seq[JsObject]].getOrElse(Seq.empty).flatMap { json =>
             json.select("ttl").asOpt[Long].filter(_ > 0L).flatMap(ttl => PushedState.fromWire(json, ttl, receivedAt))
-          })
+          }
+          Some((states, answer.select("quotas").asOpt[Seq[JsObject]].map(_.flatMap(ExhaustedQuota.fromWire(_, receivedAt)))))
         } else {
           if (Cluster.logger.isDebugEnabled) Cluster.logger.debug(s"unable to read the provider states from a leader: ${resp.status}")
           None
@@ -491,8 +502,39 @@ class ProviderStatesApi(env: Env, ext: AiExtension) {
   def handleCluster(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] = {
     val now = System.currentTimeMillis()
     if (!ProviderStatesApiRequest(req, apikey).userIsSuperAdmin) Results.Forbidden(Json.obj("error" -> "forbidden")).vfuture
-    else Results.Ok(Json.obj("states" -> JsArray(ProviderStates.all(now).map(_.wire(now))))).vfuture
+    else Results.Ok(Json.obj("states" -> JsArray(ProviderStates.all(now).map(_.wire(now))), "quotas" -> JsArray(QuotaMemory.all(now).map(_.wire(now))))).vfuture
   }
+
+  // the quotas a worker saw used up, and the providers that served it again
+  def handleClusterQuotas(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] = {
+    if (!ProviderStatesApiRequest(req, apikey).userIsSuperAdmin) Results.Forbidden(Json.obj("error" -> "forbidden")).vfuture
+    else readBody(body).flatMap {
+      case None => Results.BadRequest(Json.obj("error" -> "the body must be json")).vfuture
+      case Some(json) => QuotaMemoryStore.receive(json, ext.states.provider).map(count => Results.Ok(Json.obj("accepted" -> count)))
+    }
+  }
+
+  private def withQuota(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, write: Boolean)(f: AiProvider => Future[Result]): Future[Result] = {
+    val call = ProviderStatesApiRequest(req, apikey)
+    ext.states.provider(ctx.named("id").getOrElse("--")).filter(p => call.canUserReadJson(p.json)) match {
+      case None => Results.NotFound(Json.obj("error" -> "provider not found")).vfuture
+      case Some(provider) if write && !call.canUserWriteJson(provider.json) => Results.Forbidden(Json.obj("error" -> "forbidden")).vfuture
+      case Some(provider) => f(provider)
+    }
+  }
+
+  /** the quotas of a provider that are used up, as the node that answers knows them */
+  def handleReadQuota(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] =
+    withQuota(ctx, req, apikey, write = false) { provider =>
+      val now = System.currentTimeMillis()
+      Results.Ok(Json.obj("enabled" -> provider.quotaMemory.exists(_.enabled), "exhausted" -> JsArray(QuotaMemory.of(provider, now).map(_.json(now))))).vfuture
+    }
+
+  /** forgets them: the next call asks the provider again */
+  def handleForgetQuota(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] =
+    withQuota(ctx, req, apikey, write = true) { provider =>
+      QuotaMemory.forgetProvider(provider).map(count => Results.Ok(Json.obj("forgotten" -> count)))
+    }
 
   def routes: Seq[AdminExtensionAdminApiRoute] = {
     val base = "/api/extensions/cloud-apim/extensions/ai-extension"
@@ -506,6 +548,9 @@ class ProviderStatesApi(env: Env, ext: AiExtension) {
     } ++ Seq(
       AdminExtensionAdminApiRoute(method = "PUT", path = s"$base/providers-states", wantsBody = true, handle = handlePushMany),
       AdminExtensionAdminApiRoute(method = "GET", path = ProviderStatesAgent.clusterPath, wantsBody = false, handle = handleCluster),
+      AdminExtensionAdminApiRoute(method = "PUT", path = QuotaMemoryStore.clusterPath, wantsBody = true, handle = handleClusterQuotas),
+      AdminExtensionAdminApiRoute(method = "GET", path = s"$base/providers/:id/quota", wantsBody = false, handle = handleReadQuota),
+      AdminExtensionAdminApiRoute(method = "DELETE", path = s"$base/providers/:id/quota", wantsBody = false, handle = handleForgetQuota),
     )
   }
 }

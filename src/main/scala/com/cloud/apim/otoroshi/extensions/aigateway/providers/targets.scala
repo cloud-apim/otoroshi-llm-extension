@@ -33,6 +33,8 @@ trait ModelEntity {
   def modelEntityType: ModelEntityType
   // what the circuit of each of its targets follows
   def targetsCircuitBreaker: CircuitBreakerSettings
+  // whether its quota is known to be used up, for a model or its own one (see `QuotaMemory`)
+  def quotaExhausted(model: Option[String], now: Long): Boolean = false
 }
 
 /** A type of model entity: what its entities are called, which of their kinds take targets, where they are. */

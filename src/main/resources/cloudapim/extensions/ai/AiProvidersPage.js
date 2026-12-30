@@ -628,6 +628,18 @@ function withResilienceFlow(flow, state) {
         out.push('pushed_state.max_ttl');
         out.push('model_states');
       }
+      out.push('>>>Quota memory');
+      out.push('quota_memory.enabled');
+      const quotaMemory = state.quota_memory || {};
+      if (quotaMemory.enabled) {
+        out.push('quota_memory.scope');
+        out.push('quota_memory.reset.every');
+        if ((quotaMemory.reset || {}).every) {
+          out.push('quota_memory.reset.at');
+          out.push('quota_memory.reset.zone');
+        }
+        out.push('quota_memory_state');
+      }
     }
     out.push(item);
     if (item === 'connection.timeout' && state.provider !== 'jlama') {
@@ -639,6 +651,51 @@ function withResilienceFlow(flow, state) {
     }
   });
   return out;
+}
+
+// the quotas of a provider that are used up, and a button to ask the provider again without waiting
+class QuotaMemoryView extends Component {
+
+  state = { data: null, error: null, loading: false };
+
+  componentDidMount() {
+    this.call('GET');
+  }
+
+  call = (method) => {
+    const id = (this.props.rawValue || {}).id;
+    if (!id) return Promise.resolve();
+    this.setState({ loading: true });
+    return fetch(`/bo/api/proxy/api/extensions/cloud-apim/extensions/ai-extension/providers/${id}/quota`, {
+      method,
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+    }).then(r => {
+      if (r.status !== 200) throw new Error(r.status === 404 ? 'save the provider to see its quota' : `error ${r.status}`);
+      return r.json();
+    }).then(data => {
+      if (method === 'DELETE') return this.call('GET');
+      this.setState({ data, error: null, loading: false });
+    }).catch(e => this.setState({ data: null, error: e.message, loading: false }));
+  };
+
+  render() {
+    const exhausted = (this.state.data || {}).exhausted || [];
+    return React.createElement('div', { className: 'row mb-3' },
+      React.createElement('label', { className: 'col-xs-12 col-sm-2 col-form-label' }, 'Current state'),
+      React.createElement('div', { className: 'col-sm-10' },
+        React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
+          React.createElement('button', { type: 'button', className: 'btn btn-sm btn-success', onClick: () => this.call('GET'), disabled: this.state.loading },
+            React.createElement('i', { className: 'fas fa-sync' }), ' Refresh'),
+          exhausted.length > 0 ? React.createElement('button', { type: 'button', className: 'btn btn-sm btn-primary', onClick: () => this.call('DELETE'), disabled: this.state.loading }, 'Try again now') : null,
+          this.state.error ? React.createElement('span', { style: { color: '#e74c3c' } }, this.state.error) : null,
+          this.state.data && exhausted.length === 0 ? React.createElement('span', null, 'no quota is used up') : null,
+        ),
+        exhausted.map(e => React.createElement('div', { key: e.model || '@account', style: { marginTop: 6 } },
+          `${e.model || 'whole account'}: ${e.reason} (HTTP ${e.status}), ${e.until_from === 'guess' ? 'next try' : 'back'} on ${new Date(e.until).toLocaleString()}`)),
+      )
+    );
+  }
 }
 
 class AiProvidersPage extends Component {
@@ -924,6 +981,49 @@ class AiProvidersPage extends Component {
       },
     },
     ...modelPushedStateSchema('providers', 'provider'),
+    'quota_memory.enabled': {
+      type: 'bool',
+      props: {
+        label: 'Remember used up quotas',
+        help: 'when the provider refuses a call because its quota is used up, the routers, load balancers and fallbacks go to the next provider until the quota starts again, on every node',
+      },
+    },
+    'quota_memory.scope': {
+      type: 'select',
+      props: {
+        label: 'A quota is for',
+        possibleValues: [
+          { label: 'The whole account', value: 'account' },
+          { label: 'Each model', value: 'model' },
+        ],
+      },
+    },
+    'quota_memory.reset.every': {
+      type: 'select',
+      props: {
+        label: 'Quota starts again every',
+        isClearable: true,
+        help: 'used when the provider refuses a call for a daily or a monthly quota, without saying when to come back',
+        possibleValues: [
+          { label: 'Hour', value: 'hour' },
+          { label: 'Day', value: 'day' },
+          { label: 'Week (on monday)', value: 'week' },
+          { label: 'Month (on the first)', value: 'month' },
+        ],
+      },
+    },
+    'quota_memory.reset.at': {
+      type: 'string',
+      props: { label: 'At', placeholder: '00:00' },
+    },
+    'quota_memory.reset.zone': {
+      type: 'string',
+      props: { label: 'Time zone', placeholder: 'UTC', help: 'the time zone of the provider, as America/Los_Angeles' },
+    },
+    quota_memory_state: {
+      type: QuotaMemoryView,
+      props: {},
+    },
     'connection.base_domain': {
       type: 'string',
       props: { label: 'Base domain' },

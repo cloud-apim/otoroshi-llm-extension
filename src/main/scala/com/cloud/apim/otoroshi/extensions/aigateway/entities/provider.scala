@@ -250,7 +250,10 @@ case class AiProvider(
                        healthcheck: ProviderHealthcheck = ProviderHealthcheck.disabled,
                        // whether a monitoring tool may push the state of the provider and of its targets
                        pushedState: Option[PushedStateSettings] = None,
+                       // whether a quota used up is remembered until it starts again
+                       quotaMemory: Option[QuotaMemorySettings] = None,
                      ) extends EntityLocationSupport with ModelEntity {
+  override def quotaExhausted(model: Option[String], now: Long): Boolean = QuotaMemory.exhausted(this, model, now).isDefined
   override def internalId: String               = id
   override def json: JsValue                    = AiProvider.format.writes(this)
   override def modelEntityType: ModelEntityType = ModelEntityTypes.Text
@@ -559,7 +562,8 @@ object AiProvider {
       "guardrails"        -> o.guardrails.json,
       "guardrails_fail_on_deny" -> o.guardrailsFailOnDeny,
       "healthcheck" -> o.healthcheck.json,
-    ) ++ o.pushedState.map(p => Json.obj("pushed_state" -> p.json)).getOrElse(Json.obj()) ++ Json.obj(
+    ) ++ o.pushedState.map(p => Json.obj("pushed_state" -> p.json)).getOrElse(Json.obj()) ++
+      o.quotaMemory.map(q => Json.obj("quota_memory" -> q.json)).getOrElse(Json.obj()) ++ Json.obj(
       "cache" -> Json.obj(
         "strategy"      -> o.cache.strategy,
         "ttl"           -> o.cache.ttl.toMillis,
@@ -587,6 +591,7 @@ object AiProvider {
         guardrailsFailOnDeny = json.select("guardrails_fail_on_deny").asOpt[Boolean].getOrElse(false),
         healthcheck = json.select("healthcheck").asOpt(using ProviderHealthcheck.format).getOrElse(ProviderHealthcheck.disabled),
         pushedState = json.select("pushed_state").asOpt[JsObject].flatMap(o => PushedStateSettings.format.reads(o).asOpt),
+        quotaMemory = json.select("quota_memory").asOpt[JsObject].map(QuotaMemorySettings.read),
         context = json.select("context").asOpt[JsObject].flatMap(o => ContextSettings.format.reads(o).asOpt).getOrElse(ContextSettings.empty),
         models = json.select("models").asOpt[JsObject].flatMap(o => ModelSettings.format.reads(o).asOpt).getOrElse(ModelSettings.empty),
         cache = CacheSettings(
@@ -772,6 +777,7 @@ object AiProvider {
           (for {
             _ <- ProviderTargets.validate(entity)
             _ <- PushedStateSettings.validateJson(body)
+            _ <- QuotaMemorySettings.validateJson(entity, body)
             _ <- Guardrails.validateJson("guardrails", body.select("guardrails").asOpt[JsValue].orElse(body.select("fences").asOpt[JsValue]))
           } yield entity) match {
             // the admin api answers with this status instead of a 500
