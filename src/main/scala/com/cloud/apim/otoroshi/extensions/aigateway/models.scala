@@ -18,6 +18,12 @@ import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success, Try}
 
+object ChatOptions {
+  // a whole number of the options of a provider. Some were saved as a text ("256"), it is the same limit
+  def int(options: JsValue, name: String): Option[Int] =
+    options.select(name).asOpt[Int].orElse(options.select(name).asOpt[String].flatMap(_.trim.toIntOption))
+}
+
 trait ChatOptions {
   //def temperature: Float
   //def topP: Float

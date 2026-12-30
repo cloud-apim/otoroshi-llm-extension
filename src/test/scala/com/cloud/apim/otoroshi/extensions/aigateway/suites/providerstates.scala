@@ -191,6 +191,11 @@ class ProviderStatesSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     admin("PUT", s"/providers/${p.id}/states", Json.obj("states" -> Json.arr(Json.obj("target" -> "gpu-2", "status" -> "draining", "ttl" -> 60000))))
     val cluster = admin("GET", "/cluster/provider-states")
     assertEquals(cluster.status, 200, cluster.body)
+    // it is about the providers of every organization: a key with limited rights reads the ones it can, one by one
+    val reader = adminApikey("states-cluster-reader", Json.arr(Json.obj("tenant" -> "default:rw", "teams" -> Json.arr("default:rw"))))
+    await(3.seconds)
+    assertEquals(admin("GET", s"/providers/${p.id}/states", auth = reader).status, 200)
+    assertEquals(admin("GET", "/cluster/provider-states", auth = reader).status, 403)
     val shared = cluster.json.select("states").as[Seq[JsObject]].find(_.select("provider").asOpt[String].contains(p.id)).get
     assertEquals(shared.select("target").asString, "gpu-2")
     assertEquals(shared.select("status").asString, "draining")

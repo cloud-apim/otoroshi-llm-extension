@@ -210,7 +210,7 @@ object XAiChatClientOptions {
   def fromJson(json: JsValue): XAiChatClientOptions = {
     XAiChatClientOptions(
       model = json.select("model").asOpt[String].getOrElse("grok-beta"),
-      max_tokens = json.select("max_tokens").asOpt[Int],
+      max_tokens = ChatOptions.int(json, "max_tokens"),
       n = json.select("n").asOpt[Int],
       temperature = json.select("temperature").asOpt[Float],
       topP = json.select("topP").asOpt[Float].orElse(json.select("top_p").asOpt[Float]),

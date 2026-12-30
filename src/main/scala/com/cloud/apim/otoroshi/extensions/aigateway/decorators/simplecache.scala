@@ -166,6 +166,8 @@ class ChatClientWithSimpleCacheMemory(originalProvider: AiProvider, val chatClie
   override def invoke(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     // its one token answer is no answer to cache, and a cached answer would not count what is sent now
     if (TokenCounting.is(attrs)) return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
+    // what was answered for a model is only for the ones who may use it
+    if (!ModelConstraints.takes(originalProvider, chatClient, originalBody, attrs)) return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
     // the endpoint is part of the key: a /responses answer is not interchangeable with a chat one
     val key = CacheKeys.forPrompt(kind, originalPrompt)
     ChatClientWithSimpleCacheMemory.cache.getIfPresent(key) match {
@@ -188,6 +190,7 @@ class ChatClientWithSimpleCacheMemory(originalProvider: AiProvider, val chatClie
   }
 
   override def invokeStream(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
+    if (!ModelConstraints.takes(originalProvider, chatClient, originalBody, attrs)) return chatClient.invokeStream(kind, originalPrompt, attrs, originalBody)
     val key = CacheKeys.forPrompt(kind, originalPrompt)
     ChatClientWithSimpleCacheMemory.stream_cache.getIfPresent(key) match {
       case Some((_, response, _)) => Source(response.toList).rightf
@@ -238,6 +241,8 @@ class ChatClientWithSimpleCacheRedis(originalProvider: AiProvider, val chatClien
   override def invoke(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     // its one token answer is no answer to cache, and a cached answer would not count what is sent now
     if (TokenCounting.is(attrs)) return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
+    // what was answered for a model is only for the ones who may use it
+    if (!ModelConstraints.takes(originalProvider, chatClient, originalBody, attrs)) return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
     val key = CacheKeys.forPrompt(kind, originalPrompt)
     redisGet(s"simple-cache:call:$key").flatMap {
       case Some(value) =>
@@ -266,6 +271,7 @@ class ChatClientWithSimpleCacheRedis(originalProvider: AiProvider, val chatClien
   }
 
   override def invokeStream(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
+    if (!ModelConstraints.takes(originalProvider, chatClient, originalBody, attrs)) return chatClient.invokeStream(kind, originalPrompt, attrs, originalBody)
     val key = CacheKeys.forPrompt(kind, originalPrompt)
     redisGet(s"simple-cache:stream:$key").flatMap {
       case Some(value) =>

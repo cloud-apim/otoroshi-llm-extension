@@ -247,7 +247,7 @@ object GroqChatClientOptions {
       model = json.select("model").asOpt[String].getOrElse(GroqModels.LLAMA_3_DEFAULT_8B),
       tools = json.select("tools").asOpt[Seq[JsValue]],
       tool_choice = json.select("tool_choice").asOpt[Seq[JsValue]],
-      max_tokens = json.select("max_tokens").asOpt[Int],
+      max_tokens = ChatOptions.int(json, "max_tokens"),
       temperature = json.select("temperature").asOpt[Float],
       topP = json.select("top_p").asOpt[Float],
       n = json.select("n").asOpt[Int],

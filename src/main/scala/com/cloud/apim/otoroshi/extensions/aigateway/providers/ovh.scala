@@ -266,7 +266,7 @@ object OVHAiEndpointsChatClientOptions {
   def fromJson(json: JsValue): OVHAiEndpointsChatClientOptions = {
     OVHAiEndpointsChatClientOptions(
       model = json.select("model").asOpt[String].getOrElse(OVHAiEndpointsModels.mixtral_8x22b_instruct_v01),
-      max_tokens = json.select("max_tokens").asOpt[Int],
+      max_tokens = ChatOptions.int(json, "max_tokens"),
       seed = json.select("seed").asOpt[Int],
       temperature = json.select("temperature").asOpt[Float],
       topP = json.select("topP").asOpt[Float],

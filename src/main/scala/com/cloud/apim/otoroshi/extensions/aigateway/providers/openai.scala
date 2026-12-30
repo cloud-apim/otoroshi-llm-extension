@@ -498,7 +498,7 @@ object OpenAiChatClientOptions {
   def fromJson(json: JsValue): OpenAiChatClientOptions = {
     OpenAiChatClientOptions(
       model = json.select("model").asOpt[String].getOrElse(OpenAiModels.GPT_4_O_MINI),
-      max_tokens = json.select("max_tokens").asOpt[Int],
+      max_tokens = ChatOptions.int(json, "max_tokens"),
       n = json.select("n").asOpt[Int],
       _temperature = json.select("temperature").asOpt[Float],
       _topP = json.select("topP").asOpt[Float].orElse(json.select("top_p").asOpt[Float]),

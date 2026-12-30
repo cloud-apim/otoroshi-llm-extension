@@ -282,7 +282,7 @@ object CohereAiChatClientOptions {
   def fromJson(json: JsValue): CohereAiChatClientOptions = {
     CohereAiChatClientOptions(
       model = json.select("model").asOpt[String].getOrElse(CohereAiModels.DEFAULT_COHERE_MODEL),
-      max_tokens = json.select("max_tokens").asOpt[Int],
+      max_tokens = ChatOptions.int(json, "max_tokens"),
       max_input_tokens = json.select("max_input_tokens").asOpt[Int],
       k = json.select("k").asOpt[Int],
       p = json.select("p").asOpt[Double],

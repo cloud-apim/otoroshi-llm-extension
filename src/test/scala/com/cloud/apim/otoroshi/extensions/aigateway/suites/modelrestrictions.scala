@@ -2,7 +2,7 @@ package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
 import com.cloud.apim.otoroshi.extensions.aigateway.LlmExtensionOneOtoroshiServerPerSuite
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{EmbeddingModelClientWithModels, ModelConstraints, ModelTarget, OcrModelClientWithModels}
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, EmbeddingModel, ModelSettings, OcrModel}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, CacheSettings, EmbeddingModel, ModelSettings, OcrModel}
 import com.cloud.apim.otoroshi.extensions.aigateway.{ChatMessage, ChatPrompt, Embedding, EmbeddingClientInputOptions, EmbeddingModelClient, EmbeddingResponse, EmbeddingResponseMetadata, OcrModelClient, OcrModelClientInputOptions, OcrModelClientResponse}
 import otoroshi.env.Env
 import otoroshi.models.{ApiKey, EntityLocation, PrivateAppsUser, RouteIdentifier}
@@ -229,6 +229,37 @@ class ModelRestrictionsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assert(decorated(open, both, Some("llama2")).isRight, "llama2 is allowed by the key and the user")
     assert(decorated(open, both, Some("qwen3")).isLeft, "qwen3 is refused by the key")
     assert(decorated(open, both, Some("mistral")).isLeft, "mistral is refused by the user")
+  }
+
+  test("a cached answer is only for the ones who may use its model") {
+    setup
+    given env: Env = otoroshi.env
+    given ec: ExecutionContext = otoroshi.executionContext
+    def attrs(key: ApiKey) = TypedMap(Keys.ApiKeyKey -> key)
+    val prompt = ChatPrompt(Seq(ChatMessage.userStrInput("something nobody asked before")))
+    val body = Json.obj("model" -> "qwen3")
+    val embeddings = EmbeddingModel(location = EntityLocation.default, id = "embedding_restrictions", name = "local", description = "", tags = Seq.empty, metadata = Map.empty,
+      provider = "all-minilm-l6-v2", config = Json.obj())
+    client.forLlmEntity("embedding-models").upsertEntity(embeddings).awaitf(10.seconds)
+    val simple = open.copy(id = "provider_restrictions_simple", name = "simple", cache = CacheSettings(strategy = "simple", ttl = 1.minute))
+    val semantic = open.copy(id = "provider_restrictions_semantic", name = "semantic", cache = CacheSettings(strategy = "semantic", ttl = 1.minute, embeddingRef = embeddings.id.some))
+    Seq(simple, semantic).foreach(p => client.forLlmEntity("providers").upsertEntity(p).awaitf(10.seconds))
+    await(3.seconds)
+    Seq(simple, semantic).foreach { p =>
+      def called(key: ApiKey) = ext.states.provider(p.id).get.getChatClient().get.call(prompt, attrs(key), body).awaitf(30.seconds)
+      chatCalls.set(0)
+      assert(called(free).isRight, p.name)
+      assert(called(free).isRight, p.name)
+      assertEquals(chatCalls.get(), 1, s"${p.name}: the second answer comes from the cache")
+      assertEquals(called(onlyLlama).left.toOption, Some(ModelConstraints.denied), p.name)
+      assertEquals(called(noQwen).left.toOption, Some(ModelConstraints.denied), p.name)
+      // for a stream too
+      def streamed(key: ApiKey) = ext.states.provider(p.id).get.getChatClient().get.stream(prompt, attrs(key), body).awaitf(30.seconds)
+      assertEquals(streamed(onlyLlama).left.toOption, Some(ModelConstraints.denied), p.name)
+      assertEquals(chatCalls.get(), 1, p.name)
+      assert(called(free).isRight, p.name)
+      assertEquals(chatCalls.get(), 1, s"${p.name}: still cached for the others")
+    }
   }
 
   test("a pattern can target the model of one provider") {
