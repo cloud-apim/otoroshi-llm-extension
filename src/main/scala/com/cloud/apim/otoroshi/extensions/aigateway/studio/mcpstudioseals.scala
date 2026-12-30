@@ -344,23 +344,96 @@ object McpAuditSeals {
     "unsigned_seals" -> (last.seq - signed.map(_.getLong("seq").longValue()).getOrElse(0L)),
   )
 
+  // a page of seals checked: the reports of its seals, the last one (what the next page is chained to), the algorithms
+  private final case class CheckedPage(seals: Seq[JsObject], last: Option[Head], algorithms: Seq[String])
+
+  // what a check found so far
+  private final case class Checked(listed: McpAuditListing, rows: Long, unsigned: Int, last: Option[Head], algorithms: Seq[String]) {
+    def add(page: CheckedPage, most: Int): Checked = Checked(
+      listed.add(page.seals, most),
+      rows + page.seals.map(_.select("count").asOpt[Long].getOrElse(0L)).sum,
+      unsigned + page.seals.count(_.select("warnings").asOpt[Seq[String]].exists(_.contains(NotSigned))),
+      page.last.orElse(last),
+      (algorithms ++ page.algorithms).distinct,
+    )
+  }
+
+  private val NotSigned = "not signed yet"
+
   /**
-   * Checks the seals of a trail of a tenant over a period (the ones holding rows of it, `maxSeals` at most): their
-   * hash, their chain, their rows read again, their signatures, and the signature that holds each of them (theirs, or
-   * the next one through the chain).
+   * Checks the seals of a trail of a tenant over a period (the ones holding rows of it), or the ones after the seal
+   * `after`: their hash, their chain, their rows read again, their signatures, and the signature that holds each of them
+   * (theirs, or the next one through the chain).
+   *
+   * They are read by pages of `pageSize`, for `within` at most: past it, the report is not `complete`, never `intact`,
+   * and `next` is the seal to go on after. It lists every seal checked up to `most` of them, then the ones with
+   * something to say only.
    */
-  def verify(s: UserAnalyticsExporterSettings, pool: Pool, keyOf: String => Option[McpAuditPublicKey], tenant: String, from: Instant, to: Instant, trail: Trail = Calls, maxSeals: Int = 200)(using ec: ExecutionContext): Future[JsObject] =
+  def verify(
+      s: UserAnalyticsExporterSettings,
+      pool: Pool,
+      keyOf: String => Option[McpAuditPublicKey],
+      tenant: String,
+      from: Instant,
+      to: Instant,
+      trail: Trail = Calls,
+      after: Long = 0L,
+      pageSize: Int = 200,
+      within: FiniteDuration = 1.day,
+      most: Int = McpAuditListing.Most
+  )(using ec: ExecutionContext): Future[JsObject] = {
+    val deadline = within.fromNow
+    val period = Seq(tenant, trail.name, OffsetDateTime.ofInstant(from, ZoneOffset.UTC), OffsetDateTime.ofInstant(to, ZoneOffset.UTC))
+    def leftAfter(seq: Long): Future[Long] =
+      run(pool, s"SELECT count(*) AS n FROM ${table(s)} WHERE tenant = $$1 AND trail = $$2 AND to_ts >= $$3 AND from_ts <= $$4 AND seq > $$5", period :+ java.lang.Long.valueOf(seq))
+        .map(_.headOption.map(_.getLong("n").longValue()).getOrElse(0L))
+    def pages(done: Checked): Future[(Checked, Long)] =
+      verifyPage(s, pool, keyOf, tenant, period, trail, done.last, done.last.map(_.seq).getOrElse(after), pageSize).flatMap { page =>
+        val checked = done.add(page, most)
+        if (page.seals.size < pageSize) Future.successful((checked, 0L))
+        else if (deadline.isOverdue()) leftAfter(checked.last.map(_.seq).getOrElse(after)).map(left => (checked, left))
+        else pages(checked)
+      }
     for {
-      _     <- ensureTable(s, pool)
-      seals <- run(pool, s"SELECT $Columns FROM ${table(s)} WHERE tenant = $$1 AND trail = $$2 AND to_ts >= $$3 AND from_ts <= $$4 ORDER BY seq LIMIT $maxSeals",
-        Seq(tenant, trail.name, OffsetDateTime.ofInstant(from, ZoneOffset.UTC), OffsetDateTime.ofInstant(to, ZoneOffset.UTC)))
+      _      <- ensureTable(s, pool)
+      // the seal the check goes on after, when it is still there
+      start  <- if (after <= 0) Future.successful(None)
+                else run(pool, s"SELECT seq, to_ts, to_id, hash FROM ${table(s)} WHERE tenant = $$1 AND trail = $$2 AND seq = $$3", Seq(tenant, trail.name, java.lang.Long.valueOf(after))).map(_.headOption.map(headOf))
+      (checked, left) <- pages(Checked(McpAuditListing.empty, 0L, 0, start, Seq.empty))
+      last   <- headOf(s, pool, trail, tenant)
+      signed <- lastSigned(s, pool, trail, tenant)
+      unsealed <- unsealedAfter(s, pool, trail, tenant, last)
+    } yield Json.obj(
+      "trail" -> trail.name,
+      "tenant" -> tenant,
+      "intact" -> (left == 0 && checked.listed.altered == 0),
+      "complete" -> (left == 0),
+      "checked" -> checked.listed.checked,
+      "left" -> left,
+      "next" -> checked.last.map(_.seq).getOrElse(after),
+      "rows" -> checked.rows,
+      "altered" -> checked.listed.altered,
+      "waiting_signature" -> checked.unsigned,
+      "seals" -> checked.listed.items,
+      "sealed_until" -> (if (last.seq == 0) JsNull else JsNumber(last.toTs.toInstant.toEpochMilli)).as[JsValue],
+      "last_seq" -> last.seq,
+      "unsealed" -> unsealed,
+      "period_algorithms" -> checked.algorithms.sorted,
+    ) ++ signingJson(signed, last)
+  }
+
+  // the first `pageSize` seals of a period after the seal `after`, chained to `prev` when it is known
+  private def verifyPage(s: UserAnalyticsExporterSettings, pool: Pool, keyOf: String => Option[McpAuditPublicKey], tenant: String, period: Seq[AnyRef], trail: Trail, prev: Option[Head], after: Long, pageSize: Int)(using ec: ExecutionContext): Future[CheckedPage] =
+    for {
+      seals <- run(pool, s"SELECT $Columns FROM ${table(s)} WHERE tenant = $$1 AND trail = $$2 AND to_ts >= $$3 AND from_ts <= $$4 AND seq > $$5 ORDER BY seq LIMIT $pageSize", period :+ java.lang.Long.valueOf(after))
       start <- seals.headOption.map(_.getLong("seq").longValue()) match {
+        case Some(_) if prev.isDefined => Future.successful(prev.get)
         case Some(seq) if seq > 1 =>
           run(pool, s"SELECT seq, to_ts, to_id, hash FROM ${table(s)} WHERE tenant = $$1 AND trail = $$2 AND seq = $$3", Seq(tenant, trail.name, java.lang.Long.valueOf(seq - 1)))
             .map(_.headOption.map(headOf).getOrElse(Head(-1L, Genesis.toTs, "", "")))
         case _ => Future.successful(Genesis)
       }
-      after <- seals.lastOption match {
+      following <- seals.lastOption match {
         case Some(last) if signaturesOf(last).isEmpty => sealsUpToSignature(s, pool, trail, tenant, last.getLong("seq").longValue())
         case _                                        => Future.successful(Seq.empty)
       }
@@ -402,19 +475,16 @@ object McpAuditSeals {
           }
         }
       }
-      last   <- headOf(s, pool, trail, tenant)
-      signed <- lastSigned(s, pool, trail, tenant)
-      unsealed <- unsealedAfter(s, pool, trail, tenant, last)
     } yield {
-      // the seals after the period, up to the signature that holds its last ones: their hash, their chain, that signature
-      val following = after.map { r =>
+      // the seals after these ones, up to the signature that holds the last of them: their hash, their chain, that signature
+      val holding = following.map { r =>
         val hash = r.getString("hash")
         val sigOk = signaturesOf(r).exists(sigs => McpAuditSignatures.check(sigs, messageOf(hash), keyOf).isEmpty)
         (r.getLong("seq").longValue(), hash, expectedHash(r, tenant, trail) == hash, sigOk)
       }
       // a seal is held by a signature when it is unchanged and signed itself, or chained to the next one, held
-      val chain = checked._2.map { case (j, hashOk, signedOk) => ((j \ "seq").as[Long], (j \ "hash").as[String], hashOk, signedOk) } ++ following
-      val prevOf: Map[Long, String] = (seals ++ after).map(r => r.getLong("seq").longValue() -> r.getString("prev_hash")).toMap
+      val chain = checked._2.map { case (j, hashOk, signedOk) => ((j \ "seq").as[Long], (j \ "hash").as[String], hashOk, signedOk) } ++ holding
+      val prevOf: Map[Long, String] = (seals ++ following).map(r => r.getLong("seq").longValue() -> r.getString("prev_hash")).toMap
       val held = chain.foldRight((Map.empty[Long, Boolean], Option.empty[(Long, Boolean)])) { case ((seq, hash, hashOk, signedOk), (acc, next)) =>
         val linked = next.exists { case (nseq, nheld) => nheld && nseq == seq + 1 && prevOf.get(nseq).contains(hash) }
         val h = hashOk && (signedOk || linked)
@@ -428,23 +498,11 @@ object McpAuditSeals {
         val unheld =
           if (isHeld || !(j \ "ok").as[Boolean]) Seq.empty
           else if (seq < lastSignature) Seq("no signature holds it: the chain up to the next signature is broken")
-          else Seq("not signed yet")
+          else Seq(NotSigned)
         val warnings = (j \ "warnings").as[Seq[String]] ++ unheld
         j ++ Json.obj("held" -> isHeld, "warnings" -> warnings)
       }
-      Json.obj(
-        "trail" -> trail.name,
-        "tenant" -> tenant,
-        "intact" -> results.forall(_.select("ok").asOpt[Boolean].contains(true)),
-        "checked" -> results.size,
-        "rows" -> results.map(_.select("count").asOpt[Int].getOrElse(0)).sum,
-        "altered" -> results.count(r => !r.select("ok").asOpt[Boolean].contains(true)),
-        "seals" -> results,
-        "sealed_until" -> (if (last.seq == 0) JsNull else JsNumber(last.toTs.toInstant.toEpochMilli)).as[JsValue],
-        "last_seq" -> last.seq,
-        "unsealed" -> unsealed,
-        "period_algorithms" -> (seals ++ after).flatMap(signaturesOf).flatMap(McpAuditSignatures.algsOf).distinct.sorted,
-      ) ++ signingJson(signed, last)
+      CheckedPage(results, seals.lastOption.map(headOf), (seals ++ following).flatMap(signaturesOf).flatMap(McpAuditSignatures.algsOf).distinct)
     }
 
   private def unsealedAfter(s: UserAnalyticsExporterSettings, pool: Pool, trail: Trail, tenant: String, head: Head)(using ec: ExecutionContext): Future[Long] =
@@ -478,9 +536,9 @@ object McpAuditSeals {
   /**
    * The seals of a trail of a tenant over a period as they are stored, from the first one of the period to `upTo` at
    * least (the head an anchor holds) and to the signature that holds the last of them, with the rows of each when
-   * `withRows`: what the verification script of the auditors reads.
+   * `withRows`: what the verification script of the auditors reads. A period with more than `maxSeals` is refused.
    */
-  def exportSeals(s: UserAnalyticsExporterSettings, pool: Pool, tenant: String, trail: Trail, from: Instant, to: Instant, upTo: Long, withRows: Boolean, maxSeals: Int = 2000)(using ec: ExecutionContext): Future[Seq[JsObject]] =
+  def exportSeals(s: UserAnalyticsExporterSettings, pool: Pool, tenant: String, trail: Trail, from: Instant, to: Instant, upTo: Long, withRows: Boolean, maxSeals: Int = McpAuditProof.MaxSeals)(using ec: ExecutionContext): Future[Seq[JsObject]] =
     for {
       _      <- ensureTable(s, pool)
       first  <- run(pool, s"SELECT min(seq) AS a, max(seq) AS b FROM ${table(s)} WHERE tenant = $$1 AND trail = $$2 AND to_ts >= $$3 AND from_ts <= $$4",
@@ -496,9 +554,10 @@ object McpAuditSeals {
         case None => Future.successful(Seq.empty[Row])
         case Some((a, b)) =>
           // the seal before the first one too: the chain of the first one starts from it
-          run(pool, s"SELECT $Columns FROM ${table(s)} WHERE tenant = $$1 AND trail = $$2 AND seq >= $$3 AND seq <= $$4 ORDER BY seq LIMIT $maxSeals",
+          run(pool, s"SELECT $Columns FROM ${table(s)} WHERE tenant = $$1 AND trail = $$2 AND seq >= $$3 AND seq <= $$4 ORDER BY seq LIMIT ${maxSeals + 1}",
             Seq(tenant, trail.name, java.lang.Long.valueOf(math.max(1L, a - 1)), java.lang.Long.valueOf(Seq(b, upTo, signed.getOrElse(0L)).max)))
       }
+      _       = McpAuditProof.within(seals.size, maxSeals, "seals")
       there  <- exists(pool, trail.source(s))
       out    <- seals.foldLeft(Future.successful((Option.empty[Row], Seq.empty[JsObject]))) { case (acc, row) =>
         acc.flatMap { case (prev, done) =>

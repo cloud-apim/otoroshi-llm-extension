@@ -75,6 +75,9 @@ trait McpStudioObserve extends McpStudioIdentity {
     } yield result
   }
 
+  // how long a call checks each trail, and the anchors, before it answers what is left
+  private val CheckFor = scala.concurrent.duration.FiniteDuration(5, java.util.concurrent.TimeUnit.SECONDS)
+
   // the seals of the audit trail live in the database of the user analytics, read on the leader
   private def withAnalyticsDb(f: (otoroshi.next.analytics.exporter.UserAnalyticsExporterSettings, io.vertx.sqlclient.Pool) => Future[JsObject]): Future[Result] =
     if (!(environment.clusterConfig.mode.isOff || environment.clusterConfig.mode.isLeader)) throw notFound("leader-only endpoint")
@@ -115,26 +118,30 @@ trait McpStudioObserve extends McpStudioIdentity {
       }
     },
     // the seals of a period checked again (signatures, hashes, chain, and their rows read again), for each trail, and
-    // the anchors that hold them (timestamps, copies)
+    // the anchors that hold them (timestamps, copies). A long period takes several calls: the answer is not `complete`,
+    // and its `next` is what the next call gives as `after` to go on
     route("POST", "/workspaces/:id/audit/_verify", wantsBody = true) {
       withWorkspace { ws =>
         val to = call.form.select("to").asOpt[Long].map(java.time.Instant.ofEpochMilli).getOrElse(java.time.Instant.now())
         val from = call.form.select("from").asOpt[Long].map(java.time.Instant.ofEpochMilli).getOrElse(to.minusSeconds(24 * 3600))
+        val after = (what: String) => call.form.select("after").select(what).asOpt[Long].filter(_ > 0).getOrElse(0L)
         val config = McpStudioConfig.current(environment)
         withAnalyticsDb { (s, pool) =>
           for {
             keyOf    <- McpAuditSigners.lookup(environment)
             internal <- McpAuditSigners.timestampCertificates(environment)
-            calls    <- McpAuditSeals.verify(s, pool, keyOf, ws.tenant, from, to, McpAuditSeals.Calls)
-            payloads <- McpAuditSeals.verify(s, pool, keyOf, ws.tenant, from, to, McpAuditSeals.Payloads)
+            calls    <- McpAuditSeals.verify(s, pool, keyOf, ws.tenant, from, to, McpAuditSeals.Calls, after = after("calls"), within = CheckFor)
+            payloads <- McpAuditSeals.verify(s, pool, keyOf, ws.tenant, from, to, McpAuditSeals.Payloads, after = after("payloads"), within = CheckFor)
             copier   <- McpAuditAnchoring.copier(environment, config)
             // the anchors made during the period, and the day after it: the ones that hold its seals
-            anchors  <- McpAuditAnchors.verify(s, pool, keyOf, ws.tenant, from, to.plusSeconds(24 * 3600), config.timestamps.map(_.trusted).getOrElse(Seq.empty), internal, config.timestamps.isDefined, copier)
+            anchors  <- McpAuditAnchors.verify(s, pool, keyOf, ws.tenant, from, to.plusSeconds(24 * 3600), config.timestamps.map(_.trusted).getOrElse(Seq.empty), internal, config.timestamps.isDefined, copier, after = after("anchors"), within = CheckFor)
           } yield {
             val trails = Seq(calls) ++ (if (config.sealsPayloads || payloads.select("last_seq").asOpt[Long].exists(_ > 0)) Seq(payloads) else Seq.empty)
             Json.obj(
               "tenant" -> ws.tenant,
               "intact" -> (trails.forall(_.select("intact").asOpt[Boolean].contains(true)) && anchors.select("intact").asOpt[Boolean].contains(true)),
+              "complete" -> Seq(calls, payloads, anchors).forall(_.select("complete").asOpt[Boolean].contains(true)),
+              "next" -> Json.obj("calls" -> calls.select("next").as[Long], "payloads" -> payloads.select("next").as[Long], "anchors" -> anchors.select("next").as[Long]),
               "trails" -> trails,
               "anchors" -> anchors,
             )
@@ -157,12 +164,14 @@ trait McpStudioObserve extends McpStudioIdentity {
       }
     },
     // what an auditor checks away from the gateway (scripts/mcp-audit-verify.mjs): the seals of a period, up to the
-    // ones the anchors hold, their rows when asked (`rows=true`), the anchors, the public keys
+    // ones the anchors hold, their rows when asked (`rows=true`), the anchors, the public keys. The trail is the one of
+    // the organization: its rows are for who reads all of it
     route("GET", "/workspaces/:id/audit/_proof") {
       withWorkspace { ws =>
         val to = call.request.getQueryString("to").flatMap(_.toLongOption).map(java.time.Instant.ofEpochMilli).getOrElse(java.time.Instant.now())
         val from = call.request.getQueryString("from").flatMap(_.toLongOption).map(java.time.Instant.ofEpochMilli).getOrElse(to.minusSeconds(24 * 3600))
         val withRows = call.flag("rows")
+        if (withRows && !readsAllOf(ws.tenant)) throw forbidden("the rows of the proof are the calls of the whole organization: only who can read all of it gets them")
         val config = McpStudioConfig.current(environment)
         withAnalyticsDb { (s, pool) =>
           for {

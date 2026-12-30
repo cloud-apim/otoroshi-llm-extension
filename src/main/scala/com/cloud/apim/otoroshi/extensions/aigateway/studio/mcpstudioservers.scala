@@ -99,7 +99,7 @@ trait McpStudioServers extends McpStudioApiCore {
       case _ => throw notFound("server not found")
     }
 
-  private def routeOf(server: JsObject)(using call: AiStudioApiRequest): Future[Option[JsObject]] =
+  protected def routeOf(server: JsObject)(using call: AiStudioApiRequest): Future[Option[JsObject]] =
     Routes.get(metaOf(server, MetaRoute).getOrElse(routeIdOfServer(McpVirtualServers.idOf(server))))
 
   private def configOf(server: JsObject): JsObject = objOf(server.select("config"))
@@ -369,20 +369,23 @@ trait McpStudioServers extends McpStudioApiCore {
   // the url of a server on one of its other addresses
   protected def urlOnHost(host: String, exposure: Exposure, config: McpStudioConfig): String = s"${publicBaseOf(Exposure(host, exposure.base), config)}/mcp"
 
+  // the plugins added to the route of a server from the console, the ones the studio does not manage
+  protected def addedPluginsOf(route: JsObject): Seq[JsObject] = {
+    val all = pluginsOf(route)
+    // the first instance of a protection plugin is the studio's, the others were added from the console
+    all.zipWithIndex.filterNot { case (p, i) =>
+      val id = p.select("plugin").asOptString.getOrElse("")
+      studioPlugins.contains(id) && (!protectionPlugins.contains(id) || all.indexWhere(_.select("plugin").asOptString.contains(id)) == i)
+    }.map(_._1)
+  }
+
   // the plugins of the route of a server, the ones added from the console kept between the studio ones
   private def routePlugins(ws: Workspace, serverId: String, slug: String, mode: String, challenge: Option[String], existing: Option[JsObject], allowed: Seq[String], blocked: Seq[String], otherHosts: Seq[String], protection: Option[JsObject]): JsArray = {
     val config = McpStudioConfig.current(environment)
     val exposure = exposureOf(slug, config)
     val oauth = mode == "oauth"
     val challengePaths = if (challenge.isDefined && exposure.ownHost) Seq(OpenAiChallengePath) else Seq.empty
-    val foreign = existing.map { r =>
-      val all = pluginsOf(r)
-      // the first instance of a protection plugin is the studio's, the others were added from the console
-      all.zipWithIndex.filterNot { case (p, i) =>
-        val id = p.select("plugin").asOptString.getOrElse("")
-        studioPlugins.contains(id) && (!protectionPlugins.contains(id) || all.indexWhere(_.select("plugin").asOptString.contains(id)) == i)
-      }.map(_._1)
-    }.getOrElse(Seq.empty)
+    val foreign = existing.map(addedPluginsOf).getOrElse(Seq.empty)
     def only(paths: Seq[String])(p: JsObject): JsObject = p ++ Json.obj("include" -> paths)
     val head = Seq(
       pluginInstance(IpAllowPlugin, Json.obj("addresses" -> allowed), Json.obj("validate_access" -> 0), enabled = allowed.nonEmpty),
@@ -413,10 +416,11 @@ trait McpStudioServers extends McpStudioApiCore {
     JsArray(head ++ foreign ++ tail)
   }
 
-  private def serverRoute(ws: Workspace, serverId: String, slug: String, name: String, description: String, enabled: Boolean, mode: String, challenge: Option[String], existing: Option[JsObject], allowed: Seq[String], blocked: Seq[String], otherHosts: Seq[String], protection: Option[JsObject]): JsObject = {
+  // `like`: the route a new one starts from (its plugins, groups, tags, metadata, client), else the template of the gateway
+  private def serverRoute(ws: Workspace, serverId: String, slug: String, name: String, description: String, enabled: Boolean, mode: String, challenge: Option[String], existing: Option[JsObject], allowed: Seq[String], blocked: Seq[String], otherHosts: Seq[String], protection: Option[JsObject], like: Option[JsObject]): JsObject = {
     val config = McpStudioConfig.current(environment)
     val exposure = exposureOf(slug, config)
-    val template = existing.getOrElse(Routes.template())
+    val template = existing.orElse(like).getOrElse(Routes.template())
     val frontend = objOf(template.select("frontend"))
     val backend = objOf(template.select("backend"))
     template ++ Json.obj(
@@ -441,7 +445,7 @@ trait McpStudioServers extends McpStudioApiCore {
         "rewrite" -> false,
         "load_balancing" -> Json.obj("type" -> "RoundRobin"),
       )),
-      "plugins" -> routePlugins(ws, serverId, slug, mode, challenge, existing, allowed, blocked, otherHosts, protection),
+      "plugins" -> routePlugins(ws, serverId, slug, mode, challenge, existing.orElse(like), allowed, blocked, otherHosts, protection),
     )
   }
 
@@ -489,9 +493,10 @@ trait McpStudioServers extends McpStudioApiCore {
   /**
    * Creates or updates a server: what the form gives replaces what the server had, what it leaves out is kept, as
    * is anything set on the virtual server or its route from the Otoroshi console. `sharedHosts` are hosts it may
-   * take while another server still answers on them: a switch of versions moves addresses without a gap.
+   * take while another server still answers on them: a switch of versions moves addresses without a gap. `like` is the
+   * server a new one starts from: what was set from the console on it and on its route is on the new one too.
    */
-  protected def saveServer(ws: Workspace, form: JsObject, existing: Option[JsObject], sharedHosts: Seq[String] = Seq.empty)(using call: AiStudioApiRequest): Future[JsObject] = {
+  protected def saveServer(ws: Workspace, form: JsObject, existing: Option[JsObject], sharedHosts: Seq[String] = Seq.empty, like: Option[JsObject] = None)(using call: AiStudioApiRequest): Future[JsObject] = {
     writable(ws)
     val config = McpStudioConfig.current(environment)
     val prev = existing.getOrElse(Json.obj())
@@ -532,6 +537,7 @@ trait McpStudioServers extends McpStudioApiCore {
       functionRefs = strings(form, "functions").getOrElse(stringsOf(current.select("refs")))
       _ = functionRefs.filterNot(functions.map(Functions.idOf).contains).headOption.foreach(f => throw badRequest(s"the function '$f' does not belong to this workspace"))
       route <- existing.map(_ => routeOf(prev)).getOrElse(Future.successful(None))
+      likeRoute <- like.map(routeOf).getOrElse(Future.successful(None))
       exposure = exposureOf(slug, config)
       // the other addresses: the ones given, else the ones the route had (read with the paths it had)
       otherHosts = (if (has(form, "domains")) strings(form, "domains").getOrElse(Seq.empty) else otherHostsOf(route, exposureOf(metaOf(prev, MetaSlug).getOrElse(slug), config)))
@@ -541,7 +547,7 @@ trait McpStudioServers extends McpStudioApiCore {
       _ <- checkHostsFree(otherHosts.filterNot(sharedHosts.contains), exposure.base, existing.map(_ => routeIdOfServer(serverId)))
       allowed = strings(form, "allowed_ip_addresses").getOrElse(ipAddressesOf(route, IpAllowPlugin)).map(_.trim).filter(_.nonEmpty)
       blocked = strings(form, "blocked_ip_addresses").getOrElse(ipAddressesOf(route, IpBlockPlugin)).map(_.trim).filter(_.nonEmpty)
-      base = existing.getOrElse(McpVirtualServers.template())
+      base = existing.getOrElse(McpVirtualServers.template() ++ like.map(s => Json.obj("config" -> configOf(s))).getOrElse(Json.obj()))
       opaqueToken = boolean(auth, "opaque_token").getOrElse(current.select("opaque_token").asOptBoolean.getOrElse(false))
       useIntrospection = boolean(auth, "use_introspection").getOrElse(current.select("use_introspection").asOptBoolean.getOrElse(false))
       // checked by default, when something tells the audience of the tokens
@@ -599,7 +605,7 @@ trait McpStudioServers extends McpStudioApiCore {
       )
       saved <- if (existing.isDefined) McpVirtualServers.update(entity) else McpVirtualServers.create(entity)
       _ <- ensureGroup(ws)
-      routeEntity = serverRoute(ws, serverId, slug, name, description, enabled, mode, challenge, route, allowed, blocked, otherHosts, obj(form, "protection"))
+      routeEntity = serverRoute(ws, serverId, slug, name, description, enabled, mode, challenge, route, allowed, blocked, otherHosts, obj(form, "protection"), likeRoute)
       savedRoute <- (if (route.isDefined) Routes.update(routeEntity) else Routes.create(routeEntity)).recoverWith { case e: Throwable =>
         // a server never stays without its route
         (if (existing.isEmpty) McpVirtualServers.delete(serverId).recover { case _ => () } else ().vfuture).flatMap(_ => Future.failed(e))

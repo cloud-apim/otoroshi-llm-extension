@@ -657,9 +657,13 @@ object McpAuditAnchors {
       doc.select("prev_hash").asOpt[String].contains(r.getString("prev_hash")) &&
       doc.select("timestamps").asOpt[Seq[JsObject]].getOrElse(Seq.empty).flatMap(_.select("token").asOpt[String]) == timestampsOf(r).flatMap(_.select("token").asOpt[String])
 
+  // a page of anchors checked, its last anchor (what the next page is chained to), and the last one done
+  private final case class CheckedPage(anchors: Seq[JsObject], last: Option[(Long, String)], done: Option[Row])
+
   /**
-   * Checks the anchors of a tenant made from `from` to `to` (`maxAnchors` at most): their hash, signatures and chain,
-   * the seals they hold against the seals of the table, their timestamps, and their copy in the bucket.
+   * Checks the anchors of a tenant made from `from` to `to`, or the ones after the anchor `after`: their hash, signatures
+   * and chain, the seals they hold against the seals of the table, their timestamps, and their copy in the bucket. Read by
+   * pages, for `within` at most, and reported the way the seals are (see `McpAuditSeals.verify`).
    */
   def verify(
       s: UserAnalyticsExporterSettings,
@@ -672,13 +676,81 @@ object McpAuditAnchors {
       internal: Seq[X509Certificate],
       stamped: Boolean,
       copier: Option[McpAuditCopier],
-      maxAnchors: Int = 100
-  )(using ec: ExecutionContext): Future[JsObject] =
+      after: Long = 0L,
+      pageSize: Int = 100,
+      within: FiniteDuration = 1.day,
+      most: Int = McpAuditListing.Most
+  )(using ec: ExecutionContext): Future[JsObject] = {
+    val deadline = within.fromNow
+    def pages(listed: McpAuditListing, prev: Option[(Long, String)], done: Option[Row]): Future[(McpAuditListing, Long, Long, Option[Row])] = {
+      val seq = prev.map(_._1).getOrElse(after)
+      verifyPage(s, pool, keyOf, tenant, from, to, trusted, internal, stamped, copier, prev, seq, pageSize).flatMap { page =>
+        val all = listed.add(page.anchors, most)
+        val next = page.last.map(_._1).getOrElse(seq)
+        val lastDone = page.done.orElse(done)
+        if (page.anchors.size < pageSize) Future.successful((all, next, 0L, lastDone))
+        else if (deadline.isOverdue())
+          run(pool, s"SELECT count(*) AS n FROM ${table(s)} WHERE tenant = $$1 AND anchored_at >= $$2 AND anchored_at <= $$3 AND seq > $$4", Seq(tenant, odt(from), odt(to), java.lang.Long.valueOf(next)))
+            .map(r => (all, next, r.headOption.map(_.getLong("n").longValue()).getOrElse(0L), lastDone))
+        else pages(all, page.last, lastDone)
+      }
+    }
     for {
       _       <- ensureTables(s, pool)
-      rows    <- run(pool, s"SELECT $Columns FROM ${table(s)} WHERE tenant = $$1 AND anchored_at >= $$2 AND anchored_at <= $$3 ORDER BY seq LIMIT $maxAnchors",
-        Seq(tenant, odt(from), odt(to)))
+      // the anchor the check goes on after, when it is still there
+      start   <- if (after <= 0) Future.successful(None)
+                 else run(pool, s"SELECT seq, hash FROM ${table(s)} WHERE tenant = $$1 AND seq = $$2", Seq(tenant, java.lang.Long.valueOf(after))).map(_.headOption.map(r => (r.getLong("seq").longValue(), r.getString("hash"))))
+      (listed, seq, left, done) <- pages(McpAuditListing.empty, start, None)
+      lastRow <- lastOf(s, pool, tenant)
+      lastSeq  = lastRow.map(_.getLong("seq").longValue()).getOrElse(0L)
+      // an anchor after the last one of the table in the bucket: the last ones were removed
+      next    <- copier match {
+        case None    => Future.successful(None)
+        case Some(c) => c.get(pathOf(tenant, lastSeq + 1)).map(Some(_))
+      }
+    } yield {
+      val generalIssues = next match {
+        case Some(Right(Some(_))) => Seq(s"${copier.map(_.describe).getOrElse("the bucket")} holds the anchor ${lastSeq + 1}, the table ends at the anchor $lastSeq: anchors were removed")
+        case _                    => Seq.empty
+      }
+      Json.obj(
+        "tenant" -> tenant,
+        "intact" -> (left == 0 && generalIssues.isEmpty && listed.altered == 0),
+        "complete" -> (left == 0),
+        "checked" -> listed.checked,
+        "left" -> left,
+        "next" -> seq,
+        "altered" -> listed.altered,
+        "anchors" -> listed.items,
+        "issues" -> generalIssues,
+        "stamped" -> stamped,
+        "copies" -> copier.map(c => JsString(c.describe)).getOrElse(JsNull).as[JsValue],
+        "last_seq" -> lastSeq,
+      ) ++ anchoredUntil(done)
+    }
+  }
+
+  // the first `pageSize` anchors of a period after the anchor `after`, chained to `chained` when it is known
+  private def verifyPage(
+      s: UserAnalyticsExporterSettings,
+      pool: Pool,
+      keyOf: String => Option[McpAuditPublicKey],
+      tenant: String,
+      from: Instant,
+      to: Instant,
+      trusted: Seq[X509Certificate],
+      internal: Seq[X509Certificate],
+      stamped: Boolean,
+      copier: Option[McpAuditCopier],
+      chained: Option[(Long, String)],
+      after: Long,
+      pageSize: Int
+  )(using ec: ExecutionContext): Future[CheckedPage] =
+    for {
+      rows    <- run(pool, s"SELECT $Columns FROM ${table(s)} WHERE tenant = $$1 AND anchored_at >= $$2 AND anchored_at <= $$3 AND seq > $$4 ORDER BY seq LIMIT $pageSize",
+        Seq(tenant, odt(from), odt(to), java.lang.Long.valueOf(after)))
       before  <- rows.headOption.map(_.getLong("seq").longValue()).filter(_ > 1) match {
+        case Some(_) if chained.isDefined => Future.successful(chained)
         case Some(seq) => run(pool, s"SELECT seq, hash FROM ${table(s)} WHERE tenant = $$1 AND seq = $$2", Seq(tenant, java.lang.Long.valueOf(seq - 1))).map(_.headOption.map(r => (r.getLong("seq").longValue(), r.getString("hash"))).orElse(Some((-1L, ""))))
         case None      => Future.successful(Some((0L, McpAuditSeals.Zero)))
       }
@@ -693,13 +765,6 @@ object McpAuditAnchors {
           rows.foldLeft(Future.successful(Map.empty[Long, Either[String, Option[ByteString]]])) { (acc, r) =>
             acc.flatMap(m => c.get(pathOf(tenant, r.getLong("seq").longValue())).map(res => m + (r.getLong("seq").longValue() -> res)))
           }
-      }
-      lastRow <- lastOf(s, pool, tenant)
-      lastSeq  = lastRow.map(_.getLong("seq").longValue()).getOrElse(0L)
-      // an anchor after the last one of the table in the bucket: the last ones were removed
-      next    <- copier match {
-        case None    => Future.successful(None)
-        case Some(c) => c.get(pathOf(tenant, lastSeq + 1)).map(Some(_))
       }
     } yield {
       var prev = before
@@ -782,35 +847,50 @@ object McpAuditAnchors {
           "warnings" -> warnings.result().distinct,
         )
       }
-      val generalIssues = next match {
-        case Some(Right(Some(_))) => Seq(s"${copier.map(_.describe).getOrElse("the bucket")} holds the anchor ${lastSeq + 1}, the table ends at the anchor $lastSeq: anchors were removed")
-        case _                    => Seq.empty
-      }
-      val done = rows.reverse.find(r => doneOf(r, stamped, copier.isDefined))
-      Json.obj(
-        "tenant" -> tenant,
-        "intact" -> (generalIssues.isEmpty && results.forall(_.select("ok").asOpt[Boolean].contains(true))),
-        "checked" -> results.size,
-        "altered" -> results.count(r => !r.select("ok").asOpt[Boolean].contains(true)),
-        "anchors" -> results,
-        "issues" -> generalIssues,
-        "stamped" -> stamped,
-        "copies" -> copier.map(c => JsString(c.describe)).getOrElse(JsNull).as[JsValue],
-        "last_seq" -> lastSeq,
-      ) ++ anchoredUntil(done)
+      CheckedPage(results, rows.lastOption.map(r => (r.getLong("seq").longValue(), r.getString("hash"))), rows.reverse.find(r => doneOf(r, stamped, copier.isDefined)))
     }
 
-  /** the anchors of a tenant made from `from` to `to`, as documents, for the auditors */
-  def exportAnchors(s: UserAnalyticsExporterSettings, pool: Pool, tenant: String, from: Instant, to: Instant, maxAnchors: Int = 500)(using ec: ExecutionContext): Future[Seq[JsObject]] =
+  /** the anchors of a tenant made from `from` to `to`, as documents, for the auditors: more than `maxAnchors` are refused */
+  def exportAnchors(s: UserAnalyticsExporterSettings, pool: Pool, tenant: String, from: Instant, to: Instant, maxAnchors: Int = McpAuditProof.MaxAnchors)(using ec: ExecutionContext): Future[Seq[JsObject]] =
     ensureTables(s, pool).flatMap { _ =>
-      run(pool, s"SELECT $Columns FROM ${table(s)} WHERE tenant = $$1 AND anchored_at >= $$2 AND anchored_at <= $$3 ORDER BY seq LIMIT $maxAnchors", Seq(tenant, odt(from), odt(to)))
-        .map(_.map(documentOf))
+      run(pool, s"SELECT $Columns FROM ${table(s)} WHERE tenant = $$1 AND anchored_at >= $$2 AND anchored_at <= $$3 ORDER BY seq LIMIT ${maxAnchors + 1}", Seq(tenant, odt(from), odt(to))).map { rows =>
+        McpAuditProof.within(rows.size, maxAnchors, "anchors")
+        rows.map(documentOf)
+      }
     }
 }
 
+/** what a check lists: everything up to `most`, then what has something to say only (what is altered first) */
+final case class McpAuditListing(items: Seq[JsObject], checked: Int, altered: Int) {
+  private def ok(o: JsObject): Boolean = o.select("ok").asOpt[Boolean].contains(true)
+  def add(more: Seq[JsObject], most: Int): McpAuditListing = {
+    val all = items ++ more
+    val count = checked + more.size
+    val listed =
+      if (count <= most) all
+      else {
+        val (fine, broken) = all.partition(ok)
+        val kept = broken.take(most)
+        (kept ++ fine.filter(_.select("warnings").asOpt[Seq[String]].exists(_.nonEmpty)).take(most - kept.size)).sortBy(_.select("seq").asOpt[Long].getOrElse(0L))
+      }
+    McpAuditListing(listed, count, altered + more.count(o => !ok(o)))
+  }
+}
+
+object McpAuditListing {
+  val Most = 200
+  val empty: McpAuditListing = McpAuditListing(Seq.empty, 0, 0)
+}
+
 object McpAuditProof {
-  // the rows that go with their seals in a proof, at most: past them, a shorter period
+  // what goes in a proof, at most: past it, a shorter period. The seals of a week and the anchors of two months, with
+  // the default intervals
+  val MaxSeals = 10000
+  val MaxAnchors = 2000
+  // the rows that go with their seals
   val MaxRows = 50000
+  def within(count: Int, max: Int, what: String): Unit =
+    if (count > max) throw AiStudioApiError.badRequest(s"this period has more than $max $what, the most a proof holds: narrow the period")
   def pemOf(cert: X509Certificate): String = McpAuditCrypto.pem("CERTIFICATE", cert.getEncoded)
 }
 

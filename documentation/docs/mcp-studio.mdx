@@ -338,7 +338,11 @@ The audit trail says up to when it is sealed and signed. **Verify the period** c
 period again — their chain, the signatures that hold them — and reads their calls and payloads again:
 a call changed (even one column, the tool or the status), an answer of a tool rewritten, a row removed,
 or added afterwards in a sealed period shows, with the seal it breaks. A trail sealed long after its
-calls (sealing turned on later, or stopped for a while) says so too.
+calls (sealing turned on later, or stopped for a while) says so too. A long period is checked by parts,
+one after the other until its end: it is only said intact once all its seals are checked.
+
+The audit trail that is sealed is the one of the organization, every workspace together. Whoever reads a
+workspace sees how far it is sealed and can check it (counts, dates and hashes).
 
 #### Post-quantum signatures
 
@@ -398,7 +402,10 @@ trail and the proof say so, and the copies of the bucket are what stays out of i
 #### Proof for an auditor
 
 **Proof** downloads the seals of the period, their rows, the anchors that hold them, the public keys
-and the certificates of the timestamp authorities. An auditor checks it away from the gateway, with
+and the certificates of the timestamp authorities. The rows are the calls of the whole organization:
+they are in the proof of a user who can read all of it (every team, read only is enough), the others
+get the seals and the anchors without them. A proof holds 10,000 seals, 2,000 anchors and 50,000 rows at
+most: past them, narrow the period. An auditor checks it away from the gateway, with
 node 24 and openssl only (3.5 or later for the post-quantum timestamps), against the copies of the
 bucket and the root certificate of the authority they trust:
 
@@ -460,16 +467,18 @@ OpenAI keeps a published app on its URL, and keeps serving the published version
 next one. MCP Studio gives each version a server of its own, and moves the address when the time comes:
 
 - **prepare the next version**: a copy of the live server — its functions and apps copied, its sources
-  shared or copied — on an address of its own (`<server>-review`), with the same keys and the same
-  domain token. Change it freely, the store keeps calling the live one; submit it for review on its own
+  shared or copied — on an address of its own (`<server>-review`), with the same keys, the same
+  domain token, and what was set on it from the console: settings of the server, plugins of its route. Change it freely, the store keeps calling the live one; submit it for review on its own
   address;
-- **see what changes**: new tools (OpenAI holds them until it approves them), removed tools, and tools
-  whose description, schemas, effects or app changed;
+- **see what changes**: new tools (OpenAI holds them until it approves them), removed tools, tools
+  whose description, schemas, effects or app changed, and the plugins of the two routes that differ;
 - **switch** when the review is done, now or at a date and time: the next version takes the addresses
   of the live one without a gap, its alerts follow, and the version it replaces stays on a versioned
   address (`<server>-v1`) for the time you choose, to **roll back** in one click;
 - then the old version is **retired**: its server, its route, and the copies made for it that nothing
-  uses any more. A switch that would not pass the checks of the app directory waits for you.
+  uses any more. A switch that would not pass the checks of the app directory waits for you, and so
+  does one to a version whose route lacks a plugin of the live one (added there in the meantime, for
+  instance), or has it with other settings.
 
 Every step is kept in the history of the publication, and the list of servers shows which one is in the
 store, in review or previous.

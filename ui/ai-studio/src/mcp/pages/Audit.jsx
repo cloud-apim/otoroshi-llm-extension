@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
-import { useWorkspace } from '../App';
+import { useEffect, useRef, useState } from 'react';
+import { useCan, useWorkspace } from '../App';
 import { Badge, Card, CopyButton, Empty, Field, Loading, PageHeader, Select, TextInput, useAsync } from '../../components/ui';
 import { Icon } from '../../components/icons';
 import { itemsOf, scalarOf } from '../../lib/analytics';
 import { fmtDate, fmtInt, fmtMs, fmtRelative } from '../../lib/format';
 import { backend } from '../../lib/backend';
+import { checkPeriod } from '../lib/audit';
 import { JsonBlock } from '../components/toolresult';
 import { barsOf, mcpQuery, ObserveBar, QueryState, useObserve } from '../components/observe';
 import { useQueryState } from '../../lib/router';
@@ -332,7 +333,16 @@ function IntegrityStrip({ workspace, period }) {
   const [report, setReport] = useState(null);
   const [checking, setChecking] = useState(false);
   const [exporting, setExporting] = useState(false);
-  useEffect(() => setReport(null), [period]);
+  const can = useCan();
+  // the period being checked: a check stops when another period is picked, or the page left
+  const current = useRef(period);
+  useEffect(() => {
+    current.current = period;
+    setReport(null);
+    return () => {
+      current.current = null;
+    };
+  }, [period]);
   const s = status.data;
   if (!s || s.error) return null;
   if (!s.enabled && !s.last) {
@@ -345,18 +355,27 @@ function IntegrityStrip({ workspace, period }) {
   }
   const trails = (s.trails || []).filter((t) => t.trail === 'calls' || t.last || t.enabled || t.unsealed > 0);
   const verify = () => {
+    const bounds = boundsOf(period);
     setChecking(true);
-    backend
-      .run('audit.verify', workspace.id, { body: boundsOf(period) })
-      .then(setReport)
-      .catch((e) => setReport({ error: e.message }))
+    setReport(null);
+    checkPeriod(
+      (after) => backend.run('audit.verify', workspace.id, { body: { ...bounds, after } }),
+      (r) => {
+        if (current.current !== period) return false;
+        setReport(r);
+        return true;
+      }
+    )
+      .catch((e) => current.current === period && setReport({ error: e.message }))
       .finally(() => setChecking(false));
   };
+  // the rows of the proof are the calls of the whole organization
+  const withRows = can('audit:rows');
   const proof = () => {
     const { from, to } = boundsOf(period);
     setExporting(true);
     backend
-      .run('audit.proof', workspace.id, { query: { from, to, rows: 'true' } })
+      .run('audit.proof', workspace.id, { query: { from, to, rows: withRows ? 'true' : 'false' } })
       .then((json) => download(json, `audit-proof-${workspace.id}-${new Date(from).toISOString().slice(0, 10)}.json`))
       .catch((e) => setReport({ error: e.message }))
       .finally(() => setExporting(false));
@@ -365,15 +384,16 @@ function IntegrityStrip({ workspace, period }) {
   const brokenSeals = ok ? report.trails.flatMap((t) => t.seals.filter((x) => !x.ok).map((x) => ({ ...x, trail: t.trail }))) : [];
   const brokenAnchors = ok && report.anchors ? report.anchors.anchors.filter((x) => !x.ok) : [];
   const sealWarnings = ok ? report.trails.flatMap((t) => t.seals.flatMap((x) => x.warnings.filter((w) => w !== 'not signed yet'))) : [];
-  const unsignedInPeriod = ok ? report.trails.reduce((n, t) => n + t.seals.filter((x) => x.warnings.includes('not signed yet')).length, 0) : 0;
+  const unsignedInPeriod = ok ? report.trails.reduce((n, t) => n + (t.waiting_signature || 0), 0) : 0;
   const warnings = [
     ...new Set([...sealWarnings, ...(ok && report.anchors ? report.anchors.anchors.flatMap((x) => x.warnings) : [])]),
     ...(unsignedInPeriod > 0 ? [`${plural(unsignedInPeriod, 'seal of the period waits', 'seals of the period wait')} for the next signature`] : []),
   ];
-  const broken = brokenSeals.length + brokenAnchors.length + (ok && report.anchors ? report.anchors.issues.length : 0);
+  const broken = ok ? report.trails.reduce((n, t) => n + t.altered, 0) + (report.anchors ? report.anchors.altered + report.anchors.issues.length : 0) : 0;
+  const left = ok ? report.trails.reduce((n, t) => n + (t.left || 0), 0) + ((report.anchors && report.anchors.left) || 0) : 0;
   const anchored = ok && report.anchors ? report.anchors : null;
   return (
-    <div className={`integrity stack tight ${ok ? (report.intact ? 'ok' : 'ko') : ''}`}>
+    <div className={`integrity stack tight ${ok ? (report.intact ? 'ok' : broken > 0 ? 'ko' : '') : ''}`}>
       <div className="row between" style={{ alignItems: 'flex-start' }}>
         <div className="row" style={{ gap: 8, alignItems: 'flex-start' }}>
           <Icon name="lock" />
@@ -388,10 +408,12 @@ function IntegrityStrip({ workspace, period }) {
               Post-quantum
             </Badge>
           )}
-          {ok && (report.intact ? <Badge kind="positive">Intact</Badge> : <Badge kind="negative">{`${broken} broken`}</Badge>)}
+          {ok && report.intact && <Badge kind="positive">Intact</Badge>}
+          {ok && broken > 0 && <Badge kind="negative">{`${broken} broken`}</Badge>}
+          {ok && !report.complete && <Badge kind="warning">{checking ? `Checking, ${fmtInt(left)} left` : `Not checked to its end, ${fmtInt(left)} left`}</Badge>}
         </div>
         <div className="row" style={{ gap: 6 }}>
-          <button className="btn sm" disabled={exporting || !s.last} onClick={proof} title="The seals, their rows and the anchors of the period, with the public keys: what an auditor checks away from the gateway">
+          <button className="btn sm" disabled={exporting || !s.last} onClick={proof} title={withRows ? 'The seals, their rows and the anchors of the period, with the public keys: what an auditor checks away from the gateway' : 'The seals and the anchors of the period, with the public keys. The rows are the calls of the whole organization: who can read all of it gets them too'}>
             <Icon name="download" />
             {exporting ? 'Exporting…' : 'Proof'}
           </button>
