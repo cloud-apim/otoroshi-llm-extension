@@ -5,7 +5,7 @@ import otoroshi.env.Env
 import otoroshi.models.EntityLocation
 import otoroshi.next.models.*
 import otoroshi.utils.syntax.implicits.*
-import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{Pow, ProofOfWorkPlugin}
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{Pow, PowConfig, ProofOfWorkPlugin}
 import play.api.libs.json.{JsObject, Json}
 import play.api.libs.ws.WSResponse
 import reactor.core.publisher.Mono
@@ -44,7 +44,14 @@ class ProofOfWorkSuite extends LlmExtensionOneOtoroshiServerPerSuite {
 
   lazy val setup: Unit = {
     val config = Json.obj("secret" -> secret, "difficulty" -> 6, "challenge_ttl_seconds" -> 60)
-    Seq(route("one", config), route("two", config), route("short", config ++ Json.obj("challenge_ttl_seconds" -> 2)))
+    val lists = config ++ Json.obj(
+      "bind_ip" -> false, "bind_ua" -> false,
+      "allowed_ips" -> Json.arr("10.0.0.0/8"), "allowed_user_agents" -> Json.arr("*Browser*", "BadBot*"), "allowed_headers" -> Json.obj("X-Team" -> "*"),
+      "blocked_ips" -> Json.arr("10.6.6.0/24", "192.168.7.*"), "blocked_user_agents" -> Json.arr("BadBot*"), "blocked_headers" -> Json.obj("X-Known-Bad" -> "yes*"),
+    )
+    val shared = config ++ Json.obj("bind_ip" -> false, "bind_ua" -> false, "share_cookie" -> true)
+    Seq(route("lists", lists), route("shared1", shared), route("shared2", shared), route("former", Json.obj("secret" -> "veryveryverysecretysecret", "bind_ip" -> false, "bind_ua" -> false)),
+      route("one", config), route("two", config), route("short", config ++ Json.obj("challenge_ttl_seconds" -> 2)))
       .foreach(r => client.forEntity("proxy.otoroshi.io", "v1", "routes").upsertEntity(r).awaitf(10.seconds))
     var attempts = 0
     while (attempts < 40 && get("short").status != 200) { attempts += 1; await(500.millis) }
@@ -132,5 +139,60 @@ class ProofOfWorkSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     val late = solve(challengeOf("short").select("challenge").asString, 6).stringify
     await(3.seconds)
     assertEquals(answer("short", late).status, 403)
+  }
+
+  // the cookie of a visitor that solved the challenge of a route
+  def cookieOf(name: String): String = {
+    val challenge = challengeOf(name)
+    val solved = answer(name, solve(challenge.select("challenge").asString, challenge.select("difficulty").as[Int]).stringify)
+    assertEquals(solved.status, 204, solved.body)
+    solved.headers.collectFirst { case (k, v) if k.equalsIgnoreCase("Set-Cookie") => v.head.takeWhile(_ != ';') }.getOrElse(fail("no cookie"))
+  }
+
+  def opens(name: String, cookie: String): Boolean = get(name, Map("Cookie" -> cookie)).body == "the page"
+
+  test("the blocked addresses, user agents and headers are refused, whatever allows them") {
+    setup
+    val cookie = cookieOf("lists")
+    val allowed = Map("X-Forwarded-For" -> "10.1.2.3", "User-Agent" -> "a Browser", "X-Team" -> "docs")
+    assertEquals(get("lists", allowed).body, "the page")
+    assert(opens("lists", cookie))
+    Seq(
+      "X-Forwarded-For" -> "10.6.6.12",
+      "X-Forwarded-For" -> "192.168.7.3",
+      "User-Agent" -> "BadBot/1.0",
+      "X-Known-Bad" -> "yes, it is",
+    ).foreach { blocked =>
+      assertEquals(get("lists", allowed + blocked).status, 403, s"$blocked, allowed otherwise")
+      assertEquals(get("lists", Map("Cookie" -> cookie) + blocked).status, 403, s"$blocked, with a cookie")
+      assertEquals(get("lists", Map(blocked)).status, 403, s"$blocked, without a cookie")
+      val solving = client.call("POST", s"http://pow-lists.oto.tools:$port/page", Map("Oto-LLm-Pow" -> "{}", blocked), None).awaitf(10.seconds)
+      assertEquals(solving.body, "forbidden", s"$blocked, solving a challenge")
+    }
+    assert(challengeOf("lists").keys.contains("challenge"), "the other ones are given a challenge")
+  }
+
+  test("a cookie opens the route that gave it, and the ones that share theirs") {
+    setup
+    val (one, shared) = (cookieOf("one"), cookieOf("shared1"))
+    assert(opens("one", one))
+    assert(!opens("two", one), "another route with the same secret")
+    assert(!opens("shared1", one))
+    assert(opens("shared1", shared))
+    assert(opens("shared2", shared))
+    assert(!opens("one", shared))
+  }
+
+  test("a plugin without a secret of its own signs with the one of otoroshi") {
+    setup
+    assertEquals(PowConfig.default.secret, None)
+    assertEquals(new ProofOfWorkPlugin().defaultConfigObject.map(_.json.select("secret").asOptString), Some(None))
+    Seq("veryveryverysecretysecret", "", " ").foreach(value => assertEquals(PowConfig.format.reads(Json.obj("secret" -> value)).get.secret, None, value))
+    assertEquals(PowConfig.format.reads(Json.obj("secret" -> secret)).get.secret, Some(secret))
+    val token = Pow.PowToken(Instant.now().getEpochSecond + 60, None, None)
+    def signedWith(value: String): Seq[String] = Seq(value, Pow.routeSecret("route_pow_former", value)).map(key => s"oto_llm_pow=${Pow.signToken(token, key)}")
+    signedWith("veryveryverysecretysecret").foreach(cookie => assert(!opens("former", cookie)))
+    assertEquals(signedWith(env.otoroshiSecret).map(cookie => opens("former", cookie)), Seq(false, true))
+    assert(opens("former", cookieOf("former")))
   }
 }

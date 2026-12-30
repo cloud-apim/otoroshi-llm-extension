@@ -54,6 +54,7 @@ Upon successful verification, the server issues a signed HMAC-SHA256 cookie. Sub
   "cookie_domain": null,
   "cookie_path": "/",
   "cookie_same_site": "Lax",
+  "share_cookie": false,
   "bind_ip": true,
   "bind_ua": true,
   "secret": null,
@@ -77,9 +78,18 @@ Upon successful verification, the server issues a signed HMAC-SHA256 cookie. Sub
 | `cookie_domain` | string | `null` | Domain for the cookie. If null, uses the current domain |
 | `cookie_path` | string | `/` | Path for the cookie |
 | `cookie_same_site` | string | `Lax` | SameSite attribute for the cookie (`Lax`, `Strict`, or `None`) |
+| `share_cookie` | boolean | `false` | The cookie is good for the other routes that share it too, when they have the same secret. See [several routes on a domain](#several-routes-on-a-domain) |
 | `bind_ip` | boolean | `true` | Bind the token to the client's IP address. Prevents cookie theft across IPs |
 | `bind_ua` | boolean | `true` | Bind the token to the client's User-Agent. Prevents cookie reuse from different browsers |
 | `secret` | string | `null` | Secret key for HMAC signing the challenges and the cookie. If null, uses the Otoroshi secret |
+
+### Several routes on a domain
+
+A cookie opens the route that gave it, and no other one. When several routes serve the same domain, like a site and the
+API its pages call, set `share_cookie` on each of them, with the same `secret` (or none): a visitor then solves one
+challenge for all of them. Give these routes the same `difficulty`, since the easiest one opens the others. Without
+`share_cookie`, give each route its own `cookie_name` or `cookie_path`, so that they do not replace the cookie of one
+another.
 
 ### Difficulty tuning
 
@@ -94,35 +104,39 @@ The `difficulty` parameter controls the computational cost of the challenge:
 
 A difficulty of **8** (default) provides a good balance: fast enough for real browsers but expensive at scale for bots.
 
-### Bypass rules
+### Allowed and blocked requests
 
-You can configure bypass rules to let certain traffic through without requiring PoW:
+You can let certain traffic through without requiring PoW, and refuse some other whatever it solves. The blocked lists
+are looked at first: a request that matches **any** of them gets a `403`, even if it matches the allowed ones or already
+has a valid cookie.
 
-#### IP-based bypass
+The values are wildcard patterns: `*` stands for any characters, and the pattern has to match the whole value.
+
+#### IP addresses
 
 ```js
 {
-  "allowed_ips": ["192.168.1.0/24", "10\\.0\\..*"],
+  "allowed_ips": ["192.168.1.0/24", "10.0.*"],
   "blocked_ips": ["203.0.113.50"]
 }
 ```
 
-- `allowed_ips`: requests from these IPs skip the PoW challenge entirely. Supports CIDR notation and regex patterns.
+- `allowed_ips`: requests from these IPs skip the PoW challenge. Supports CIDR notation and wildcard patterns.
 - `blocked_ips`: requests from these IPs are always blocked (even if they solve the PoW).
 
-#### User-Agent-based bypass
+#### User-Agent
 
 ```js
 {
-  "allowed_user_agents": ["Googlebot.*", "Bingbot.*"],
-  "blocked_user_agents": ["BadBot.*"]
+  "allowed_user_agents": ["*Googlebot*", "*bingbot*"],
+  "blocked_user_agents": ["*BadBot*"]
 }
 ```
 
-- `allowed_user_agents`: requests with matching User-Agent skip the PoW challenge. Supports regex patterns.
+- `allowed_user_agents`: requests with matching User-Agent skip the PoW challenge.
 - `blocked_user_agents`: requests with matching User-Agent are always blocked.
 
-#### Header-based bypass
+#### Headers
 
 ```js
 {
@@ -130,12 +144,12 @@ You can configure bypass rules to let certain traffic through without requiring 
     "X-Internal-Token": "my-secret-value"
   },
   "blocked_headers": {
-    "X-Known-Bad": ".*"
+    "X-Known-Bad": "*"
   }
 }
 ```
 
-- `allowed_headers`: requests with matching header key/value pairs skip the PoW challenge. Values support regex.
+- `allowed_headers`: requests with matching header key/value pairs skip the PoW challenge.
 - `blocked_headers`: requests with matching header key/value pairs are always blocked.
 
 A request is bypassed only when **all three conditions** (IP, User-Agent, and headers) match their respective allow rules.
@@ -194,7 +208,7 @@ Add the plugin to your route configuration:
         "bind_ip": true,
         "bind_ua": true,
         "allowed_ips": ["10.0.0.0/8"],
-        "allowed_user_agents": ["Googlebot.*"]
+        "allowed_user_agents": ["*Googlebot*"]
       }
     }
   ]
