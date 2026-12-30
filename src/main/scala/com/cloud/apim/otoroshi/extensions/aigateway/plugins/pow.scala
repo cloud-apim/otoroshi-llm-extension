@@ -269,11 +269,9 @@ object Pow {
     sha256(str.getBytes("UTF-8")).map("%02x".format(_)).mkString
 
   def leadingZeroBits(hexHash: String): Int = {
-    hexHash.view.flatMap { c =>
-      val n = Integer.parseInt(c.toString, 16)
-      val bin = f"$n%4s".replace(' ', '0')
-      bin
-    }.takeWhile(_ == '0').size
+    val zeros = hexHash.takeWhile(_ == '0').length
+    // a digit is 4 bits, `numberOfLeadingZeros` counts them on 32
+    zeros * 4 + hexHash.lift(zeros).map(c => Integer.numberOfLeadingZeros(Integer.parseInt(c.toString, 16)) - 28).getOrElse(0)
   }
 
   private def hmacSha256(data: String, secret: String): String = {
@@ -285,6 +283,33 @@ object Pow {
   case class PowToken(exp: Long, ip: Option[String], ua: Option[String])
   object PowToken {
     given f: OFormat[PowToken] = Json.format[PowToken]
+  }
+
+  /** What a visitor has to solve. It holds everything needed to check the answer and is signed for the route that gave
+    * it, so that nothing is kept for the visitors that never answer: `id.issuedAt.difficulty.signature`. */
+  case class PowChallenge(id: String, issuedAt: Long, difficulty: Int) {
+    // the prefix keeps the signature of a challenge apart from the one of a cookie, made with the same secret
+    private def signature(routeId: String, secret: String): String = hmacSha256(s"pow-challenge:$routeId:$id:$issuedAt:$difficulty", secret)
+    def sign(routeId: String, secret: String): String = s"$id.$issuedAt.$difficulty.${signature(routeId, secret)}"
+    def isSignedBy(sig: String, routeId: String, secret: String): Boolean =
+      MessageDigest.isEqual(signature(routeId, secret).getBytes("UTF-8"), sig.getBytes("UTF-8"))
+    /** the seconds this challenge can still be answered for */
+    def timeLeft(ttlSeconds: Int): Long = issuedAt + ttlSeconds - Instant.now().getEpochSecond
+  }
+
+  object PowChallenge {
+    def create(difficulty: Int): PowChallenge = PowChallenge(Random.alphanumeric.take(16).mkString, Instant.now().getEpochSecond, difficulty)
+    /** the challenge of a text, when this route signed it */
+    def verify(raw: String, routeId: String, secret: String): Option[PowChallenge] = raw.split("\\.", -1) match {
+      case Array(id, issuedAt, difficulty, sig) =>
+        for {
+          at        <- issuedAt.toLongOption
+          diff      <- difficulty.toIntOption
+          challenge  = PowChallenge(id, at, diff)
+          if challenge.isSignedBy(sig, routeId, secret)
+        } yield challenge
+      case _ => None
+    }
   }
 
   def signToken(tok: PowToken, secret: String): String = {
@@ -505,6 +530,22 @@ object ProofOfWorkPlugin {
     }
   }
 
+  /** Takes a solved challenge, for the time it could still be answered: true the first time only. This is all that is
+    * written for a challenge, on the leader too when there is one. */
+  def useChallenge(challenge: Pow.PowChallenge, conf: PowConfig)(using env: Env, ec: ExecutionContext): Future[Boolean] = {
+    val left = challenge.timeLeft(conf.challengeTtlSeconds).max(1L)
+    val used = Json.obj("used" -> true)
+    env.datastores.rawDataStore.setnx(s"$prefixKey${challenge.id}", used.stringify.byteString, Some(left.seconds.toMillis)).flatMap {
+      case false => false.vfuture
+      case true if env.clusterConfig.mode.isWorker =>
+        callLeaderChallengeRead(challenge.id).flatMap {
+          case Some(_) => false.vfuture
+          case None    => callLeaderChallengeWrite(challenge.id, used, PowConfig(challengeTtlSeconds = left.toInt)).map(_ => true)
+        }
+      case true => true.vfuture
+    }
+  }
+
   def deleteChallenge(challengeId: String)(using env: Env, ec: ExecutionContext): Future[Unit] = {
     val key = s"$prefixKey$challengeId"
     env.datastores.rawDataStore.del(Seq(key)).flatMap {
@@ -540,16 +581,14 @@ class ProofOfWorkPlugin extends NgRequestTransformer {
       val ip = ctx.request.theIpAddress.some
       val ua = ctx.request.headers.get("User-Agent")
       ctx.request.headers.get("Oto-LLm-Pow").filter(_ => ctx.request.method.toLowerCase == "post") match {
-        case Some(header) => powVerify(header.parseJson, config, ctx.request).map(r => r.left)
+        case Some(header) => powVerify(Try(header.parseJson).getOrElse(Json.obj()), config, ctx.route.id, ctx.request).map(r => r.left)
         case None => {
           ctx.request.cookies.get(config.cookieName) match {
             case Some(c) if Pow.verifyToken(c.value, config.secret.getOrElse(env.otoroshiSecret), if (config.bindIp) ip else None, if (config.bindUa) ua else None) =>
               ctx.otoroshiRequest.rightf
             case _ => {
               val state = java.net.URLEncoder.encode(ctx.request.uri, "UTF-8")
-              powChallenge(state, config).map { challenge =>
-                powPage(state, challenge).left
-              }
+              powPage(state, powChallenge(state, config, ctx.route.id)).leftf
             }
           }
         }
@@ -642,61 +681,54 @@ class ProofOfWorkPlugin extends NgRequestTransformer {
     Results.Ok(html).as("text/html")
   }
 
-  private def powChallenge(state: String, conf: PowConfig)(using env: Env, ec: ExecutionContext): Future[JsObject] = {
-    val challenge = Random.alphanumeric.take(16).mkString
-    val payload   = Json.obj(
-      "state"      -> state,
-      "issuedAt"   -> Instant.now().getEpochSecond,
-      "difficulty" -> conf.difficulty
+  private def powChallenge(state: String, conf: PowConfig, routeId: String)(using env: Env): JsObject = {
+    Json.obj(
+      "challenge" -> Pow.PowChallenge.create(conf.difficulty).sign(routeId, conf.secret.getOrElse(env.otoroshiSecret)),
+      "difficulty"-> conf.difficulty,
+      "alg"       -> "sha256-leading-zero-bits",
+      "expiresIn" -> conf.challengeTtlSeconds,
+      "state"     -> state
     )
-    ProofOfWorkPlugin.setChallenge(challenge, payload, conf).map { _ =>
-      Json.obj(
-        "challenge" -> challenge,
-        "difficulty"-> conf.difficulty,
-        "alg"       -> "sha256-leading-zero-bits",
-        "expiresIn" -> conf.challengeTtlSeconds,
-        "state"     -> state
-      )
-    }
   }
 
-  private def powVerify(body: JsValue, conf: PowConfig, req: RequestHeader)(using env: Env, ec: ExecutionContext): Future[Result] = {
-    val challenge = (body \ "challenge").as[String]
-    val nonce     = (body \ "nonce").as[String]
-    val hash      = (body \ "hash").as[String]
-    ProofOfWorkPlugin.getChallenge(challenge, conf).flatMap {
+  private def powVerify(body: JsValue, conf: PowConfig, routeId: String, req: RequestHeader)(using env: Env, ec: ExecutionContext): Future[Result] = {
+    val raw   = (body \ "challenge").asOpt[String].getOrElse("")
+    val nonce = (body \ "nonce").asOpt[String].getOrElse("")
+    val hash  = (body \ "hash").asOpt[String].getOrElse("")
+    Pow.PowChallenge.verify(raw, routeId, conf.secret.getOrElse(env.otoroshiSecret)).filter(_.timeLeft(conf.challengeTtlSeconds) > 0L) match {
       case None => Results.Forbidden("invalid or expired challenge").vfuture
-      case Some(stored) =>
-        val diff   = (stored \ "difficulty").as[Int]
-        val expected = Pow.sha256Hex(s"$challenge:$nonce")
-        val ok = (expected == hash) && (Pow.leadingZeroBits(hash) >= diff)
+      case Some(challenge) =>
+        val expected = Pow.sha256Hex(s"$raw:$nonce")
+        val ok = (expected == hash) && (Pow.leadingZeroBits(expected) >= challenge.difficulty)
         if (!ok) {
           Results.Forbidden("invalid pow").vfuture
         } else {
-          ProofOfWorkPlugin.deleteChallenge(challenge).flatMap { _ =>
-            val now = Instant.now().getEpochSecond
-            val exp = now + conf.tokenTtlSeconds
-            val ip  = if (conf.bindIp) Some(req.theIpAddress) else None
-            val ua  = if (conf.bindUa) req.headers.get("User-Agent") else None
-            val tok = Pow.PowToken(exp = exp, ip = ip, ua = ua)
-            val cookieValue = Pow.signToken(tok, conf.secret.getOrElse(env.otoroshiSecret))
-            val sameSite: Option[Cookie.SameSite] = conf.cookieSameSite.toLowerCase match {
-              case "lax"   => Some(Cookie.SameSite.Lax)
-              case "strict"=> Some(Cookie.SameSite.Strict)
-              case "none"  => Some(Cookie.SameSite.None)
-              case _       => Some(Cookie.SameSite.Lax)
-            }
-            val cookie = Cookie(
-              name = conf.cookieName,
-              value = cookieValue,
-              maxAge = Some(conf.tokenTtlSeconds),
-              path = conf.cookiePath,
-              domain = conf.cookieDomain,
-              secure = true,
-              httpOnly = true,
-              sameSite = sameSite
-            )
-            Results.NoContent.withCookies(cookie).vfuture
+          ProofOfWorkPlugin.useChallenge(challenge, conf).flatMap {
+            case false => Results.Forbidden("invalid or expired challenge").vfuture
+            case true =>
+              val now = Instant.now().getEpochSecond
+              val exp = now + conf.tokenTtlSeconds
+              val ip  = if (conf.bindIp) Some(req.theIpAddress) else None
+              val ua  = if (conf.bindUa) req.headers.get("User-Agent") else None
+              val tok = Pow.PowToken(exp = exp, ip = ip, ua = ua)
+              val cookieValue = Pow.signToken(tok, conf.secret.getOrElse(env.otoroshiSecret))
+              val sameSite: Option[Cookie.SameSite] = conf.cookieSameSite.toLowerCase match {
+                case "lax"   => Some(Cookie.SameSite.Lax)
+                case "strict"=> Some(Cookie.SameSite.Strict)
+                case "none"  => Some(Cookie.SameSite.None)
+                case _       => Some(Cookie.SameSite.Lax)
+              }
+              val cookie = Cookie(
+                name = conf.cookieName,
+                value = cookieValue,
+                maxAge = Some(conf.tokenTtlSeconds),
+                path = conf.cookiePath,
+                domain = conf.cookieDomain,
+                secure = true,
+                httpOnly = true,
+                sameSite = sameSite
+              )
+              Results.NoContent.withCookies(cookie).vfuture
           }
         }
     }
