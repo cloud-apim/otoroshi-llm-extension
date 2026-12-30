@@ -47,6 +47,29 @@ A budget is defined for a scope based on pretty much whatever you want (apikey, 
 
 ![](/img/budgets-scope.png)
 
+#### Organization
+
+A budget counts the calls of its own [organization](https://maif.github.io/otoroshi/manual/entities/organizations.html),
+the one set in its location. The organization of a call is the one of the route it goes through; for a call made out
+of a route, the one of the API key, then the one of the provider. The scope then tells which calls of the
+organization count, and a budget referenced with `ai_budget_ref` has to be one of the organization too.
+
+A budget meant for the calls of every organization has `*` for tenant. Only a super admin can create, change, delete
+or reset one, and read its consumption:
+
+```json
+{
+  "_loc": { "tenant": "*", "teams": ["default"] },
+  "name": "everything the gateway spends",
+  "limits": { "total_usd": 5000 }
+}
+```
+
+:::caution
+A budget of the `default` organization counts the calls of the `default` organization. If you have several
+organizations and one budget for all of them, set its tenant to `*`.
+:::
+
 #### Scope options
 
 | Scope | Description |
@@ -221,6 +244,11 @@ and a `q` filter:
 
 `_extend` takes one of the [extensions](#extensions) the budget allows, with no body, and returns the consumption
 it leads to; `DELETE` cancels the extensions of the cycle.
+
+These endpoints follow the rights of the admin API key on the budget, like the ones of the entity: reading the
+consumption and the partitions needs the right to read it, the others the right to write it. A budget the key cannot
+read is a `404`, one it can only read a `403`. The workers of a cluster send what they counted to the leader with the
+API key of the cluster, which needs full rights.
 
 the consumption endpoint returns a response like:
 
