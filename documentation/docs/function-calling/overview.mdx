@@ -157,6 +157,11 @@ A tool function entity defines a callable tool with its JSON schema and backend:
 `outputSchema`, `annotations` and `meta` are **optional** and only relevant when the tool function is exposed through an [MCP server plugin](/docs/mcp/mcp-plugins). They have no effect on the standard LLM tool-calling loop. When unset they are omitted from the `tools/list` output (no `null` value is emitted).
 :::
 
+### Trying a function
+
+The **Tester** section of the page of a function runs it on the gateway as it is in the form, before it is saved. It
+needs the right to write the function, on its organization and its teams.
+
 ## Tool naming convention
 
 The gateway prefixes tool names to route tool calls to the correct backend:

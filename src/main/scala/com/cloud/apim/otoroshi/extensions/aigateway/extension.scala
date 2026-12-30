@@ -407,6 +407,30 @@ class AiExtension(val env: Env) extends AdminExtension {
   lazy val workflowNodeSwitchFile = getResourceCode("cloudapim/extensions/ai/WorkflowNodes.js")
   lazy val imgCode = getResourceCode("cloudapim/extensions/ai/undraw_visionary_technology_re_jfp7.svg")
 
+  private def readableProvider(id: String, user: Option[BackOfficeUser]): Option[AiProvider] = {
+    given ev: Env = env
+    states.provider(id).filter(p => EntityRights.of(p, user).canRead)
+  }
+
+  private def cannotTry(what: String): Future[Result] =
+    Results.Forbidden(Json.obj("done" -> false, "error" -> s"you need the right to write this $what to try it")).vfuture
+
+  // the provider of a form, or the saved one for who can only read it
+  private def withTriedProvider(form: JsObject, id: String, user: Option[BackOfficeUser])(f: AiProvider => Future[Result]): Future[Result] = {
+    given ec: ExecutionContext = env.otoroshiExecutionContext
+    given ev: Env = env
+    if (EntityRights.canSave(form, states.provider(id), classOf[AiProvider], user)) {
+      env.vaults.fillSecretsAsync(id, form.stringify).flatMap { filled =>
+        AiProvider.format.reads(filled.parseJson) match {
+          case JsError(_) => Results.Ok(Json.obj("done" -> false, "error" -> "bad provider format")).vfuture
+          case JsSuccess(provider, _) => f(provider)
+        }
+      }
+    } else {
+      readableProvider(id, user).map(f).getOrElse(cannotTry("provider"))
+    }
+  }
+
   def handleProviderTest(ctx: AdminExtensionRouterContext[AdminExtensionBackofficeAuthRoute], req: RequestHeader, user: Option[BackOfficeUser], body: Option[Source[ByteString, ?]]): Future[Result] = {
     given ec: ExecutionContext = env.otoroshiExecutionContext
     given mat: Materializer = env.otoroshiMaterializer
@@ -415,41 +439,22 @@ class AiExtension(val env: Env) extends AdminExtension {
       case None => Results.Ok(Json.obj("done" -> false, "error" -> "no body")).vfuture
       case Some(bodySource) => bodySource.runFold(ByteString.empty)(_ ++ _).flatMap { bodyRaw =>
         val bodyJson = bodyRaw.utf8String.parseJson
-        // bodyJson.select("provider").asOpt[String] match {
-        //   case None => Results.Ok(Json.obj("done" -> false, "error" -> "no provider in body")).vfuture
-        //   case Some(providerId) => env.adminExtensions.extension[AiExtension].flatMap(_.states.provider(providerId)) match {
-        //     case None => Results.Ok(Json.obj("done" -> false, "error" -> "no provider")).vfuture
-        //     case Some(old_provider) => {
-        val _edited = bodyJson.select("edited").asOpt[JsObject].getOrElse(Json.obj())
-        val providerId = _edited.select("id").asOpt[String].orElse(bodyJson.select("provider").asOpt[String]).getOrElse("new_llm_provider")
-        env.vaults.fillSecretsAsync(providerId, _edited.stringify).flatMap { editedRaw =>
-          val edited = editedRaw.parseJson
-          AiProvider.format.reads(edited) match {
-            case JsError(errors) => Results.Ok(Json.obj("done" -> false, "error" -> "bad provider shape")).vfuture
-            case JsSuccess(provider, _) => {
-              provider.getChatClient() match {
-                case None => Results.Ok(Json.obj("done" -> false, "error" -> "no client")).vfuture
-                case Some(client) => {
-                  //val role = bodyJson.select("role").asOpt[String].getOrElse("user")
-                  //val content = bodyJson.select("content").asOpt[String].getOrElse("no input")
-                  //val lastMessage = ChatMessage(role, content)
-                  val historyMessages: Seq[InputChatMessage] = bodyJson.select("history").asOpt[Seq[JsObject]].map(_.flatMap(o => InputChatMessage.fromJsonSafe(o))).getOrElse(Seq.empty)
-                  val messages: Seq[InputChatMessage] = historyMessages // ++ Seq(lastMessage)
-                  client.call(ChatPrompt(messages), TypedMap.empty, Json.obj()).map {
-                    case Left(err) => Results.Ok(Json.obj("done" -> false, "error" -> err))
-                    case Right(response) => {
-                      Results.Ok(Json.obj("done" -> true, "response" -> response.generations.map(_.json)))
-                    }
-                  }
+        val edited = bodyJson.select("edited").asOpt[JsObject].getOrElse(Json.obj())
+        val providerId = edited.select("id").asOpt[String].orElse(bodyJson.select("provider").asOpt[String]).getOrElse("new_llm_provider")
+        withTriedProvider(edited, providerId, user) { provider =>
+          provider.getChatClient() match {
+            case None => Results.Ok(Json.obj("done" -> false, "error" -> "no client")).vfuture
+            case Some(client) => {
+              val messages: Seq[InputChatMessage] = bodyJson.select("history").asOpt[Seq[JsObject]].map(_.flatMap(o => InputChatMessage.fromJsonSafe(o))).getOrElse(Seq.empty)
+              client.call(ChatPrompt(messages), TypedMap.empty, Json.obj()).map {
+                case Left(err) => Results.Ok(Json.obj("done" -> false, "error" -> err))
+                case Right(response) => {
+                  Results.Ok(Json.obj("done" -> true, "response" -> response.generations.map(_.json)))
                 }
               }
             }
           }
         }
-        //    }
-        //  }
-        //}
-        //}
       }
     }).recover {
       case e: Throwable => {
@@ -472,7 +477,7 @@ class AiExtension(val env: Env) extends AdminExtension {
           case Some(messages) => {
             bodyJson.select("provider").asOpt[String] match {
               case None => Results.Ok(Json.obj("done" -> false, "error" -> "no provider")).vfuture
-              case Some(providerId) => env.adminExtensions.extension[AiExtension].flatMap(_.states.provider(providerId)) match {
+              case Some(providerId) => readableProvider(providerId, user) match {
                 case None => Results.Ok(Json.obj("done" -> false, "error" -> "no provider found")).vfuture
                 case Some(provider) => provider.getChatClient() match {
                   case None => Results.Ok(Json.obj("done" -> false, "error" -> "no client")).vfuture
@@ -518,7 +523,7 @@ class AiExtension(val env: Env) extends AdminExtension {
           case Some(template) => {
             bodyJson.select("provider").asOpt[String] match {
               case None => Results.Ok(Json.obj("done" -> false, "error" -> "no provider")).vfuture
-              case Some(providerId) => env.adminExtensions.extension[AiExtension].flatMap(_.states.provider(providerId)) match {
+              case Some(providerId) => readableProvider(providerId, user) match {
                 case None => Results.Ok(Json.obj("done" -> false, "error" -> "no provider found")).vfuture
                 case Some(provider) => provider.getChatClient() match {
                   case None => Results.Ok(Json.obj("done" -> false, "error" -> "no client")).vfuture
@@ -556,7 +561,7 @@ class AiExtension(val env: Env) extends AdminExtension {
         val bodyJson = bodyRaw.utf8String.parseJson
         bodyJson.select("provider").asOpt[String] match {
           case None => Results.Ok(Json.obj("done" -> false, "error" -> "no provider")).vfuture
-          case Some(providerId) => env.adminExtensions.extension[AiExtension].flatMap(_.states.provider(providerId)) match {
+          case Some(providerId) => readableProvider(providerId, user) match {
             case None => Results.Ok(Json.obj("done" -> false, "error" -> "no provider found")).vfuture
             case Some(provider) => provider.getChatClient() match {
               case None => Results.Ok(Json.obj("done" -> false, "error" -> "no client")).vfuture
@@ -591,6 +596,7 @@ class AiExtension(val env: Env) extends AdminExtension {
         val bodyJson = bodyRaw.utf8String.parseJson
         bodyJson.select("function").asOpt[JsObject] match {
           case None => Results.Ok(Json.obj("done" -> false, "error" -> "no provider")).vfuture
+          case Some(function) if !EntityRights.canSave(function, function.select("id").asOptString.flatMap(states.toolFunction), classOf[LlmToolFunction], user) => cannotTry("function")
           case Some(function) => LlmToolFunction.format.reads(function) match {
             case JsError(_) => Results.Ok(Json.obj("done" -> false, "error" -> "bad function format")).vfuture
             case JsSuccess(function, _) => {
@@ -622,6 +628,7 @@ class AiExtension(val env: Env) extends AdminExtension {
         val bodyJson = bodyStr.parseJson
         bodyJson.at("provider").asOptString match {
           case None => Results.Ok(Json.obj("done" -> false, "error" -> "no id")).vfuture
+          case Some(_) if !EntityRights.canSave(bodyJson, bodyJson.select("id").asOptString.flatMap(states.audioModel), classOf[AudioModel], user) => cannotTry("audio model")
           case Some(audioModelId) => {
             env.vaults.fillSecretsAsync(audioModelId, bodyStr).flatMap { editedRaw =>
               val edited = editedRaw.parseJson
@@ -664,49 +671,40 @@ class AiExtension(val env: Env) extends AdminExtension {
     (body match {
       case None => Results.Ok(Json.obj("done" -> false, "error" -> "no body")).vfuture
       case Some(bodySource) => bodySource.runFold(ByteString.empty)(_ ++ _).flatMap { bodyRaw =>
-        val bodyStr = bodyRaw.utf8String
-        val bodyJson = bodyStr.parseJson
+        val bodyJson = bodyRaw.utf8String.parseJson
         bodyJson.select("id").asOptString match {
           case None => Results.Ok(Json.obj("done" -> false, "error" -> "no id")).vfuture
-          case Some(providerId) => {
-            env.vaults.fillSecretsAsync(providerId, bodyStr).flatMap { editedRaw =>
-              val edited = editedRaw.parseJson
-              AiProvider.format.reads(edited) match {
-                case JsError(errors) => Results.Ok(Json.obj("done" -> false, "error" -> "bad provider format")).vfuture
-                case JsSuccess(provider, _) => {
-                  val token = provider.connection.select("token").asOptString.getOrElse("--")
-                  // the listing is filtered by the model settings of the provider (access, known costs)
-                  val key = s"${provider.id}-${token}-${provider.models.json.stringify}".sha256
-                  val forceUpdate: Boolean = req.getQueryString("force").contains("true")
-                  if (forceUpdate) {
-                    logger.info(s"forcing models reload for ${provider.name} / ${provider.id}")
-                  }
-                  // `?enriched=true` adds what the gateway knows of each model (types, cost, api, capabilities)
-                  val enriched = req.getQueryString("enriched").contains("true")
-                  def details(models: Seq[String]): JsObject = {
-                    if (!enriched) Json.obj()
-                    else Json.obj("details" -> JsObject(models.map(m => m -> ModelsMetadata.describe(provider, m).metadata)))
-                  }
-                  (if (enriched) modelsCatalog.load() else None.vfuture).flatMap(_ => modelsCache.getIfPresent(key).filterNot(_ => forceUpdate) match {
-                    case Some(models) => Results.Ok(Json.obj("done" -> true, "from_cache" -> true, "models" -> JsArray(models.map(_.json))) ++ details(models)).vfuture
-                    case None => {
-                      provider.getChatClient() match {
-                        case None => Results.Ok(Json.obj("done" -> false, "error" -> "no client")).vfuture
-                        case Some(client) => {
-                          client.listModels(req.getQueryString("raw").contains("true"), TypedMap.empty) map {
-                            case Left(err) => Results.Ok(Json.obj("done" -> false, "error" -> "error fetching models", "error_details" -> err))
-                            case Right(models) => {
-                              modelsCache.put(key, models)
-                              Results.Ok(Json.obj("done" -> true, "from_cache" -> false, "models" -> JsArray(models.map(_.json))) ++ details(models))
-                            }
-                          }
-                        }
+          case Some(providerId) => withTriedProvider(bodyJson.asObject, providerId, user) { provider =>
+            val token = provider.connection.select("token").asOptString.getOrElse("--")
+            // the listing is filtered by the model settings of the provider (access, known costs)
+            val key = s"${provider.id}-${token}-${provider.models.json.stringify}".sha256
+            val forceUpdate: Boolean = req.getQueryString("force").contains("true")
+            if (forceUpdate) {
+              logger.info(s"forcing models reload for ${provider.name} / ${provider.id}")
+            }
+            // `?enriched=true` adds what the gateway knows of each model (types, cost, api, capabilities)
+            val enriched = req.getQueryString("enriched").contains("true")
+            def details(models: Seq[String]): JsObject = {
+              if (!enriched) Json.obj()
+              else Json.obj("details" -> JsObject(models.map(m => m -> ModelsMetadata.describe(provider, m).metadata)))
+            }
+            (if (enriched) modelsCatalog.load() else None.vfuture).flatMap(_ => modelsCache.getIfPresent(key).filterNot(_ => forceUpdate) match {
+              case Some(models) => Results.Ok(Json.obj("done" -> true, "from_cache" -> true, "models" -> JsArray(models.map(_.json))) ++ details(models)).vfuture
+              case None => {
+                provider.getChatClient() match {
+                  case None => Results.Ok(Json.obj("done" -> false, "error" -> "no client")).vfuture
+                  case Some(client) => {
+                    client.listModels(req.getQueryString("raw").contains("true"), TypedMap.empty) map {
+                      case Left(err) => Results.Ok(Json.obj("done" -> false, "error" -> "error fetching models", "error_details" -> err))
+                      case Right(models) => {
+                        modelsCache.put(key, models)
+                        Results.Ok(Json.obj("done" -> true, "from_cache" -> false, "models" -> JsArray(models.map(_.json))) ++ details(models))
                       }
                     }
-                  })
+                  }
                 }
               }
-            }
+            })
           }
         }
       }
@@ -728,8 +726,10 @@ class AiExtension(val env: Env) extends AdminExtension {
     given ev: Env = env
     req.getQueryString("server") match {
       case None => Results.BadRequest(Json.obj("error" -> "missing 'server' query param")).vfuture
+      case Some(vsId) if states.mcpVirtualServer(vsId).exists(server => !EntityRights.of(server, user).canRead) =>
+        Results.Forbidden(Json.obj("error" -> "you cannot read this server")).vfuture
       case Some(vsId) =>
-        val candidates = otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.McpExpositionScanner.scan(vsId)
+        val candidates = otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.McpExpositionScanner.scan(vsId, route => EntityRights.of(route, user).canRead)
         Results.Ok(Json.obj("candidates" -> JsArray(candidates.map(_.json)))).vfuture
     }
   }
@@ -748,7 +748,7 @@ class AiExtension(val env: Env) extends AdminExtension {
   }
 
   // a budget the caller cannot read does not exist for them
-  private def withBudgetRights(rights: AiBudgetRights, write: Boolean, notFound: => Result)(f: => Future[Result]): Future[Result] = {
+  private def withBudgetRights(rights: EntityRights, write: Boolean, notFound: => Result)(f: => Future[Result]): Future[Result] = {
     if (!rights.canRead) notFound.vfuture
     else if (write && !rights.canWrite) Results.Forbidden(Json.obj("error" -> "forbidden")).vfuture
     else f

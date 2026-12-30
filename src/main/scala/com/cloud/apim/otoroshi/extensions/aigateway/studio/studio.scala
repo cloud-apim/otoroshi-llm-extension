@@ -4,10 +4,10 @@ import org.apache.pekko.stream.Materializer
 import org.apache.pekko.stream.scaladsl.{Source, StreamConverters}
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.catalog.{FreeOffers, ModelEndpoints, ModelsMetadata}
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, AudioModel, ImageModel}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, AudioModel, EntityRights, ImageModel}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.SystemOneProviders
 import otoroshi.env.Env
-import otoroshi.models.{BackOfficeUser, EntityLocation, PrivateAppsUser}
+import otoroshi.models.{BackOfficeUser, EntityLocation, EntityLocationSupport, PrivateAppsUser}
 import otoroshi.next.models.{NgRoute, NgTarget}
 import otoroshi.next.plugins.api.{NgBackendCall, NgPluginHttpRequest, NgbBackendCallContext}
 import otoroshi.next.proxy.NgProxyEngineError
@@ -127,11 +127,8 @@ class AiStudio(env: Env, ext: AiExtension) {
 
   private def unauthorized: Future[Result] = Results.Unauthorized(Json.obj("error" -> "unauthorized", "error_description" -> "you're not logged in")).vfuture
 
-  private def canRead(user: BackOfficeUser, location: EntityLocation): Boolean =
-    user.rights.canReadTeams(location.tenant, location.teams)
-
-  private def canWrite(user: BackOfficeUser, location: EntityLocation): Boolean =
-    user.rights.canWriteTeams(location.tenant, location.teams)
+  private def canRead(user: BackOfficeUser, entity: EntityLocationSupport): Boolean = EntityRights.of(entity, user.some).canRead
+  private def canWrite(user: BackOfficeUser, entity: EntityLocationSupport): Boolean = EntityRights.of(entity, user.some).canWrite
 
   /////////////////////////////////////////////////////////////////////////////////////////////////
   // page and assets
@@ -255,7 +252,7 @@ class AiStudio(env: Env, ext: AiExtension) {
       case None => Results.NotFound(Json.obj("error" -> "not_found", "error_description" -> "workspace not found")).vfuture
       case Some(route) if !route.metadata.get("ai_studio_workspace").contains(wsId) =>
         Results.NotFound(Json.obj("error" -> "not_found", "error_description" -> "workspace not found")).vfuture
-      case Some(route) if (write && !canWrite(user, route.location)) || !canRead(user, route.location) =>
+      case Some(route) if (write && !canWrite(user, route)) || !canRead(user, route) =>
         Results.Forbidden(Json.obj("error" -> "forbidden", "error_description" -> "you cannot access this workspace")).vfuture
       case Some(route) => f(route)
     }

@@ -107,7 +107,7 @@ class AiProviderTester extends Component {
         }
       }).catch(ex => {
         const messages = this.state.messages;
-        messages.push({ role: 'error', content: ex, error: true, date: Date.now() });
+        messages.push({ role: 'error', content: ex.message, error: true, date: Date.now() });
         this.setState({ calling: false, messages: messages })
       })
     }
@@ -713,13 +713,11 @@ class AiProvidersPage extends Component {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(provider)
-    }).then(r => {
-      if (r.status === 200) {
-        r.json().then(body => {
-          if (body.done) {
-            this.setState({ dynamicModels: body.models })
-          }
-        })
+    }).then(r => r.json()).then(body => {
+      if (body.done) {
+        this.setState({ dynamicModels: body.models })
+      } else if (force) {
+        window.newAlert(body.error, 'Models')
       }
     })
   }
@@ -2723,7 +2721,9 @@ class AiProvidersPage extends Component {
         extractKey: (item) => item.id,
         export: true,
         kubernetesKind: "ai-gateway.extensions.cloud-apim.com/Provider",
-        onStateChange: (state, oldState, update) => {
+        onStateChange: (state, oldState, _update) => {
+          // another kind of provider starts from its own defaults, in the same organization
+          const update = (item) => _update({ _loc: state._loc, ...item });
           this.setState(state)
           if (!_.isEqual(state.provider, oldState.provider)) {
             console.log("set default value")

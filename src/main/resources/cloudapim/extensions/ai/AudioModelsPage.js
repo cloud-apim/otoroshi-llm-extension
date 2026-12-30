@@ -195,7 +195,9 @@ class AudioModelsPage extends Component {
           metadata: {},
           config: {}
         }),
-        onStateChange: (state, oldState, update) => {
+        onStateChange: (state, oldState, _update) => {
+          // another kind of provider starts from its own defaults, in the same organization
+          const update = (item) => _update({ _loc: state._loc, ...item });
           this.setState(state)
 
           if (!_.isEqual(state.provider, oldState.provider)) {
