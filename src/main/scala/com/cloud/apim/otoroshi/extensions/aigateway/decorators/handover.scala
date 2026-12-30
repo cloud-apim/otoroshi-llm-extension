@@ -2,7 +2,10 @@ package com.cloud.apim.otoroshi.extensions.aigateway.decorators
 
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
 import otoroshi.utils.TypedMap
+import play.api.libs.json.{JsObject, Json}
 import play.api.libs.typedmap.TypedKey
+
+import java.util.concurrent.atomic.AtomicInteger
 
 // A provider can hand the call it received over to another provider: its fallback, the target of a load
 // balancer, the candidate of a router. The whole chain of that provider then runs inside its own, and prices
@@ -36,6 +39,51 @@ object HandOver {
   }
 }
 
+// The load balancers and the routers a call is going through. One of them can be the target of another, and none is
+// asked again by the ones it handed the call over to: the targets that lead back to a load balancer or a router the
+// call already goes through are left aside. What a router asks on its way (its classifier, its decision model, its
+// panel) and what a guardrail asks go on from the same path.
+object RoutingPath {
+
+  // how many of them a call goes through, one behind the other, and how many times one of them is asked in all
+  val maxDepth = 10
+  val maxHops = 100
+
+  // `next` is the provider the last one handed the call over to, when it is known: the path means nothing to a call
+  // made to another provider with the same attributes (the fallback of a target, an agent its tools call)
+  private final case class Hop(path: Path, next: Option[String])
+
+  private val Key = TypedKey[Hop]("cloud-apim.ai-gateway.RoutingPath")
+
+  final class Path private[RoutingPath] (through: Seq[String], hops: AtomicInteger) {
+
+    def contains(provider: AiProvider): Boolean = through.contains(provider.id)
+
+    def tooLong: Boolean = through.size > maxDepth || hops.get() > maxHops
+
+    // the call goes on to `to`
+    def handOver(attrs: TypedMap, to: AiProvider): Unit = attrs.put(Key -> Hop(this, Some(to.id)))
+
+    // a call made on behalf of the one at hand, whatever provider it ends up asking
+    def onBehalf(child: TypedMap): Unit = child.put(Key -> Hop(this, None))
+
+    private[RoutingPath] def add(provider: AiProvider): Path = {
+      hops.incrementAndGet()
+      new Path(through :+ provider.id, hops)
+    }
+  }
+
+  // `provider`, a load balancer or a router, is given a call: the path of this call, `provider` included
+  def enter(attrs: TypedMap, provider: AiProvider): Path =
+    attrs.get(Key).filter(_.next.forall(_ == provider.id)).map(_.path)
+      .getOrElse(new Path(Seq.empty, new AtomicInteger(0)))
+      .add(provider)
+
+  def inherit(outer: TypedMap, child: TypedMap): Unit = outer.get(Key).foreach(_.path.onBehalf(child))
+
+  val tooLongError: JsObject = Json.obj("error" -> "too many load balancers and routers calling each other")
+}
+
 // The opposite of a hand over: a call made on behalf of another one, which stays the call of its provider. A
 // guardrail asking a model what it thinks of the messages, a workflow, a model emulated by another one. Auditing
 // a model writes the provider and the model budgets are scoped on, its usage and its cost in the attributes of
@@ -51,6 +99,8 @@ object ChildCall {
     outer.get(otoroshi.plugins.Keys.RequestKey).foreach(v => child.put(otoroshi.plugins.Keys.RequestKey -> v))
     outer.get(otoroshi.plugins.Keys.SnowFlakeKey).foreach(v => child.put(otoroshi.plugins.Keys.SnowFlakeKey -> v))
     ModelConstraints.inherit(outer, child)
+    RoutingPath.inherit(outer, child)
+    ChatClientWithProviderFallback.inherit(outer, child)
     child
   }
 }

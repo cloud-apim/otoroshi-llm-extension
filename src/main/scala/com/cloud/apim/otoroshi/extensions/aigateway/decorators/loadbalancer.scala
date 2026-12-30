@@ -11,6 +11,7 @@ import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension
 import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.LlmTokensRateLimits
 import play.api.libs.json.{JsBoolean, JsDefined, JsLookupResult, JsNull, JsNumber, JsObject, JsString, JsUndefined, JsValue, Json}
+import play.api.libs.typedmap.{TypedEntry, TypedKey}
 
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.concurrent.{ExecutionContext, Future}
@@ -96,6 +97,50 @@ object BestResponseTime extends LoadBalancing {
 
 object LoadBalancerChatClient {
   val counter = new AtomicLong(0L)
+
+  // targets are provider ids or { ref, weight, selector_expected, model } objects, possibly mixed
+  def targetsOf(provider: AiProvider): Seq[LoadBalancingTarget] = provider.options.select("refs").asOpt[Seq[JsValue]].getOrElse(Seq.empty).flatMap {
+    case JsString(id) => Some(LoadBalancingTarget(id, 1, None))
+    case obj: JsObject => obj.select("ref").asOptString.map { ref =>
+      LoadBalancingTarget(
+        ref,
+        obj.select("weight").asOpt[Int].getOrElse(1),
+        obj.select("selector_expected").asOptString,
+        obj.select("model").asOptString.map(_.trim).filter(_.nonEmpty),
+      )
+    }
+    case _ => None
+  }
+
+  // whether a target can answer without going back to the ones the call already goes through. A load balancer that
+  // only leads back to them has nobody to ask
+  @scala.annotation.tailrec
+  private def leadsSomewhere(todo: List[AiProvider], seen: Set[String], path: RoutingPath.Path, find: String => Option[AiProvider]): Boolean = todo match {
+    case Nil => false
+    case target :: tail if path.contains(target) => leadsSomewhere(tail, seen, path, find)
+    case target :: _ if target.provider.toLowerCase != "loadbalancer" => true
+    case target :: tail =>
+      val next = targetsOf(target).map(_.ref).distinct.filterNot(seen.contains).flatMap(ref => find(ref)).toList
+      leadsSomewhere(next ++ tail, seen ++ next.map(_.id), path, find)
+  }
+
+  def usable(target: AiProvider, path: RoutingPath.Path, find: String => Option[AiProvider]): Boolean = leadsSomewhere(List(target), Set(target.id), path, find)
+
+  // the load balancers whose models were already listed
+  private[decorators] val ListedKey = TypedKey[java.util.Set[String]]("cloud-apim.ai-gateway.ListedLoadBalancers")
+
+  // the attributes of a listing: a copy of the ones at hand for the load balancer it starts with, so that the next
+  // listing made with them starts over
+  private[decorators] def listing(attrs: TypedMap): TypedMap = {
+    if (attrs.get(ListedKey).isDefined) {
+      attrs
+    } else {
+      val copy = TypedMap.empty
+      attrs.toMap.foreach { case (key, value) => copy.put(TypedEntry(key.asInstanceOf[TypedKey[Any]], value)) }
+      copy.put(ListedKey -> java.util.concurrent.ConcurrentHashMap.newKeySet[String]())
+      copy
+    }
+  }
 }
 
 // `model`: the model of the target provider to use, its default model when empty. The same provider can be a target
@@ -113,24 +158,19 @@ class LoadBalancerChatClient(provider: AiProvider, clientEnv: Env) extends KindB
   // and the target, asked to stream, answers events the blocking path cannot read
   override def supportsStreaming: Boolean = true
 
-  // targets are provider ids or { ref, weight, selector_expected, model } objects, possibly mixed
-  private lazy val refs: Seq[LoadBalancingTarget] = provider.options.select("refs").asOpt[Seq[JsValue]].getOrElse(Seq.empty).flatMap {
-    case JsString(id) => Some(LoadBalancingTarget(id, 1, None))
-    case obj: JsObject => obj.select("ref").asOptString.map { ref =>
-      LoadBalancingTarget(
-        ref,
-        obj.select("weight").asOpt[Int].getOrElse(1),
-        obj.select("selector_expected").asOptString,
-        obj.select("model").asOptString.map(_.trim).filter(_.nonEmpty),
-      )
-    }
-    case _ => None
-  }
+  private lazy val refs: Seq[LoadBalancingTarget] = LoadBalancerChatClient.targetsOf(provider)
 
   // the models of the targets, each one listed once: a target with a model of its own in the load balancer serves
   // that one, the others list theirs, or their default one when they cannot. A model only some of the targets serve
-  // is listed all the same, and fails when another target is picked
+  // is listed all the same, and fails when another target is picked. Load balancers can be the targets of one another:
+  // each one is listed once
   override def listModels(raw: Boolean, attrs: TypedMap)(using ec: ExecutionContext): Future[Either[JsValue, List[String]]] = {
+    val listing = LoadBalancerChatClient.listing(attrs)
+    if (listing.get(LoadBalancerChatClient.ListedKey).exists(_.add(provider.id))) listTargetsModels(raw, listing)
+    else Right(List.empty[String]).vfuture
+  }
+
+  private def listTargetsModels(raw: Boolean, attrs: TypedMap)(using ec: ExecutionContext): Future[Either[JsValue, List[String]]] = {
     given env: Env = clientEnv
     val targets = refs.map(r => (r.ref, r.model)).distinct.flatMap { case (ref, model) =>
       env.adminExtensions.extension[AiExtension].flatMap(_.states.provider(ref)).filterNot(_.id == provider.id).map(p => (p, model))
@@ -159,8 +199,11 @@ class LoadBalancerChatClient(provider: AiProvider, clientEnv: Env) extends KindB
       case "best_response_time" => BestResponseTime
       case _ => RoundRobin
     }
+    val path = RoutingPath.enter(attrs, provider)
     if (refs.isEmpty) {
       Json.obj("error" -> "no provider configured").leftf
+    } else if (path.tooLong) {
+      RoutingPath.tooLongError.leftf
     } else {
       val selector_expr = provider.options.select("selector_expr").asOpt[String]
       // one provider instance per target (with the model of the target applied), repeated by weight (at least once,
@@ -168,6 +211,8 @@ class LoadBalancerChatClient(provider: AiProvider, clientEnv: Env) extends KindB
       // target was selected
       val targets: Seq[(LoadBalancingTarget, AiProvider)] = refs
         .flatMap(r => env.adminExtensions.extension[AiExtension].flatMap(_.states.provider(r.ref)).map(v => (r, v.withModel(r.model))))
+        // the ones the call already goes through are not asked again
+        .filter { case (_, v) => LoadBalancerChatClient.usable(v, path, id => env.adminExtensions.extension[AiExtension].flatMap(_.states.provider(id))) }
       val withModel: Seq[AiProvider] = targets.collect { case (r, v) if r.model.isDefined => v }
       val all_providers: Seq[(AiProvider, Option[String])] = targets
         .flatMap { case (r, v) => Seq.fill(r.weight.max(1))((v, r.selector)) }
@@ -205,10 +250,11 @@ class LoadBalancerChatClient(provider: AiProvider, clientEnv: Env) extends KindB
       val healthy = (if (settings.enabled) allTargets.filterNot(p => ProviderCircuitBreaker.isOpen(p.id, now)) else allTargets)
         .filter(p => ProviderStates.selectable(p, now, body.select("model").asOptString.filterNot(_ => withModel.exists(_ eq p))))
       val candidates = if (healthy.nonEmpty) healthy else allTargets
-      val selectedProvider = loadBalancing.select(LoadBalancerChatClient.counter.incrementAndGet().toString, candidates)
-      selectedProvider.getChatClient() match {
+      val selected = if (candidates.isEmpty) None else Some(loadBalancing.select(LoadBalancerChatClient.counter.incrementAndGet().toString, candidates))
+      selected.flatMap(p => p.getChatClient().map(c => (p, c))) match {
+        case None if selected.isEmpty => Json.obj("error" -> "no target available for this load balancer").leftf
         case None => Json.obj("error" -> "no client found").leftf
-        case Some(client) =>
+        case Some((selectedProvider, client)) =>
           // a model asked in the request means nothing to a target that has its own model configured
           val body = originalBody match {
             case obj: JsObject if withModel.exists(_ eq selectedProvider) => obj - "model"
@@ -217,6 +263,7 @@ class LoadBalancerChatClient(provider: AiProvider, clientEnv: Env) extends KindB
           // the target serves the call the consumers made to the load balancer, if they were allowed to
           ModelConstraints.delegate(attrs, ModelTarget.of(provider), originalBody.select("model").asOptString, selectedProvider, client, body)
           HandOver.mark(attrs, provider)
+          path.handOver(attrs, selectedProvider)
           val result = f(selectedProvider, client, body)
           if (settings.enabled) {
             result.andThen {

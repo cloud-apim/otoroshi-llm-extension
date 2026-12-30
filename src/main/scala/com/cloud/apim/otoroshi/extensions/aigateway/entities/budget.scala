@@ -4,6 +4,7 @@ import org.apache.pekko.actor.Cancellable
 import org.apache.pekko.http.scaladsl.util.FastFuture
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{ChatClientWithAuding, ModelCall}
 import org.joda.time.DateTime
+import otoroshi.actions.ApiActionContextCapable
 import otoroshi.api.*
 import otoroshi.cluster.Cluster
 import otoroshi.env.Env
@@ -20,6 +21,7 @@ import otoroshi_plugins.com.cloud.apim.extensions.aigateway.*
 import play.api.libs.json.*
 import play.api.libs.ws.WSAuthScheme
 import play.api.libs.ws.WSBodyWritables.given
+import play.api.mvc.RequestHeader
 
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.*
@@ -1094,6 +1096,11 @@ case class AiBudget(
     case None    => apikey.flatMap(ApikeyOwner.of).exists(owner => scope.users.exists(id => RegexPool.regex(id).matches(owner)))
   }
 
+  // a budget counts the calls of its organization, the one of the tenant `*` counts the calls of all of them
+  def ofOrganization(organization: TenantId): Boolean = ofEveryOrganization || location.tenant.value == organization.value
+
+  def ofEveryOrganization: Boolean = location.tenant.value == TenantId.all.value
+
   def matches(ctx: JsValue, apikey: Option[ApiKey], user: Option[PrivateAppsUser], provider: Option[Entity], model: Option[String])(using env: Env): Boolean = {
     if (!enabled) {
       false
@@ -1317,7 +1324,7 @@ object AiBudget {
       "ai-budget",
       "ai-gateway.extensions.cloud-apim.com",
       ResourceVersion("v1", true, false, true),
-      GenericResourceAccessApiWithState[AiBudget](
+      new GenericResourceAccessApiWithState[AiBudget](
         format = AiBudget.format,
         clazz = classOf[AiBudget],
         keyf = id => datastores.budgetsDataStore.key(id),
@@ -1386,8 +1393,53 @@ object AiBudget {
         stateAll = () => states.allBudgets(),
         stateOne = id => states.budget(id),
         stateUpdate = values => states.updateBudgets(values)
-      )
+      ) {
+        // a budget of every organization is written by a super admin only: the admin api lets whoever writes in one
+        // organization write the entities all of them share
+        override def grantsMoreThan(json: JsValue, user: BackOfficeUser)(using env: Env): Boolean =
+          !AiBudgetRights.canWriteFor(EntityLocation.readFromKey(json), user) || super.grantsMoreThan(json, user)
+      }
     )
+  }
+}
+
+/**
+ * What a caller can do with the consumption of a budget: read it with the right to read the budget, reset or extend it
+ * with the right to write it. The consumption of a budget of every organization is the one of all of them: for a super
+ * admin only.
+ */
+final case class AiBudgetRights(canRead: Boolean, canWrite: Boolean)
+
+object AiBudgetRights {
+
+  private val none = AiBudgetRights(canRead = false, canWrite = false)
+  private val all = AiBudgetRights(canRead = true, canWrite = true)
+
+  def canWriteFor(location: EntityLocation, user: BackOfficeUser)(using env: Env): Boolean =
+    location.tenant.value != TenantId.all.value || user.rights.superAdmin
+
+  // a call of the admin api
+  def of(budget: AiBudget, req: RequestHeader, key: ApiKey)(using env: Env): AiBudgetRights = {
+    val call = new ApiActionContextCapable {
+      override def apiKey: ApiKey = key
+      override def request: RequestHeader = req
+    }
+    if (call.userIsSuperAdmin) all
+    else if (budget.ofEveryOrganization) none
+    else AiBudgetRights(canRead = call.canUserRead(budget), canWrite = call.canUserWrite(budget))
+  }
+
+  // a call of the backoffice
+  def of(budget: AiBudget, user: Option[BackOfficeUser])(using env: Env): AiBudgetRights = user.map(_.rights) match {
+    case None => none
+    case Some(rights) if rights.superAdmin => all
+    case Some(_) if budget.ofEveryOrganization => none
+    case Some(rights) =>
+      val (tenant, teams, kinds) = (budget.location.tenant, budget.location.teams, EntityKind.of(budget))
+      AiBudgetRights(
+        canRead = rights.canReadTeams(tenant, teams) && rights.canReadKinds(tenant, teams, kinds),
+        canWrite = rights.canWriteTenant(tenant) && rights.canWriteTeams(tenant, teams) && rights.canWriteKinds(tenant, teams, kinds),
+      )
   }
 }
 
@@ -1657,6 +1709,16 @@ class KvAiBudgetsDataStore(extensionId: AdminExtensionId, redisCli: RedisLike, _
     }
   }
 
+  // the organization a call is made in: the one of its route, otherwise the one of its api key, otherwise the one of
+  // its provider. An entity shared by every organization does not tell which one it is
+  private def organizationOf(ctx: JsValue, apikey: Option[ApiKey], provider: Option[Entity]): TenantId = {
+    Seq(
+      ctx.select("route").asOpt[JsObject].map(route => EntityLocation.readFromKey(route)),
+      apikey.map(_.location),
+      provider.collect { case p: EntityLocationSupport => p.location },
+    ).flatten.map(_.tenant).find(_.value != TenantId.all.value).getOrElse(TenantId.default)
+  }
+
   def findMatchingBudgets(ctx: JsValue, apikey: Option[ApiKey], user: Option[PrivateAppsUser], provider: Option[Entity], model: Option[String]): Future[Seq[AiBudget]] = {
     given env: Env = _env
     val ext = _env.adminExtensions.extension[AiExtension].get
@@ -1671,9 +1733,10 @@ class KvAiBudgetsDataStore(extensionId: AdminExtensionId, redisCli: RedisLike, _
         val providerRef = provider.flatMap(_.theMetadata.get("ai_budget_ref"))
         val authModuleRef = authModule.flatMap(_.metadata.get("ai_budget_ref"))
         val groupsRef = groups.flatMap(_.metadata.get("ai_budget_ref"))
+        val organization = organizationOf(ctx, apikey, provider)
         ext.states
           .allBudgets()
-          .filter(b => b.enabled && b.startAt.isBeforeNow && b.endAt.isAfterNow)
+          .filter(b => b.enabled && b.startAt.isBeforeNow && b.endAt.isAfterNow && b.ofOrganization(organization))
           .filter {
             case budget if budget.scope.alwaysApplyRules =>
               val res = budget.matchesRules(ctx)

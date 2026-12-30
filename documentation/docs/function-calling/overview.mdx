@@ -76,7 +76,7 @@ To enable function calling on a provider, add tool function IDs to the `wasm_too
 |-----------|------|---------|-------------|
 | `wasm_tools` | array | `[]` | List of tool function entity IDs. Also accepts `tool_functions` as alias |
 | `mcp_connectors` | array | `[]` | List of [MCP connector](/docs/mcp/mcp-connectors) IDs |
-| `max_function_calls` | integer | `10` | Maximum number of recursive tool call iterations (safety limit) |
+| `max_function_calls` | integer | `10` | Maximum number of recursive tool call iterations (safety limit). On Azure OpenAI, the model is then asked for its answer without calling tools |
 | `allow_config_override` | boolean | `true` | Allow consumers to override config in the request body |
 
 If the consumer's request already includes a `tools` array, the gateway passes it through to the provider as-is (no injection of configured tools).

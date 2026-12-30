@@ -729,38 +729,31 @@ class AiExtension(val env: Env) extends AdminExtension {
   }
 
   def handleRemainingBudget(ctx: AdminExtensionRouterContext[AdminExtensionBackofficeAuthRoute], req: RequestHeader, user: Option[BackOfficeUser], body: Option[Source[ByteString, ?]]): Future[Result] = {
-    given ec: ExecutionContext = env.otoroshiExecutionContext
-    given ev: Env = env
-    req.getQueryString("budget") match {
-      case None => Results.NotFound(Json.obj("error" -> "no budget found")).vfuture
-      case Some(budgetId) => {
-        states.budget(budgetId) match {
-          case None => Results.NotFound(Json.obj("error" -> "no budget found")).vfuture
-          case Some(budget) => budgetConsumption(budget, req)
-        }
-      }
-    }
+    withBackofficeBudget(req, user, write = false)(budget => budgetConsumption(budget, req))
   }
 
   def handleRemainingBudgetReset(ctx: AdminExtensionRouterContext[AdminExtensionBackofficeAuthRoute], req: RequestHeader, user: Option[BackOfficeUser], body: Option[Source[ByteString, ?]]): Future[Result] = {
-    given ec: ExecutionContext = env.otoroshiExecutionContext
-    given ev: Env = env
     val all = req.getQueryString("all").contains("true")
-    req.getQueryString("budget") match {
-      case None => Results.NotFound(Json.obj("error" -> "no budget found")).vfuture
-      case Some(budgetId) => {
-        states.budget(budgetId) match {
-          case None => Results.NotFound(Json.obj("error" -> "no budget found")).vfuture
-          case Some(budget) => budgetReset(budget, req, all)
-        }
-      }
-    }
+    withBackofficeBudget(req, user, write = true)(budget => budgetReset(budget, req, all))
   }
 
   def handleBudgetPartitionsBackoffice(ctx: AdminExtensionRouterContext[AdminExtensionBackofficeAuthRoute], req: RequestHeader, user: Option[BackOfficeUser], body: Option[Source[ByteString, ?]]): Future[Result] = {
+    withBackofficeBudget(req, user, write = false)(budget => budgetPartitions(budget, req))
+  }
+
+  // a budget the caller cannot read does not exist for them
+  private def withBudgetRights(rights: AiBudgetRights, write: Boolean, notFound: => Result)(f: => Future[Result]): Future[Result] = {
+    if (!rights.canRead) notFound.vfuture
+    else if (write && !rights.canWrite) Results.Forbidden(Json.obj("error" -> "forbidden")).vfuture
+    else f
+  }
+
+  private def withBackofficeBudget(req: RequestHeader, user: Option[BackOfficeUser], write: Boolean)(f: AiBudget => Future[Result]): Future[Result] = {
+    given ev: Env = env
+    def notFound: Result = Results.NotFound(Json.obj("error" -> "no budget found"))
     req.getQueryString("budget").flatMap(states.budget) match {
-      case None => Results.NotFound(Json.obj("error" -> "no budget found")).vfuture
-      case Some(budget) => budgetPartitions(budget, req)
+      case None => notFound.vfuture
+      case Some(budget) => withBudgetRights(AiBudgetRights.of(budget, user), write, notFound)(f(budget))
     }
   }
 
@@ -827,26 +820,26 @@ class AiExtension(val env: Env) extends AdminExtension {
     user.map(u => Json.obj("kind" -> "backoffice", "email" -> u.email, "name" -> u.name)).getOrElse(Json.obj("kind" -> "backoffice"))
 
   def handleBudgetExtend(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] =
-    withAdminBudget(ctx)(budget => budgetExtend(budget, req, adminApikeyActor(apikey)))
+    withAdminBudget(ctx, req, apikey, write = true)(budget => budgetExtend(budget, req, adminApikeyActor(apikey)))
 
   def handleBudgetExtensionsCancel(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] =
-    withAdminBudget(ctx)(budget => budgetCancelExtensions(budget, req, adminApikeyActor(apikey)))
+    withAdminBudget(ctx, req, apikey, write = true)(budget => budgetCancelExtensions(budget, req, adminApikeyActor(apikey)))
 
   def handleBudgetExtendBackoffice(ctx: AdminExtensionRouterContext[AdminExtensionBackofficeAuthRoute], req: RequestHeader, user: Option[BackOfficeUser], body: Option[Source[ByteString, ?]]): Future[Result] =
-    req.getQueryString("budget").flatMap(states.budget) match {
-      case None => Results.NotFound(Json.obj("error" -> "no budget found")).vfuture
-      case Some(budget) if req.method == "DELETE" => budgetCancelExtensions(budget, req, backofficeActor(user))
-      case Some(budget) => budgetExtend(budget, req, backofficeActor(user))
+    withBackofficeBudget(req, user, write = true) { budget =>
+      if (req.method == "DELETE") budgetCancelExtensions(budget, req, backofficeActor(user))
+      else budgetExtend(budget, req, backofficeActor(user))
     }
 
-  private def withAdminBudget(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute])(f: AiBudget => Future[Result]): Future[Result] = {
+  private def withAdminBudget(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, write: Boolean)(f: AiBudget => Future[Result]): Future[Result] = {
     given ec: ExecutionContext = env.otoroshiExecutionContext
     given ev: Env = env
+    def notFound: Result = Results.NotFound(Json.obj("error" -> "budget not found"))
     ctx.named("id") match {
       case None => Results.BadRequest(Json.obj("error" -> "no budget id found")).vfuture
       case Some(budgetId) => datastores.budgetsDataStore.findById(budgetId).flatMap {
-        case None => Results.NotFound(Json.obj("error" -> "budget not found")).vfuture
-        case Some(budget) => f(budget)
+        case None => notFound.vfuture
+        case Some(budget) => withBudgetRights(AiBudgetRights.of(budget, req, apikey), write, notFound)(f(budget))
       }
     }
   }
@@ -879,6 +872,8 @@ class AiExtension(val env: Env) extends AdminExtension {
     given mat: Materializer = env.otoroshiMaterializer
     given ev: Env = env
     (body match {
+      // it counts for the budgets of every organization: for a key without limited rights, as the one of a cluster is
+      case _ if !ProviderStatesApiRequest(req, apikey).userIsSuperAdmin => Results.Forbidden(Json.obj("done" -> false, "error" -> "forbidden")).vfuture
       case None => Results.Ok(Json.obj("done" -> false, "error" -> "no body")).vfuture
       case Some(bodySource) => bodySource.runFold(ByteString.empty)(_ ++ _).flatMap { bodyRaw =>
         val bodyJson = bodyRaw.utf8String.parseJson
@@ -888,8 +883,10 @@ class AiExtension(val env: Env) extends AdminExtension {
         AiBudgetClusterAgent.counters.foreach { counter =>
           bodyJson.select(counter).asOpt[JsObject].map(_.value).getOrElse(Map.empty[String, JsValue]).foreach { case (key, value) =>
             val cycleAt = key.lastIndexOf(":")
-            states.budget(if (cycleAt < 0) key else key.take(cycleAt)).foreach { budget =>
-              budget.countFromWorker(counter, if (cycleAt < 0) budget.cycleId else key.drop(cycleAt + 1), value.as[BigDecimal])
+            // a worker only tells what was consumed: an amount below zero is not counted
+            val amount = value.as[BigDecimal]
+            states.budget(if (cycleAt < 0) key else key.take(cycleAt)).filter(_ => amount >= 0).foreach { budget =>
+              budget.countFromWorker(counter, if (cycleAt < 0) budget.cycleId else key.drop(cycleAt + 1), amount)
             }
           }
         }
@@ -902,7 +899,7 @@ class AiExtension(val env: Env) extends AdminExtension {
           entry.select("budget").asOpt[String].flatMap(states.budget).foreach { budget =>
             entry.select("counters").asOpt[JsObject].map(_.value).getOrElse(Map.empty[String, JsValue]).foreach { case (counter, value) =>
               if (partition.isDefined && AiBudgetClusterAgent.counters.contains(counter)) {
-                value.asOpt[BigDecimal].foreach(v => budget.countFromWorker(counter, cycle.getOrElse(budget.cycleId), v, partition))
+                value.asOpt[BigDecimal].filter(_ >= 0).foreach(v => budget.countFromWorker(counter, cycle.getOrElse(budget.cycleId), v, partition))
               }
             }
           }
@@ -917,44 +914,16 @@ class AiExtension(val env: Env) extends AdminExtension {
   }
 
   def handleBugdetReset(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] = {
-    given ec: ExecutionContext = env.otoroshiExecutionContext
-    given ev: Env = env
     val all = req.getQueryString("all").contains("true")
-    ctx.named("id") match {
-      case None => Results.BadRequest(Json.obj("error" -> "no budget id found")).vfuture
-      case Some(budgetId) => {
-        datastores.budgetsDataStore.findById(budgetId).flatMap {
-          case None => Results.NotFound(Json.obj("error" -> "budget not found")).vfuture
-          case Some(budget) => budgetReset(budget, req, all)
-        }
-      }
-    }
+    withAdminBudget(ctx, req, apikey, write = true)(budget => budgetReset(budget, req, all))
   }
 
   def handleCurrentBudgetConsumption(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] = {
-    given ec: ExecutionContext = env.otoroshiExecutionContext
-    given ev: Env = env
-    ctx.named("id") match {
-      case None => Results.BadRequest(Json.obj("error" -> "no budget id found")).vfuture
-      case Some(budgetId) => {
-        datastores.budgetsDataStore.findById(budgetId).flatMap {
-          case None => Results.NotFound(Json.obj("error" -> "budget not found")).vfuture
-          case Some(budget) => budgetConsumption(budget, req)
-        }
-      }
-    }
+    withAdminBudget(ctx, req, apikey, write = false)(budget => budgetConsumption(budget, req))
   }
 
   def handleBudgetPartitions(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] = {
-    given ec: ExecutionContext = env.otoroshiExecutionContext
-    given ev: Env = env
-    ctx.named("id") match {
-      case None => Results.BadRequest(Json.obj("error" -> "no budget id found")).vfuture
-      case Some(budgetId) => datastores.budgetsDataStore.findById(budgetId).flatMap {
-        case None => Results.NotFound(Json.obj("error" -> "budget not found")).vfuture
-        case Some(budget) => budgetPartitions(budget, req)
-      }
-    }
+    withAdminBudget(ctx, req, apikey, write = false)(budget => budgetPartitions(budget, req))
   }
 
   def handlePowChallengeCreate(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] = {

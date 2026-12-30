@@ -37,6 +37,10 @@ which models can be picked, and with which settings, guardrails and credentials.
 A single router exposes all the routing models. Configure candidates only for the ones you want to
 use: a routing model without candidates answers with an explicit error.
 
+A candidate can be a [load balancer](/docs/llm-gateway/loadbalancing) or another router. A call goes through each of
+them once: a candidate the call already went through is left out, and so it is for the models the router asks on its
+way (judge, panel, decision model). They can be nested up to 10 levels deep.
+
 Everything the gateway does for a provider still applies to the models picked by the router: costs,
 guardrails, caches, audit and analytics. Usage is recorded **once**, on the model that actually
 answered, so dashboards show the real usage of each model.
