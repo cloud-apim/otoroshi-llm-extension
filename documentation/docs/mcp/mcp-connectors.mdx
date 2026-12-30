@@ -453,10 +453,10 @@ Rules are organized by category and can target specific items by name or all ite
   "allow_rules": {
     "tool_rules": {
       "sensitive_tool": [
-        { "path": "$['otoroshi.core.ApiKey'].metadata.role", "value": "admin" }
+        { "path": "$.apikey.metadata.role", "value": "admin" }
       ],
       "*": [
-        { "path": "$['otoroshi.core.ApiKey'].enabled", "value": true }
+        { "path": "$.apikey.enabled", "value": true }
       ]
     },
     "prompt_rules": { ... },
@@ -466,7 +466,7 @@ Rules are organized by category and can target specific items by name or all ite
   "disallow_rules": {
     "tool_rules": {
       "dangerous_tool": [
-        { "path": "$['otoroshi.core.ApiKey'].metadata.env", "value": "production" }
+        { "path": "$.apikey.metadata.env", "value": "production" }
       ]
     },
     "prompt_rules": { ... },
@@ -486,7 +486,16 @@ A rule matches when **all** its conditions are met. An item without a rule under
 
 A connector whose rules or lists of names can not be read (a condition without `path` or `value`, a pattern that is not a regular expression…) is refused when it is saved, with the name of the field. One that is already stored stays closed for what the entry was written for: the condition is never met in `allow_rules`, and always met in `disallow_rules`.
 
-Rules use Otoroshi's `JsonPathValidator` format to validate against the request context, which includes consumer identity, apikey metadata, request headers, and more. Its keys are the full names Otoroshi gives them, to be written between brackets: `$['otoroshi.core.ApiKey']` for the API key, `$['otoroshi.core.UserKey']` for the user, `$['otoroshi.next.core.Route']` for the route.
+Rules use Otoroshi's `JsonPathValidator` format to validate against the request context, the same one as the rules of the [budgets](/docs/cost-optimizations/budgets):
+
+| Path | Description |
+|------|-------------|
+| `$.apikey` | The API key of the caller: `clientId`, `clientName`, `enabled`, `metadata`, `tags` |
+| `$.user` | The user who signed in: `name`, `email`, `profile`, `metadata`, `tags` |
+| `$.route` | The route of the call: `id`, `name`, `metadata`, `tags`… |
+| `$.request` | The HTTP request: `method`, `path`, `headers`, `query`, `cookies`… |
+
+What a call does not have (a user, an API key) is not in the context: a condition on it is not met, unless its value is `NotDefined()`. The attributes Otoroshi keeps for a call are there too, under their full names between brackets (`$['otoroshi.core.ApiKey']`).
 
 ### Example: restrict tools by consumer role
 
@@ -495,17 +504,17 @@ Rules use Otoroshi's `JsonPathValidator` format to validate against the request 
   "allow_rules": {
     "tool_rules": {
       "create_repository": [
-        { "path": "$['otoroshi.core.ApiKey'].metadata.github_role", "value": "maintainer" }
+        { "path": "$.apikey.metadata.github_role", "value": "maintainer" }
       ],
       "delete_repository": [
-        { "path": "$['otoroshi.core.ApiKey'].metadata.github_role", "value": "admin" }
+        { "path": "$.apikey.metadata.github_role", "value": "admin" }
       ]
     }
   },
   "disallow_rules": {
     "tool_rules": {
       "delete_repository": [
-        { "path": "$['otoroshi.core.ApiKey'].metadata.env", "value": "production" }
+        { "path": "$.apikey.metadata.env", "value": "production" }
       ]
     }
   }

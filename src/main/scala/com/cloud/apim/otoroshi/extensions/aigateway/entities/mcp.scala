@@ -16,6 +16,7 @@ import otoroshi.env.Env
 import otoroshi.events.AuditEvent
 import otoroshi.models.{EntityLocation, EntityLocationSupport}
 import otoroshi.next.extensions.AdminExtensionId
+import otoroshi.next.utils.JsonHelpers
 import otoroshi.security.IdGenerator
 import otoroshi.storage.{BasicStore, RedisLike, RedisLikeStore}
 import otoroshi.utils.syntax.implicits.*
@@ -350,6 +351,17 @@ case class McpConnectorRules(
 object McpConnectorRules {
   val empty = McpConnectorRules()
   val Categories = Seq("tool_rules", "prompt_rules", "resource_rules", "resource_templates_rules")
+
+  // What the conditions of the rules look at: the caller, the route and the request, under the names the rules of the
+  // budgets give them. What a call does not have is left out. The attributes of the call are there too, under the names
+  // otoroshi gives them (`$['otoroshi.core.ApiKey']`), as they were the only ones before.
+  def context(attrs: TypedMap): JsValue = attrs.json.asOpt[JsObject].getOrElse(Json.obj()) ++ JsObject(Seq[Option[(String, JsValue)]](
+    attrs.get(otoroshi.plugins.Keys.ApiKeyKey).map(key => "apikey" -> (key.lightJson ++ Json.obj("enabled" -> key.enabled))),
+    attrs.get(otoroshi.plugins.Keys.UserKey).map(user => "user" -> user.lightJson),
+    attrs.get(otoroshi.next.plugins.Keys.RouteKey).map(route => "route" -> route.json),
+    attrs.get(otoroshi.plugins.Keys.RequestKey).map(request => "request" -> JsonHelpers.requestToJson(request, attrs)),
+  ).flatten)
+
   val format = new Format[McpConnectorRules] {
     override def writes(o: McpConnectorRules): JsValue = Json.obj(
       "tool_rules" -> o.toolRules.json,
@@ -670,7 +682,7 @@ case class McpConnector(
 
   // raw, full-fidelity tools/list for Http connectors (preserves _meta/annotations/outputSchema/title).
   def rawListTools(attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[JsObject]] = {
-    val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     McpClientAudit.audited[Seq[JsObject]](this, "tools/list", Json.obj("raw" -> true), attrs)(rs => Json.obj("tools" -> JsArray(rs))) {
       val toolsF: Future[Seq[JsObject]] =
         if (isStatelessHttpTransport) statelessClient(attrs).listTools()
@@ -686,7 +698,7 @@ case class McpConnector(
 
   // raw, full-fidelity tools/call for Http connectors (preserves content/structuredContent/_meta/isError).
   def rawCallTool(name: String, args: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[JsObject] = {
-    val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     McpClientAudit.audited[JsObject](this, "tools/call", Json.obj("raw" -> true, "name" -> name, "arguments" -> (Try(Json.parse(args)).getOrElse(JsString(args)): JsValue)), attrs)(res => res) {
       if (allowsTool(name, ctx)) {
         val argsJson: JsValue = Try(Json.parse(args)).getOrElse(Json.obj())
@@ -704,7 +716,7 @@ case class McpConnector(
   // raw, full-fidelity resources/list for Http connectors (preserves _meta/annotations/title/size), with the same
   // filters and rules as `listResources`
   def rawListResources(attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[JsObject]] = {
-    val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     McpClientAudit.audited[Seq[JsObject]](this, "resources/list", Json.obj("raw" -> true), attrs)(rs => Json.obj("resources" -> JsArray(rs))) {
       rawHttpRpc("resources/list", Json.obj(), attrs).map(result => (result \ "resources").asOpt[Seq[JsObject]].getOrElse(Seq.empty)).map { resources =>
         resources.filter { r =>
@@ -719,7 +731,7 @@ case class McpConnector(
   // raw, full-fidelity resources/templates/list for Http connectors, with the same filters and rules as
   // `listResourceTemplates`
   def rawListResourceTemplates(attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[JsObject]] = {
-    val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     McpClientAudit.audited[Seq[JsObject]](this, "resources/templates/list", Json.obj("raw" -> true), attrs)(rs => Json.obj("templates" -> JsArray(rs))) {
       rawHttpRpc("resources/templates/list", Json.obj(), attrs).map(result => (result \ "resourceTemplates").asOpt[Seq[JsObject]].getOrElse(Seq.empty)).map { templates =>
         templates.filter { t =>
@@ -734,7 +746,7 @@ case class McpConnector(
   // raw, full-fidelity resources/read for Http connectors (preserves the `_meta` of the contents): the `contents`,
   // None when the rules refuse the uri or the call fails, as `readResource`
   def rawReadResource(uri: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Option[Seq[JsObject]]] = {
-    val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     if (filters.forall(_.allowsResourceUri(uri, ctx))) {
       McpClientAudit.audited[Seq[JsObject]](this, "resources/read", Json.obj("raw" -> true, "uri" -> uri), attrs)(cs => Json.obj("contents" -> JsArray(cs))) {
         rawHttpRpc("resources/read", Json.obj("uri" -> uri), attrs).map(result => (result \ "contents").asOpt[Seq[JsObject]].getOrElse(Seq.empty))
@@ -844,46 +856,46 @@ case class McpConnector(
 
   def allowsTool(name: String, ctx: => JsValue)(using env: Env): Boolean = filters.forall(_.allowsTool(name, ctx))
 
-  private def matchesTool(tool: ToolSpecification, ctx: JsValue, attrs: TypedMap)(using env: Env): Boolean =
+  private def matchesTool(tool: ToolSpecification, ctx: => JsValue, attrs: TypedMap)(using env: Env): Boolean =
     allowsTool(tool.name(), ctx)
 
-  def matchesResource(resource: McpResource, ctx: JsValue, attrs: TypedMap)(using env: Env): Boolean =
+  def matchesResource(resource: McpResource, ctx: => JsValue, attrs: TypedMap)(using env: Env): Boolean =
     filters.forall(_.allowsResource(resource.name(), resource.uri(), ctx))
 
-  def matchesResourceTemplate(resourceTemplate: McpResourceTemplate, ctx: JsValue, attrs: TypedMap)(using env: Env): Boolean =
+  def matchesResourceTemplate(resourceTemplate: McpResourceTemplate, ctx: => JsValue, attrs: TypedMap)(using env: Env): Boolean =
     filters.forall(_.allowsResourceTemplate(resourceTemplate.name(), resourceTemplate.uriTemplate(), ctx))
 
-  def matchesPrompt(prompt: McpPrompt, ctx: JsValue, attrs: TypedMap)(using env: Env): Boolean =
+  def matchesPrompt(prompt: McpPrompt, ctx: => JsValue, attrs: TypedMap)(using env: Env): Boolean =
     filters.forall(_.allowsPrompt(prompt.name(), ctx))
 
   def listToolsBlocking(attrs: TypedMap)(using ec: ExecutionContext, env: Env): Seq[ToolSpecification] = Await.result(listTools(attrs), 10.seconds)
   def listResources(attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[McpResource]] = {
-    val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     McpClientAudit.audited[Seq[McpResource]](this, "resources/list", Json.obj(), attrs)(rs => Json.obj("resources" -> JsArray(rs.map(McpSupport.resourceToJson)))) {
       withClient(attrs)(_.listResources().asScala.toSeq.filter(r => matchesResource(r, ctx, attrs)))
     }
   }
   def listResourceTemplates(attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[McpResourceTemplate]] = {
-    val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     McpClientAudit.audited[Seq[McpResourceTemplate]](this, "resources/templates/list", Json.obj(), attrs)(rs => Json.obj("templates" -> JsArray(rs.map(McpSupport.resourceTemplateToJson)))) {
       withClient(attrs)(_.listResourceTemplates().asScala.toSeq.filter(r => matchesResourceTemplate(r, ctx, attrs)))
     }
   }
   def listPrompts(attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[McpPrompt]] = {
-    val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     McpClientAudit.audited[Seq[McpPrompt]](this, "prompts/list", Json.obj(), attrs)(rs => Json.obj("prompts" -> JsArray(rs.map(McpSupport.promptToJson)))) {
       withClient(attrs)(_.listPrompts().asScala.toSeq.filter(r => matchesPrompt(r, ctx, attrs)))
     }
   }
   def listTools(attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[ToolSpecification]] = {
-    val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     McpClientAudit.audited[Seq[ToolSpecification]](this, "tools/list", Json.obj(), attrs)(rs => Json.obj("tools" -> JsArray(rs.map(McpSupport.toolSpecToJson)))) {
       withClient(attrs)(_.listTools().asScala.toSeq.filter(r => matchesTool(r, ctx, attrs)))
     }
   }
 
   def readResource(uri: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Option[McpReadResourceResult]] = {
-    val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     if (filters.forall(_.allowsResourceUri(uri, ctx))) {
       McpClientAudit.audited[McpReadResourceResult](this, "resources/read", Json.obj("uri" -> uri), attrs)(r => Json.obj("contents" -> JsArray(r.contents().asScala.toSeq.map(McpSupport.resourceContentsToJson)))) {
         withClient(attrs)(_.readResource(uri))
@@ -893,7 +905,7 @@ case class McpConnector(
     }
   }
   def getPrompt(name: String, arguments: Map[String, Object], attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Option[McpGetPromptResult]] = {
-    val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     if (filters.forall(_.allowsPrompt(name, ctx))) {
       val request = Json.obj("name" -> name, "arguments" -> JsArray(arguments.keys.toSeq.map(JsString.apply)))
       McpClientAudit.audited[McpGetPromptResult](this, "prompts/get", request, attrs)(r => Json.obj(
@@ -910,7 +922,7 @@ case class McpConnector(
     }
   }
   def call(name: String, args: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[String] = McpClientAudit.audited[String](this, "tools/call", Json.obj("name" -> name, "arguments" -> (Try(Json.parse(args)).getOrElse(JsString(args)): JsValue)), attrs)(res => Json.obj("result" -> res)) {
-    val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     if (allowsTool(name, ctx)) {
       val request = ToolExecutionRequest.builder().id(UUID.randomUUID().toString()).name(name).arguments(args).build()
       val possibleNode = attrs.get(InlineFunctions.InlineMcpWfrKey).flatMap(_.get(id))

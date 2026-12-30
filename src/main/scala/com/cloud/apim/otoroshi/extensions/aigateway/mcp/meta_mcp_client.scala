@@ -417,7 +417,7 @@ class MetaMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) ext
     val servers = resolveServers()
     ensureSearchIndex(servers, attrs).map { idx =>
       // the index holds the tools of every caller: only the ones of this caller are found
-      lazy val ctx = attrs.json
+      lazy val ctx = McpConnectorRules.context(attrs)
       val connectors = servers.map(s => s.slug -> s.connector).toMap
       val found = idx.entries.filter { case (_, e) =>
         (filterServers.isEmpty || filterServers.contains(e.serverSlug)) && connectors.get(e.serverSlug).exists(_.allowsTool(e.tool.name(), ctx))

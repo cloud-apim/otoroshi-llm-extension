@@ -1192,7 +1192,7 @@ case class McpProxyEndpointConfig(
    */
   def computeCapabilities(attrs: TypedMap, includeLogging: Boolean)(using env: Env, ec: ExecutionContext): Future[JsObject] = {
     val ext = env.adminExtensions.extension[AiExtension].get
-    lazy val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     val hasLocalFunctions = functionRefs.flatMap(r => ext.states.toolFunction(r)).exists(f => exposesFunction(f.name, ctx))
     val connectors = mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(applyFiltersTo)
 
@@ -2061,7 +2061,7 @@ object McpProxyLogic {
 
   def toolsList(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsValue]] = {
     val ext = env.adminExtensions.extension[AiExtension].get
-    lazy val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     val functions = config.functionRefs.flatMap(r => ext.states.toolFunction(r)).filter(f => config.exposesFunction(f.name, ctx))
     val mcpConnectors = toolConnectors(config)
     val localThunks: Seq[JsValue] = functions.map { wf =>
@@ -2312,7 +2312,7 @@ object McpProxyLogic {
 
   private def callToolInternal(config: McpProxyEndpointConfig, name: String, arguments: JsObject, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Either[String, JsObject]] = {
     val ext = env.adminExtensions.extension[AiExtension].get
-    lazy val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     val functions = config.functionRefs.flatMap(r => ext.states.toolFunction(r)).filter(f => config.exposesFunction(f.name, ctx))
     val functionsMap = functions.map(f => (f.name, f)).toMap
     functionsMap.get(name) match {
@@ -2347,7 +2347,7 @@ object McpProxyLogic {
 
   // Full "resources" array: this server's managed (static) resources + every connector's resources.
   def resourcesList(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsValue]] = {
-    lazy val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     val mcpConnectors = resourceConnectors(config, attrs)
     val staticJson: Seq[JsValue] = config.resources.filter(r => config.exposesResource(r.name, r.uri, ctx) && config.resourceAllowedFor(r.name, r.uri, attrs)).map(_.listJson)
     // recover per connector: a connector that doesn't support resources/list (-32601) must not break the aggregate
@@ -2374,7 +2374,7 @@ object McpProxyLogic {
   // Reads a resource by uri. Managed (static) resources take precedence; otherwise it falls back to the
   // upstream connectors. Returns the `contents` array (empty when nothing matches, or when the caller can not list it).
   def readResource(config: McpProxyEndpointConfig, uri: String, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsObject]] = {
-    lazy val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     config.resources.find(_.uri == uri) match {
       case Some(res) if config.exposesResource(res.name, res.uri, ctx) && config.resourceAllowedFor(res.name, res.uri, attrs) =>
         res.read(attrs, config.resourceFetchAllowedHosts, config.emitAuditEvents).map(Seq(_))
@@ -2431,7 +2431,7 @@ object McpProxyLogic {
 
   // Full "prompts" array: this server's managed (static) prompts + every connector's prompts.
   def promptsList(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsValue]] = {
-    lazy val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     val mcpConnectors = promptConnectors(config, attrs)
     val staticJson: Seq[JsValue] = config.prompts.filter(p => config.exposesPrompt(p.name, ctx) && config.promptAllowedFor(p.name, attrs) && p.available).map(_.listJson)
     // recover per connector: a connector that doesn't support prompts/list (-32601) must not break the aggregate
@@ -2444,7 +2444,7 @@ object McpProxyLogic {
   // Resolves a prompts/get. Managed (static) prompts take precedence; otherwise it falls back to the upstream
   // connectors. Returns the `{ description, messages }` payload (empty when the caller can not list the prompt).
   def getPrompt(config: McpProxyEndpointConfig, name: String, arguments: Map[String, Object], attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[JsObject] = {
-    lazy val ctx = attrs.json
+    lazy val ctx = McpConnectorRules.context(attrs)
     config.prompts.find(p => p.name == name && p.available) match {
       case Some(prompt) if config.exposesPrompt(name, ctx) && config.promptAllowedFor(name, attrs) =>
         Future.successful(prompt.getJson(arguments.view.mapValues(_.toString).toMap, attrs))

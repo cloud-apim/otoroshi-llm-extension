@@ -2,9 +2,11 @@ package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
 import com.cloud.apim.otoroshi.extensions.aigateway.LlmExtensionOneOtoroshiServerPerSuite
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.*
-import otoroshi.models.{ApiKey, EntityLocation, EntityLocationSupport, RouteIdentifier}
+import otoroshi.models.{ApiKey, EntityLocation, EntityLocationSupport, PrivateAppsUser, RouteIdentifier}
 import otoroshi.next.models.*
 import otoroshi.next.plugins.NgApikeyCallsConfig
+import otoroshi.plugins.Keys as OtoroshiKeys
+import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{McpProxyEndpointConfig, McpRespEndpoint}
 import play.api.libs.json.{JsArray, JsObject, JsValue, Json}
@@ -66,7 +68,8 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     )
   }
 
-  private def when(field: String, value: String): JsObject = Json.obj("path" -> s"$$['otoroshi.core.ApiKey'].metadata.$field", "value" -> value)
+  private def when(field: String, value: String): JsObject = condition(s"$$.apikey.metadata.$field", value)
+  private def condition(path: String, value: String): JsObject = Json.obj("path" -> path, "value" -> value)
   private def toolRules(rules: (String, Seq[JsObject])*): JsObject = Json.obj("tool_rules" -> JsObject(rules.map { case (k, v) => k -> JsArray(v) }))
   private def rules(json: JsObject): McpConnectorRules = McpConnectorRules.format.reads(json).get
 
@@ -109,6 +112,14 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     route("/both", Json.obj("server_ref" -> "vs-filters-both", "disallow_rules" -> toolRules("get_times" -> Seq(when("plan", "free"))))),
     route("/meta", Json.obj("mcp_refs" -> Json.arr(behind.id))),
     route("/as-meta", Json.obj("mcp_refs" -> Json.arr(ruled.id, granted.id), "expose_as_meta" -> true)),
+    // each part of the context, and the api key under the name otoroshi gives it
+    route("/context", functions ++ Json.obj(
+      "allow_rules" -> toolRules(
+        "get_times" -> Seq(condition("$.apikey.enabled", "true"), condition("$.route.name", "mcp filters /context"), condition("$.request.method", "POST"), condition("$.user", "NotDefined()")),
+        "get_gate" -> Seq(condition("$.route.name", "another one")),
+      ),
+      "disallow_rules" -> toolRules("get_times" -> Seq(condition("$['otoroshi.core.ApiKey'].metadata.env", "prod")), "cancel_flight" -> Seq(condition("$.apikey.clientName", "free"))),
+    )),
     route("/cached", functions ++ Json.obj("tool_cache_ttls" -> Json.obj("*" -> 60), "disallow_rules" -> toolRules("get_times" -> Seq(when("env", "prod"))))),
   )
 
@@ -239,6 +250,27 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
         assert(search(dev).contains(s"$server/get_times"), s"$path $server ${search(dev)}")
       }
     }
+  }
+
+  test("the rules see the caller, the route and the request, by their short names or the ones of otoroshi") {
+    assertEquals(tools("/context", dev), Set("get_times", "cancel_flight"))
+    assert(calls("/context", "get_times", dev))
+    assertEquals(tools("/context", prod), Set("cancel_flight"))
+    assert(!calls("/context", "get_times", prod))
+    assertEquals(tools("/context", free), Set("get_times"))
+    assert(!calls("/context", "cancel_flight", free))
+
+    val attrs = TypedMap.empty
+    assertEquals(McpConnectorRules.context(attrs), Json.obj())
+    attrs.put(OtoroshiKeys.ApiKeyKey -> dev)
+    attrs.put(OtoroshiKeys.UserKey -> PrivateAppsUser(randomId = "u", name = "Ada", email = "ada@oto.tools", profile = Json.obj(), realm = "r",
+      authConfigId = "a", otoroshiData = Some(Json.obj("team" -> "core")), tags = Seq.empty, metadata = Map.empty, location = EntityLocation()))
+    val context = McpConnectorRules.context(attrs)
+    assertEquals(context.select("user").select("email").asOpt[String], Some("ada@oto.tools"))
+    assertEquals(context.select("user").select("metadata").select("team").asOpt[String], Some("core"))
+    assertEquals(context.select("apikey").as[JsObject].keys.toSet, Set("clientId", "clientName", "enabled", "metadata", "tags"))
+    assertEquals(context.select("otoroshi.core.ApiKey").select("clientId").asOpt[String], Some(dev.clientId))
+    assert(context.select("route").asOpt[JsObject].isEmpty)
   }
 
   test("a cached result is only given to the callers its tool is open to") {
