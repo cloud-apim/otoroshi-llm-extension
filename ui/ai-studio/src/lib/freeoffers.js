@@ -30,7 +30,8 @@ export function conditionsOf(offer) {
     else list.push('Whether what you send is used to train models is not known: do not send personal or confidential data.');
     if (offer.retention) list.push(sentence(`What it keeps: ${offer.retention}`));
   }
-  if (offer.one_account_only === true) list.push('One account per person: opening several is against its terms.');
+  // an offer that starts without an account has none to open twice
+  if (offer.one_account_only === true && !offer.start) list.push('One account per person: opening several is against its terms.');
   if (offer.commercial_use === false) list.push('Not for a commercial use.');
   else if (offer.commercial_use === 'conditional') list.push(sentence(`Commercial use under conditions${offer.commercial_condition ? `: ${offer.commercial_condition}` : ''}`));
   if (offer.card_required === true) list.push('A payment card is asked: what goes past the free offer may be billed to you.');
@@ -103,6 +104,14 @@ export function readKeys(text, offers) {
     accounts: [...accounts.values()].map((a) => ({ ...a, fields: fields.get(a.offer.id) || {} })),
     unknown,
   };
+}
+
+// until when the limit of a provider is reached, for all its models or for some: null when it is not, or not any more
+export function limitOf(exhausted, now = Date.now()) {
+  const list = (exhausted || []).filter((e) => e.until > now);
+  if (list.length === 0) return null;
+  const account = list.find((e) => !e.model);
+  return account ? { until: account.until, guess: account.until_from === 'guess', models: [] } : { until: Math.min(...list.map((e) => e.until)), guess: list.every((e) => e.until_from === 'guess'), models: list.map((e) => e.model) };
 }
 
 // the fields an account still needs before it can be connected

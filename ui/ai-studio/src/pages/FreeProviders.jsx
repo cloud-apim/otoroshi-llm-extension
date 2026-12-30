@@ -3,6 +3,7 @@ import { useCan, useWorkspace } from '../App';
 import { Badge, Empty, ErrorAlert, Field, Loading, Modal, PageHeader, SecretInput, Select, TextArea, TextInput, useAsync, useToast } from '../components/ui';
 import { Conditions, freeOffersOn, TryFreeButton } from '../components/freeoffers';
 import { Icon } from '../components/icons';
+import { QuotaLimit } from '../components/quota';
 import { backend } from '../lib/backend';
 import { bootstrap } from '../lib/bootstrap';
 import { callbackFor, EFFORTS, effortOf, missingFields, readKeys } from '../lib/freeoffers';
@@ -117,7 +118,7 @@ export function FreeProvidersPage() {
                 </p>
                 <div className="offer-grid">
                   {group.map((offer) => (
-                    <OfferCard key={offer.id} offer={offer} write={write} onOpen={() => open(offer)} onKey={() => setAdding([{ offer, token: '', fields: {} }])} />
+                    <OfferCard key={offer.id} offer={offer} write={write} onOpen={() => open(offer)} onChange={data.reload} onKey={() => setAdding([{ offer, token: '', fields: {} }])} />
                   ))}
                 </div>
               </section>
@@ -146,7 +147,7 @@ export function FreeProvidersPage() {
   );
 }
 
-function OfferCard({ offer, write, onOpen, onKey }) {
+function OfferCard({ offer, write, onOpen, onKey, onChange }) {
   const [more, setMore] = useState(false);
   const models = offer.models || [];
   const conn = offer.connection;
@@ -164,6 +165,7 @@ function OfferCard({ offer, write, onOpen, onKey }) {
         )}
       </div>
       <p className="small offer-text">{offer.offer}</p>
+      {conn && <QuotaLimit connection={conn} onRetry={onChange} />}
       <div className="badges">
         {offer.trains_on_prompts === true && <Badge kind="warning">Trains on what you send</Badge>}
         {offer.trains_on_prompts === false && <Badge kind="positive">No training</Badge>}

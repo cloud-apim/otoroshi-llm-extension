@@ -120,6 +120,7 @@ class FreeOffersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
   private case class Call(offer: String, authorization: Option[String], model: String)
   private val calls = new ConcurrentLinkedQueue[Call]()
   private val down = new AtomicReference[Set[String]](Set.empty)
+  private val limited_ = new AtomicReference[Set[String]](Set.empty)
 
   private def chat(offer: String)(req: HttpServerRequest, response: HttpServerResponse): org.reactivestreams.Publisher[Void] =
     req.receive().aggregate().asString().flatMap { raw =>
@@ -128,6 +129,7 @@ class FreeOffersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
       calls.add(Call(offer, auth, model))
       val publisher = auth match {
         case _ if down.get().contains(offer)       => answer(response, 503, Json.obj("error" -> Json.obj("message" -> "try later")))
+        case _ if limited_.get().contains(offer)   => answer(response, 429, Json.obj("error" -> Json.obj("message" -> "you reached your daily limit")))
         case Some(a) if a.endsWith("bad-key")      => answer(response, 401, Json.obj("error" -> Json.obj("message" -> "Incorrect API key provided: bad-key")))
         case Some(a) if a.endsWith("empty-key")    => answer(response, 429, Json.obj("error" -> Json.obj("message" -> "daily limit reached")))
         case Some("Bearer xxx")                    => answer(response, 401, Json.obj("error" -> Json.obj("message" -> "INVALID_TOKEN")))
@@ -157,7 +159,7 @@ class FreeOffersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
       Json.obj("credit" -> "fake", "version" -> "1.2.3", "offers" -> Json.arr(offer("open"), offer("acme"), offer("zeta", Json.obj("base_url" -> s"http://127.0.0.1:$freePort/{account}")), offer("hidden"))),
       Json.obj("offers" -> Json.obj(
         "open"   -> Json.obj("kind" -> "kilo", "base_url" -> s"http://127.0.0.1:$freePort/open", "start" -> true, "rank" -> 90, "only" -> Json.arr(".*:free"), "conditions" -> Json.arr("nothing personal")),
-        "acme"   -> Json.obj("kind" -> "openai-compatible", "rank" -> 10, "model" -> "acme-1"),
+        "acme"   -> Json.obj("kind" -> "openai-compatible", "rank" -> 10, "model" -> "acme-1", "quota" -> Json.obj("scope" -> "account", "reset" -> Json.obj("every" -> "day", "zone" -> "UTC"))),
         "zeta"   -> Json.obj("kind" -> "openai-compatible", "rank" -> 20, "fields" -> Json.arr(Json.obj("name" -> "account", "label" -> "Account id", "pattern" -> "^[a-z]+$"))),
         "hidden" -> Json.obj("excluded" -> "no chat"),
       )),
@@ -269,7 +271,20 @@ class FreeOffersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assertEquals(state.select("model").asString, "free/auto")
     assertEquals(state.select("offers").as[Seq[JsObject]].flatMap(_.select("connection").select("name").asOptString).toSet, Set("acme", "zeta", "kilo"))
 
-    // the best account answers first
+    // the best account answers first, until its limit is reached: the next ones do meanwhile, and it can be asked again
+    assertEquals(expect(ask(wsId, "free/auto"), 200).at("choices").as[Seq[JsObject]].head.at("message.content").asString, "hello from acme")
+
+    val acmeId = expect(studio("GET", s"/workspaces/$wsId/providers"), 200).as[Seq[JsObject]].find(_.select("name").asString == "acme").get.select("id").asString
+    def limits: Seq[JsObject] = expect(studio("GET", s"/workspaces/$wsId/providers/$acmeId"), 200).select("exhausted").asOpt[Seq[JsObject]].getOrElse(Seq.empty)
+    limited_.set(Set("acme"))
+    assertEquals(expect(ask(wsId, "free/auto"), 200).at("choices").as[Seq[JsObject]].head.at("message.content").asString, "hello from zeta")
+    assertEquals(limits.map(_.select("until_from").asString), Seq("offer"))
+    limited_.set(Set.empty)
+    calls.clear()
+    assertEquals(expect(ask(wsId, "free/auto"), 200).at("choices").as[Seq[JsObject]].head.at("message.content").asString, "hello from zeta")
+    assertEquals(calls.asScala.toSeq.map(_.offer), Seq("zeta"))
+    expect(studio("DELETE", s"/workspaces/$wsId/providers/$acmeId/quota"), 204)
+    assertEquals(limits, Seq.empty)
     assertEquals(expect(ask(wsId, "free/auto"), 200).at("choices").as[Seq[JsObject]].head.at("message.content").asString, "hello from acme")
 
     // a candidate taken out of the router stays out when another account changes, a deleted account leaves it

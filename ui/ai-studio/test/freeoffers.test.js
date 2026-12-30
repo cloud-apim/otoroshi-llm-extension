@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { callbackFor, conditionsOf, effortOf, missingFields, readKeys } from '../src/lib/freeoffers.js';
+import { callbackFor, conditionsOf, effortOf, limitOf, missingFields, readKeys } from '../src/lib/freeoffers.js';
 
 const GROQ = { id: 'groq', env: ['GROQ_API_KEY'], prefixes: ['gsk_'], fields: [] };
 const CLOUDFLARE = {
@@ -61,6 +61,7 @@ test('the conditions say what is known, and what is not', () => {
   assert.match(conditionsOf({ trains_on_prompts: true })[0], /can be used to train/);
   assert.match(conditionsOf({ trains_on_prompts: null })[0], /is not known/);
   assert.deepEqual(conditionsOf({ conditions: ['ours'], trains_on_prompts: true }), ['ours']);
+  assert.deepEqual(conditionsOf({ conditions: ['ours'], one_account_only: true, start: true }), ['ours']);
   assert.ok(conditionsOf({ one_account_only: true, commercial_use: false, card_required: true, phone_required: true, expires: '30 days' }).length === 6);
   assert.ok(conditionsOf({ commercial_use: 'conditional', commercial_condition: 'ask first.' }).includes('Commercial use under conditions: ask first.'));
 });
@@ -68,6 +69,13 @@ test('the conditions say what is known, and what is not', () => {
 test('the conditions of every bundled offer are words', () => {
   const data = JSON.parse(readFileSync(new URL('../../../src/main/resources/data/free-offers.json', import.meta.url), 'utf8'));
   data.offers.forEach((offer) => conditionsOf(offer).forEach((line) => assert.ok(!/undefined|null|\.\.$/.test(line), `${offer.id}: ${line}`)));
+});
+
+test('a limit is the one of the account, or of some of its models, until it is over', () => {
+  assert.equal(limitOf(undefined), null);
+  assert.equal(limitOf([{ model: null, until: 10 }], 20), null);
+  assert.deepEqual(limitOf([{ model: 'a', until: 50, until_from: 'guess' }, { model: null, until: 90, until_from: 'offer' }], 20), { until: 90, guess: false, models: [] });
+  assert.deepEqual(limitOf([{ model: 'a', until: 50, until_from: 'guess' }, { model: 'b', until: 40, until_from: 'guess' }], 20), { until: 40, guess: true, models: ['a', 'b'] });
 });
 
 test('a sign in comes back to a page of ours, over https or on this computer', () => {

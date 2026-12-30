@@ -58,6 +58,8 @@ export const ops = defineOps({
   'providers.create': { access: 'config:write', method: 'POST', path: '/providers', audit: true },
   'providers.update': { access: 'config:write', method: 'PUT', path: '/providers/:cid', audit: true },
   'providers.delete': { access: 'config:write', method: 'DELETE', path: '/providers/:cid', audit: true },
+  // its quota is used up until a known time: asks it again now
+  'providers.retryQuota': { access: 'config:write', method: 'DELETE', path: '/providers/:cid/quota', audit: true },
   // the models of a provider being edited, from its kind or from a saved connection
   'providers.draftModels': { access: 'config:write', method: 'POST', path: '/providers/_models' },
   // the free offers of the providers, and the accounts this workspace has of them: connecting one says that its

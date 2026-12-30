@@ -23,6 +23,7 @@ import {
   useToast,
 } from '../components/ui';
 import { freeOffersOn } from '../components/freeoffers';
+import { QuotaLimit } from '../components/quota';
 import { Icon } from '../components/icons';
 import { Link } from '../lib/router';
 import { backend } from '../lib/backend';
@@ -571,6 +572,7 @@ export function ProvidersPage() {
                             Known costs only
                           </Badge>
                         )}
+                        <QuotaLimit connection={conn} onRetry={connections.reload} />
                       </div>
                     </td>
                     <td className="actions">

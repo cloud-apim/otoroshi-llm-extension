@@ -1110,3 +1110,5 @@ fieldset.bare {
 .offer-account.single { border: 0; padding: 0; }
 .offer-results { display: flex; flex-direction: column; gap: 8px; }
 @media (max-width: 640px) { .offer-grid { grid-template-columns: minmax(0, 1fr); } }
+.quota-limit { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
+.offer .quota-limit { flex-flow: row wrap; align-items: center; gap: 8px; }

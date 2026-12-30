@@ -2,7 +2,7 @@ package com.cloud.apim.otoroshi.extensions.aigateway.studio
 
 import com.cloud.apim.otoroshi.extensions.aigateway.catalog.{FreeOffer, FreeOffers, ModelsMetadata}
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiBudget, AiProvider, ApikeyOwner, BudgetPartition}
-import com.cloud.apim.otoroshi.extensions.aigateway.providers.SystemOneProviders
+import com.cloud.apim.otoroshi.extensions.aigateway.providers.{QuotaMemory, SystemOneProviders}
 import org.apache.pekko.stream.Materializer
 import org.apache.pekko.stream.scaladsl.Source
 import org.apache.pekko.util.ByteString
@@ -647,7 +647,16 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
     "entities" -> JsObject(conn.entities.toSeq.map { case (id, entity) => id -> JsString(modalities.find(_.id == id).get.entities.idOf(entity)) }),
     "tools" -> conn.entities.get("text").map(t => toolKinds.flatMap(k => stringsOf(t.select("options").select(k.option)))).getOrElse(Seq.empty[String]),
     "options" -> conn.entities.get("text").map(t => objOf(t.select("options"))).getOrElse(Json.obj()).as[JsValue],
-  ) ++ freeOfferOf(conn).map(id => Json.obj("free_offer" -> id)).getOrElse(Json.obj())
+  ) ++ freeOfferOf(conn).map(id => Json.obj("free_offer" -> id)).getOrElse(Json.obj()) ++ exhaustedJson(conn)
+
+  // the quotas of a connection that are used up, when there are: until when, and for which model
+  private def exhaustedJson(conn: Connection): JsObject = {
+    val now = System.currentTimeMillis()
+    textProvider(conn).map(QuotaMemory.of(_, now)).filter(_.nonEmpty)
+      .map(list => Json.obj("exhausted" -> JsArray(list.map(_.json(now))))).getOrElse(Json.obj())
+  }
+
+  private def textProvider(conn: Connection): Option[AiProvider] = conn.entities.get("text").flatMap(e => ext.states.provider(Providers.idOf(e)))
 
   private def freeOfferOf(conn: Connection): Option[String] = conn.entities.get("text").flatMap(metaOf(_, MetaFreeOffer))
 
@@ -2026,6 +2035,8 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
           MetaFreeVersion -> freeOffers.version,
         ),
         "models" -> Json.obj("include" -> offer.include, "exclude" -> Json.arr()),
+        // a limit that is reached is remembered until it starts again, the router goes to the next account meanwhile
+        "quota_memory" -> (Json.obj("enabled" -> true, "scope" -> "account") ++ offer.quota),
       ),
     )
   }
@@ -2158,14 +2169,14 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
         "offers" -> offers.all.map { offer =>
           offer.json ++ connections.find(c => freeOfferOf(c).contains(offer.id)).map { c =>
             val text = c.entities("text")
-            Json.obj("connection" -> Json.obj(
+            Json.obj("connection" -> (Json.obj(
               "id" -> c.id,
               "name" -> c.name,
               "enabled" -> c.enabled,
               "model" -> c.modalities.get("text").map(_.model).getOrElse("").json,
               "accepted_by" -> optString(metaOf(text, MetaFreeAcceptedBy)),
               "accepted_at" -> optString(metaOf(text, MetaFreeAcceptedAt)),
-            ))
+            ) ++ exhaustedJson(c)))
           }.getOrElse(Json.obj())
         },
         "model" -> optString(freeRouterOf(providers).flatMap(freeModelOf)),
@@ -2794,6 +2805,13 @@ class AiStudioApi(env: Env, ext: AiExtension) extends StudioApiBase(env, ext) {
     },
     route("DELETE", "/workspaces/:id/providers/:cid") {
       withWorkspace(ws => deleteConnection(ws, call.param("cid")).map(_ => Results.NoContent))
+    },
+    // a provider whose quota is used up is asked again by the next call
+    route("DELETE", "/workspaces/:id/providers/:cid/quota") {
+      withWorkspace(ws => connection(ws.id, call.param("cid")).flatMap { conn =>
+        if (!conn.entities.get("text").forall(Providers.canWrite)) throw forbidden("you cannot write this provider")
+        textProvider(conn).map(p => QuotaMemory.forgetProvider(p)).getOrElse(0.vfuture).map(_ => Results.NoContent)
+      })
     },
     route("GET", "/workspaces/:id/model-entities") {
       withWorkspace { ws =>
