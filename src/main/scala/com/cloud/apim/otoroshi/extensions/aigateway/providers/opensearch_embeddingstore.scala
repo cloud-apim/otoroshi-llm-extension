@@ -86,11 +86,11 @@ class OpenSearchEmbeddingStoreClient(val config: JsObject, _storeId: String) ext
   }
 
   override def add(options: EmbeddingAddOptions, raw: JsObject)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Unit]] = {
-    ensureIndex().flatMap {
+    DocumentIds.segment(options.id).fold(_.leftf, id => ensureIndex().map(_.map(_ => id))).flatMap {
       case Left(err) => Left(err).vfuture
-      case Right(_) =>
+      case Right(id) =>
         env.Ws
-          .url(s"$baseUrl/$index/_doc/${options.id}")
+          .url(s"$baseUrl/$index/_doc/$id")
           .withHttpHeaders(headers*)
           .withRequestTimeout(timeout)
           .put(Json.obj(
@@ -109,18 +109,22 @@ class OpenSearchEmbeddingStoreClient(val config: JsObject, _storeId: String) ext
   }
 
   override def remove(options: EmbeddingRemoveOptions, raw: JsObject)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Unit]] = {
-    env.Ws
-      .url(s"$baseUrl/$index/_doc/${options.id}")
-      .withHttpHeaders(headers*)
-      .withRequestTimeout(timeout)
-      .delete()
-      .map { resp =>
-        if (resp.status == 200 || resp.status == 404) {
-          Right(())
-        } else {
-          Left(Json.obj("error" -> s"OpenSearch delete error: ${resp.status}", "body" -> (resp.body: String)))
-        }
-      }
+    DocumentIds.segment(options.id) match {
+      case Left(err) => Left(err).vfuture
+      case Right(id) =>
+        env.Ws
+          .url(s"$baseUrl/$index/_doc/$id")
+          .withHttpHeaders(headers*)
+          .withRequestTimeout(timeout)
+          .delete()
+          .map { resp =>
+            if (resp.status == 200 || resp.status == 404) {
+              Right(())
+            } else {
+              Left(Json.obj("error" -> s"OpenSearch delete error: ${resp.status}", "body" -> (resp.body: String)))
+            }
+          }
+    }
   }
 
   override def search(options: EmbeddingSearchOptions, raw: JsObject)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, EmbeddingSearchResponse]] = {

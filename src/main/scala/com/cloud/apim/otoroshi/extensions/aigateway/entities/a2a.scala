@@ -343,7 +343,7 @@ case class A2AConnector(
       case "oauth2_client_credentials" =>
         (authentication.tokenUrl, authentication.clientId, authentication.clientSecret) match {
           case (Some(turl), Some(cid), Some(secret)) =>
-            A2AClient.fetchOAuthToken(turl, cid, secret, authentication.scope, tls, timeoutDuration).map {
+            A2AClient.fetchOAuthToken(id, turl, cid, secret, authentication.scope, tls, timeoutDuration).map {
               case Right(tok) => Seq("Authorization" -> s"Bearer $tok")
               case Left(_)    => Seq.empty
             }
