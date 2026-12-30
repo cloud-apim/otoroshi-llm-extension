@@ -547,6 +547,23 @@ In the transport headers configuration, use the `{input_token}` placeholder to i
 
 The `{input_token}` placeholder is replaced at runtime with the Bearer token from the incoming request's `Authorization` header. This works with SSE, WebSocket, and Streamable HTTP transports.
 
+### Expressions in the transport
+
+The texts of the transport options (`url`, `args`, `env`…) can hold expressions of the [Otoroshi expression language](https://www.otoroshi.io/docs/topics/expression-language/), evaluated for each caller. The `headers` are evaluated too when `forward_auth` is enabled:
+
+```js
+{
+  "transport": {
+    "kind": "http",
+    "options": {
+      "url": "https://my-mcp-server.example.com/mcp?tenant=${apikey.metadata.tenant}"
+    }
+  }
+}
+```
+
+A value is written as it is in the text that holds the expression. The names of the fields, of the headers and of the environment variables are not evaluated.
+
 ## Audit events
 
 A connector can emit an audit event for **every call Otoroshi makes to the upstream MCP server** (tools, resources, resource templates, prompts). This is the client-side counterpart of the [`McpAudit` events](/docs/mcp/mcp-plugins#audit-events) emitted by the MCP server exposition plugins.
