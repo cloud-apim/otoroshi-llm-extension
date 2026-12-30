@@ -35,6 +35,14 @@ class A2AServersPage extends Component {
         help: 'A2A v1.0 Agent Card config. The plugin derives `supportedInterfaces` from the route URL at runtime. Shape: { version, provider, default_input_modes, default_output_modes, capabilities, skills }',
       },
     },
+    'push_allowed_hosts': {
+      type: 'array',
+      props: {
+        label: 'Push notifications hosts',
+        placeholder: 'hooks.example.internal',
+        help: 'Push notifications are sent to public https urls. The hosts of this list (`*` accepted) can also be private, or in http.',
+      },
+    },
     'backend.kind': {
       type: 'select',
       props: {
@@ -91,7 +99,7 @@ class A2AServersPage extends Component {
   ];
 
   formFlow = (state) => {
-    const head = ['_loc', 'id', 'enabled', 'name', 'description', 'tags', 'metadata', '---', 'agent_card', '---', 'backend.kind'];
+    const head = ['_loc', 'id', 'enabled', 'name', 'description', 'tags', 'metadata', '---', 'agent_card', 'push_allowed_hosts', '---', 'backend.kind'];
     const kind = state?.backend?.kind ?? 'agent';
     const backendFields = kind === 'workflow' ? ['backend.workflow_ref'] : ['backend.agent'];
     return [...head, ...backendFields];
@@ -125,6 +133,7 @@ class A2AServersPage extends Component {
               { id: 'main', name: 'Main Skill', description: "The agent's main skill", tags: ['general'], examples: ['Example request'] }
             ]
           },
+          push_allowed_hosts: [],
           backend: {
             kind: 'agent',
             agent: {

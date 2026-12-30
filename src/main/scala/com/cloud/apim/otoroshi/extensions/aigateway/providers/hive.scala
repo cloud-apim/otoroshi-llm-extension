@@ -67,6 +67,10 @@ class HiveImageModelClient(val api: HiveApi, val genOptions: HiveImageModelClien
 
   override def generate(opts: ImageModelClientGenerationInputOptions, rawBody: JsObject, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ImagesGenResponse]] = {
     val finalModel: String = opts.model.orElse(genOptions.model).getOrElse("black-forest-labs/flux-schnell")
+    val path = UrlNames.path("model", finalModel) match {
+      case Left(err) => return err.leftf
+      case Right(value) => value
+    }
     val body = Json.obj(
         "prompt" -> opts.prompt,
         "image_size" -> Json.obj(
@@ -80,7 +84,7 @@ class HiveImageModelClient(val api: HiveApi, val genOptions: HiveImageModelClien
       .applyOnWithOpt(rawBody.select("seed").asOptInt.orElse(genOptions.seed)) { case (obj, seed) => obj ++ Json.obj("seed" -> seed) }
       .applyOnWithOpt(rawBody.select("output_quality").asOptInt.orElse(genOptions.output_quality)) { case (obj, output_quality) => obj ++ Json.obj("output_quality" -> output_quality) }
 
-    api.rawCall("POST", s"/${finalModel}", body.some).map { resp =>
+    api.rawCall("POST", s"/${path}", body.some).map { resp =>
       if (resp.status == 200) {
         val headers = resp.headers.view.mapValues(_.last).toMap
         Right(ImagesGenResponse(

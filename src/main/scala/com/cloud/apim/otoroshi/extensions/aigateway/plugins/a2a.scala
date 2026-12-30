@@ -225,6 +225,7 @@ class A2AServerPlugin extends NgBackendCall {
                 val rpcMethod = json.select("method").asOpt[String].getOrElse("--")
                 val id: JsValue = (json \ "id").toOption.getOrElse(JsNull)
                 rpcMethod match {
+                  case "SendMessage" | "SendStreamingMessage" if pushRefusal(srv, json).isDefined => rpcErr(id, A2AErrors.InvalidParams, pushRefusal(srv, json).get)
                   case "SendMessage"                        => handleSendMessage(id, json, srv, ctx)
                   case "SendStreamingMessage"               => handleSendStreamingMessage(id, json, srv, ctx)
                   case "GetTask"                            => handleGetTask(id, json)
@@ -385,6 +386,12 @@ class A2AServerPlugin extends NgBackendCall {
     }
   }
 
+  // why the result of a message can not be sent where its client asks for it, told before the agent runs
+  private def pushRefusal(srv: A2AServer, json: JsValue): Option[String] =
+    if (pushDisabled(srv)) None
+    else json.at("params.configuration.taskPushNotificationConfig").asOpt[JsValue].filter(_ != JsNull)
+      .flatMap(cfg => A2APush.refusalOf(A2APushConfig.from(cfg).url, srv.pushAllowedHosts))
+
   // fire push notifications for a terminal task: stores the inline config (if any) and POSTs the StreamResponse({task})
   private def maybeFirePush(srv: A2AServer, task: A2ATask, params: JsValue)(using env: Env, ec: ExecutionContext): Unit = {
     if (srv.agentCard.capabilities.pushNotifications) {
@@ -392,7 +399,7 @@ class A2AServerPlugin extends NgBackendCall {
         val cfg = A2APushConfig.from(cfgJson).copy(taskId = task.id)
         val store = new A2ATaskStore(env)
         store.putPushConfig(cfg)
-        A2AClient.push(cfg, StreamResponse.OfTask(task).resultJson)
+        A2APush.push(cfg, StreamResponse.OfTask(task).resultJson, srv.pushAllowedHosts)
       }
     }
   }
@@ -439,7 +446,9 @@ class A2AServerPlugin extends NgBackendCall {
     else {
       val params = json.select("params").asOpt[JsValue].getOrElse(Json.obj())
       val cfg = A2APushConfig.from(params)
+      val refusal = A2APush.refusalOf(cfg.url, srv.pushAllowedHosts)
       if (cfg.taskId.isEmpty || cfg.url.isEmpty) rpcErr(id, A2AErrors.InvalidParams, "missing 'taskId' or 'url'")
+      else if (refusal.isDefined) rpcErr(id, A2AErrors.InvalidParams, refusal.get)
       else new A2ATaskStore(env).putPushConfig(cfg).flatMap(saved => rpcOk(id, saved.json))
     }
   }

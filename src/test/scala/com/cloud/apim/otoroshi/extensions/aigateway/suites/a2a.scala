@@ -274,8 +274,11 @@ class A2ASuite extends munit.FunSuite {
       description = "d",
       agentCard = A2AServerCard(skills = Seq(A2ASkillConfig("main", "Main", "main skill"))),
       backend = A2AServerBackend(kind = "workflow", workflowRef = Some("workflow_123")),
+      pushAllowedHosts = Seq("hooks.internal"),
     )
     val back = A2AServer.format.reads(server.json).get
+    assertEquals(back.pushAllowedHosts, Seq("hooks.internal"))
+    assertEquals(A2AServer.format.reads(server.json.as[JsObject] - "push_allowed_hosts").get.pushAllowedHosts, Seq.empty)
     assertEquals(back.id, "a2a-server_test")
     assertEquals(back.name, "srv")
     assertEquals(back.backend.kind, "workflow")

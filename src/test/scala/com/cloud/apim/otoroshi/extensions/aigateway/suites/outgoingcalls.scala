@@ -2,16 +2,25 @@ package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
 import com.cloud.apim.otoroshi.extensions.aigateway.assistant.logic.DocResource
 import com.cloud.apim.otoroshi.extensions.aigateway.assistant.logic.DocResource.FetchResult
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{A2AConnector, A2AConnectorAuth}
-import com.cloud.apim.otoroshi.extensions.aigateway.providers.{ElasticsearchEmbeddingStoreClient, OpenSearchEmbeddingStoreClient, WeaviateEmbeddingStoreClient}
-import com.cloud.apim.otoroshi.extensions.aigateway.{Embedding, EmbeddingAddOptions, EmbeddingRemoveOptions, EmbeddingStoreClient, LlmExtensionOneOtoroshiServerPerSuite}
+import com.cloud.apim.otoroshi.extensions.aigateway.a2a.{A2AErrors, A2APush, A2APushConfig, AgentCapabilities, AuthenticationInfo, PublicAddresses}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.*
+import com.cloud.apim.otoroshi.extensions.aigateway.mcp.OpenApiMcpClient
+import com.cloud.apim.otoroshi.extensions.aigateway.providers.*
+import com.cloud.apim.otoroshi.extensions.aigateway.*
+import org.apache.pekko.stream.scaladsl.Source
+import org.apache.pekko.util.ByteString
 import otoroshi.env.Env
-import otoroshi.next.models.NgTlsConfig
+import otoroshi.models.EntityLocation
+import otoroshi.next.models.*
+import otoroshi.next.proxy.NgProxyEngineError
+import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
-import play.api.libs.json.Json
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{A2AServerPlugin, ChatErrorResults, ModelErrorResults}
+import play.api.libs.json.*
 import reactor.core.publisher.{Flux, Mono}
 
-import java.net.URI
+import java.net.{InetAddress, URI}
+import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicLong
 import scala.concurrent.duration.DurationInt
@@ -143,5 +152,210 @@ class OutgoingCallsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     await(1.second)
     val total = 20000L * chunk.length
     assert(sent.get() < total / 2, s"${sent.get()} bytes sent out of $total")
+  }
+
+  private val named = new ConcurrentLinkedQueue[String]()
+  private val (namesPort, _) = createTestServer("outgoing-names", (req, response) => req.receive().aggregate().asString().defaultIfEmpty("").flatMap { _ =>
+    named.add(req.uri())
+    response.status(200).addHeader("Content-Type", "application/json").sendString(Mono.just(Json.obj("text" -> "ok", "output" -> Json.arr(), "answers" -> Json.obj()).stringify)).`then`()
+  })
+
+  // the url called, if any, and the answer
+  private def naming(f: => scala.concurrent.Future[Either[JsValue, ?]]): (Seq[String], Either[JsValue, ?]) = {
+    named.clear()
+    val result = f.awaitf(10.seconds)
+    (named.asScala.toSeq, result)
+  }
+
+  private def statusOf(err: NgProxyEngineError): Int = err match {
+    case NgProxyEngineError.NgResultProxyEngineError(result) => result.header.status
+    case other => fail(other.toString)
+  }
+
+  test("a model or a voice is a name in the url of its provider") {
+    given ec: scala.concurrent.ExecutionContext = env.otoroshiExecutionContext
+    val base = s"http://localhost:$namesPort"
+    val bytes = "file".byteString
+    val hive = new HiveImageModelClient(new HiveApi(base, "token", env = env), HiveImageModelClientOptions.fromJson(Json.obj()), "hive")
+    val eleven = new ElevenLabsAudioModelClient(new ElevenLabsApi(base, "token", env = env), ElevenLabsAudioModelClientTtsOptions.fromJson(Json.obj()), ElevenLabsAudioModelClientSttOptions.fromJson(Json.obj()), "eleven")
+    val alpha = new AlphaEdgeApi(base, "token", env = env)
+    val alphaAudio = new AlphaEdgeAudioModelClient(alpha, AlphaEdgeAudioModelClientSttOptions.fromJson(Json.obj()), "alpha")
+    val alphaOcr = new AlphaEdgeOcrModelClient(alpha, AlphaEdgeOcrModelClientOptions.fromJson(Json.obj()), "alpha")
+    val alphaChat = new AlphaEdgeChatClient(alpha, AlphaEdgeChatClientOptions.fromJson(Json.obj()), "alpha")
+    val cloudflare = new CloudflareDecisionModelClient(new SystemOneApi("token", 10.seconds, "Cloudflare", env = env), base, "acc", DecisionModelClientOptions.fromJson(Json.obj()))
+    val document = ChatPrompt(Seq(InputChatMessage("user", Seq(ChatMessageContent.ImageContent("image/png", None, bytes.some)), None, None, Json.obj())))
+
+    def image(model: String) = naming(hive.generate(ImageModelClientGenerationInputOptions("a cat", model = model.some), Json.obj(), TypedMap.empty))
+    def speech(voice: String, format: String = "mp3_44100_128") = naming(eleven.textToSpeech(AudioModelClientTextToSpeechInputOptions("hello", voice = voice.some, responseFormat = format.some), Json.obj(), TypedMap.empty))
+    def transcript(model: String) = naming(alphaAudio.speechToText(AudioModelClientSpeechToTextInputOptions(Source.single(bytes), "a.wav".some, "audio/wav", bytes.size, model = model.some), Json.obj(), TypedMap.empty))
+    def ocr(model: String) = naming(alphaOcr.ocr(OcrModelClientInputOptions(bytes = bytes.some, model = model.some), Json.obj(), TypedMap.empty))
+    def chat(model: String) = naming(alphaChat.call(document, TypedMap.empty, Json.obj("model" -> model)))
+    def decision(model: String) = naming(cloudflare.decide(DecisionModelClientInputOptions(JsString("s"), Json.obj(), model = model.some), Json.obj("state" -> "s", "questions" -> Json.obj()), TypedMap.empty))
+
+    // the names of these two are paths
+    assertEquals(image("black-forest-labs/flux-schnell")._1, Seq("/black-forest-labs/flux-schnell"))
+    assertEquals(decision("@cf/cloudflare/clef-flash")._1, Seq("/accounts/acc/ai/run/@cf/cloudflare/clef-flash"))
+    assertEquals(speech("21m00Tcm4TlvDq8ikWAM")._1, Seq("/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM?output_format=mp3_44100_128"))
+    assertEquals(speech("voice", "mp3&other=1#x")._1, Seq("/v1/text-to-speech/voice?output_format=mp3%26other%3D1%23x"))
+    assertEquals(transcript("speech_v1.2")._1, Seq("/models/speech_v1.2/transcript"))
+    assertEquals(transcript("team/speech")._1, Seq("/models/team%2Fspeech/transcript"))
+    assertEquals(ocr("ocr:v1")._1, Seq("/models/ocr:v1/ocr"))
+    assertEquals(chat("ocr:v1")._1, Seq("/models/ocr:v1/ocr"))
+
+    Seq("", " ", ".", "..", "a/../b", "../models", "a//b", "/a", "a/", "a?b=1", "a#b", "a%2e", "a b", "a\\b", "é").foreach { name =>
+      Seq("image" -> image(name), "speech" -> speech(name), "transcript" -> transcript(name), "ocr" -> ocr(name)).foreach { case (kind, (urls, answer)) =>
+        assertEquals(urls, Seq.empty, s"$kind '$name'")
+        assertEquals(answer.left.toOption.map(err => statusOf(ModelErrorResults.of(err))), Some(400), s"$kind '$name'")
+      }
+      val (chatUrls, chatAnswer) = chat(name)
+      assertEquals(chatUrls, Seq.empty, s"chat '$name'")
+      assertEquals(chatAnswer.left.toOption.map(err => statusOf(ChatErrorResults.openai(err))), Some(400), s"chat '$name'")
+      val (decisionUrls, decisionAnswer) = decision(name)
+      assertEquals(decisionUrls, Seq.empty, s"decision '$name'")
+      assertEquals(decisionAnswer.left.toOption.flatMap(_.select("status").asOpt[Int]), Some(400), s"decision '$name'")
+    }
+    // a call that failed is still one
+    assertEquals(statusOf(ModelErrorResults.of(Json.obj("error" -> "Bad response"))), 500)
+  }
+
+  private case class Notified(uri: String, host: String, authorization: Option[String], contentType: Option[String], body: String)
+  private val notified = new ConcurrentLinkedQueue[Notified]()
+  private val asks = new AtomicLong(0L)
+  private val (hooksPort, _) = createTestServer("outgoing-hooks", (req, response) => req.receive().aggregate().asString().defaultIfEmpty("").flatMap { body =>
+    def header(name: String) = Option(req.requestHeaders().get(name))
+    if (req.uri() == "/v1/chat/completions") {
+      asks.incrementAndGet()
+      response.status(200).addHeader("Content-Type", "application/json").sendString(Mono.just(Json.obj(
+        "id" -> "chatcmpl-1", "object" -> "chat.completion", "created" -> 1700000000, "model" -> "a-model",
+        "choices" -> Json.arr(Json.obj("index" -> 0, "finish_reason" -> "stop", "message" -> Json.obj("role" -> "assistant", "content" -> "forty two"))),
+        "usage" -> Json.obj("prompt_tokens" -> 1, "completion_tokens" -> 1, "total_tokens" -> 2),
+      ).stringify)).`then`()
+    } else {
+      notified.add(Notified(req.uri(), header("Host").getOrElse(""), header("Authorization"), header("Content-Type"), body))
+      if (req.uri() == "/moved") response.status(307).addHeader("Location", "/elsewhere").send()
+      else response.status(204).send()
+    }
+  })
+
+  private def notifications(f: => Any): Seq[Notified] = { notified.clear(); f; await(500.millis); notified.asScala.toSeq }
+
+  private def addresses(literals: String*): Seq[InetAddress] = literals.map(InetAddress.getByName)
+
+  test("a public address is one of the internet") {
+    Seq("8.8.8.8", "100.63.0.1", "100.128.0.1", "172.15.0.1", "172.32.0.1", "192.169.0.1", "2a00:1450:4007::1", "2606:4700::1111", "64:ff9b::808:808", "::ffff:8.8.8.8").foreach { a =>
+      assert(PublicAddresses.isPublic(InetAddress.getByName(a)), a)
+    }
+    Seq("127.0.0.1", "127.8.8.8", "0.0.0.0", "0.1.2.3", "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "100.127.0.1",
+      "192.0.0.8", "198.18.0.1", "224.0.0.1", "240.0.0.1", "255.255.255.255",
+      "::", "::1", "::7f00:1", "fe80::1", "fec0::1", "fc00::1", "fd12::1", "ff02::1", "2002:7f00:1::", "2001::1", "64:ff9b::7f00:1", "64:ff9b::a00:1", "64:ff9b:1::1",
+      "::ffff:127.0.0.1", "::ffff:10.0.0.1").foreach { a =>
+      assert(!PublicAddresses.isPublic(InetAddress.getByName(a)), a)
+    }
+  }
+
+  test("a push notification goes to a public https url, or to a host of the server") {
+    given ec: scala.concurrent.ExecutionContext = env.otoroshiExecutionContext
+    val asked = new ConcurrentLinkedQueue[String]()
+    def destination(url: String, allowed: Seq[String] = Seq.empty, found: Seq[InetAddress] = addresses("8.8.8.8")) =
+      A2APush.destinationOf(url, allowed, host => { asked.add(host); found }).awaitf(10.seconds)
+
+    assertEquals(destination("https://hooks.example.com/done?a=1"), Right(A2APush.Destination(new URI("https://hooks.example.com/done?a=1"), addresses("8.8.8.8").headOption)))
+    assertEquals(asked.asScala.toSeq, Seq("hooks.example.com"))
+    Seq(Seq.empty, addresses("10.0.0.1"), addresses("8.8.8.8", "10.0.0.1"), addresses("::1")).foreach { found =>
+      assert(destination("https://hooks.example.com/", found = found).isLeft, found.toString)
+    }
+    Seq("127.0.0.1", "[::1]", "2130706433", "localhost", "169.254.169.254").foreach { host =>
+      assert(A2APush.destinationOf(s"https://$host/", Seq.empty).awaitf(10.seconds).isLeft, host)
+    }
+    asked.clear()
+    Seq("http://hooks.example.com/", "ftp://hooks.example.com/", "file:///etc/hosts", "hooks.example.com", "/done", "", "https://", "https://a b/").foreach { url =>
+      assert(destination(url).isLeft, url)
+      assert(A2APush.refusalOf(url, Seq.empty).isDefined, url)
+    }
+    // the hosts of the server are taken as they are
+    Seq("http://hooks.internal/", "https://HOOKS.internal:8443/", "http://a.jobs.internal/").foreach { url =>
+      assertEquals(destination(url, Seq("Hooks.internal", "*.jobs.internal")), Right(A2APush.Destination(new URI(url), None)), url)
+    }
+    Seq("http://jobs.internal/", "http://hooks.internal.example.com/", "ftp://hooks.internal/", "http://hooks.internal@other.internal/").foreach { url =>
+      assert(destination(url, Seq("hooks.internal", "*.jobs.internal")).isLeft, url)
+    }
+    assertEquals(asked.size(), 0)
+  }
+
+  test("a push notification is sent to the address that was checked, without going further") {
+    given ec: scala.concurrent.ExecutionContext = env.otoroshiExecutionContext
+    // a name that leads nowhere: only the address is used
+    val sent = notifications(assertEquals(
+      A2APush.send(A2APush.Destination(new URI(s"http://hooks.example.invalid:$hooksPort/done?a=1"), addresses("127.0.0.1").headOption), Seq("Content-Type" -> "application/a2a+json", "Authorization" -> "Bearer t"), Json.obj("a" -> 1), 10.seconds).awaitf(15.seconds), 204))
+    assertEquals(sent, Seq(Notified("/done?a=1", s"hooks.example.invalid:$hooksPort", "Bearer t".some, "application/a2a+json".some, """{"a":1}""")))
+
+    def push(url: String, allowed: Seq[String]) = notifications(
+      A2APush.push(A2APushConfig("id", "task", url, authentication = AuthenticationInfo("Bearer", "t".some).some), Json.obj("a" -> 1), allowed).awaitf(15.seconds)).map(n => (n.uri, n.authorization))
+    assertEquals(push(s"http://localhost:$hooksPort/done", Seq("localhost")), Seq("/done" -> "Bearer t".some))
+    assertEquals(push(s"http://localhost:$hooksPort/moved", Seq("localhost")), Seq("/moved" -> "Bearer t".some))
+    assertEquals(push(s"http://localhost:$hooksPort/done", Seq.empty), Seq.empty)
+    assertEquals(push(s"https://localhost:$hooksPort/done", Seq.empty), Seq.empty)
+  }
+
+  test("the clients of an a2a server are told when they can not be notified") {
+    val provider = AiProvider(id = s"provider_${UUID.randomUUID()}", name = "hooks", provider = "openai",
+      connection = Json.obj("base_url" -> s"http://localhost:$hooksPort/v1", "token" -> "sk-test", "timeout" -> 10000), options = Json.obj("model" -> "a-model"))
+    def server(name: String, allowed: Seq[String]) = A2AServer(id = s"a2a-server_$name", name = name,
+      agentCard = A2AServerCard(capabilities = AgentCapabilities(streaming = true, pushNotifications = true)),
+      backend = A2AServerBackend(agent = Json.obj("name" -> "agent", "description" -> "", "instructions" -> Json.arr("answer"), "provider" -> provider.id).some),
+      pushAllowedHosts = allowed)
+    def route(server: A2AServer) = NgRoute(
+      location = EntityLocation.default, id = s"route_${server.id}", name = server.name, description = "", tags = Seq.empty, metadata = Map.empty,
+      enabled = true, debugFlow = false, capture = false, exportReporting = false,
+      frontend = NgFrontend.empty.copy(domains = Seq(NgDomainAndPath(s"${server.name}.oto.tools"))),
+      backend = NgBackend.empty.copy(targets = Seq(NgTarget.default)),
+      plugins = NgPlugins(Seq(NgPluginInstance(plugin = s"cp:${classOf[A2AServerPlugin].getName}", config = NgPluginInstanceConfig(Json.obj("ref" -> server.id))))),
+    )
+    val closed = server("a2a-closed", Seq.empty)
+    val open = server("a2a-open", Seq("localhost"))
+    val routes = client.forEntity("proxy.otoroshi.io", "v1", "routes")
+    assert(client.forLlmEntity("providers").upsertEntity(provider).awaitf(10.seconds).createdOrUpdated)
+    Seq(closed, open).foreach { s =>
+      assert(client.forLlmEntity("a2a-servers").upsertEntity(s).awaitf(10.seconds).createdOrUpdated)
+      assert(routes.upsertEntity(route(s)).awaitf(10.seconds).createdOrUpdated)
+    }
+    await(3.seconds)
+
+    def rpc(server: A2AServer, method: String, params: JsObject) =
+      client.call("POST", s"http://${server.name}.oto.tools:$port/", Map("Content-Type" -> "application/json"), Json.obj("jsonrpc" -> "2.0", "id" -> 1, "method" -> method, "params" -> params).some).awaitf(20.seconds).json
+    val url = s"http://localhost:$hooksPort/done"
+    def message(url: Option[String]) = Json.obj("message" -> Json.obj("messageId" -> "m", "role" -> "ROLE_USER", "parts" -> Json.arr(Json.obj("text" -> "what is it?")))) ++
+      url.map(u => Json.obj("configuration" -> Json.obj("taskPushNotificationConfig" -> Json.obj("url" -> u)))).getOrElse(Json.obj())
+
+    // before the agent is asked anything
+    Seq("SendMessage", "SendStreamingMessage").foreach { method =>
+      assertEquals(rpc(closed, method, message(url.some)).at("error.code").asOpt[Int], A2AErrors.InvalidParams.some, method)
+    }
+    assertEquals(asks.get(), 0L)
+    assertEquals(rpc(closed, "CreateTaskPushNotificationConfig", Json.obj("taskId" -> "t", "url" -> url)).at("error.code").asOpt[Int], A2AErrors.InvalidParams.some)
+    assertEquals(rpc(closed, "SendMessage", message(None)).at("result.task.status.state").asOpt[String], "TASK_STATE_COMPLETED".some)
+    assertEquals(rpc(closed, "CreateTaskPushNotificationConfig", Json.obj("taskId" -> "t", "url" -> "https://hooks.example.com/")).at("result.url").asOpt[String], "https://hooks.example.com/".some)
+
+    assertEquals(rpc(open, "CreateTaskPushNotificationConfig", Json.obj("taskId" -> "t", "url" -> url)).at("result.url").asOpt[String], url.some)
+    val sent = notifications(assertEquals(rpc(open, "SendMessage", message(url.some)).at("result.task.status.state").asOpt[String], "TASK_STATE_COMPLETED".some))
+    assertEquals(sent.map(_.uri), Seq("/done"))
+    assert(sent.head.body.contains("forty two"), sent.head.body)
+  }
+
+  private val specSent = new AtomicLong(0L)
+  private val spec = Json.obj("openapi" -> "3.0.0", "servers" -> Json.arr(Json.obj("url" -> "https://api.example.com")),
+    "paths" -> Json.obj("/pets" -> Json.obj("get" -> Json.obj("operationId" -> "listPets", "summary" -> "les bêtes")))).stringify
+  private val (specPort, _) = createTestServer("outgoing-specs", (req, response) => req.uri() match {
+    case "/spec.json" => response.status(200).addHeader("Content-Type", "application/json").sendString(Mono.just(spec))
+    case _ => response.status(200).addHeader("Content-Type", "application/json").sendString(Flux.range(0, 10000).map[String](_ => { specSent.addAndGet(chunk.length.toLong); chunk }))
+  })
+
+  test("an openapi document is not read further than its limit") {
+    def tools(path: String) = new OpenApiMcpClient(McpConnector(id = s"spec-$path", enabled = true, name = path,
+      transport = McpConnectorTransport(McpConnectorTransportKind.Openapi, Json.obj("spec_url" -> s"http://localhost:$specPort/$path", "timeout" -> 20000))), env, env.otoroshiExecutionContext).listTools().asScala.toSeq
+    assertEquals(tools("spec.json").map(t => (t.name(), t.description())), Seq("listPets" -> "les bêtes\nHTTP GET /pets"))
+    assertEquals(tools("huge.json"), Seq.empty)
+    await(1.second)
+    assert(specSent.get() < 10000L * chunk.length / 2, s"${specSent.get()} bytes sent")
   }
 }

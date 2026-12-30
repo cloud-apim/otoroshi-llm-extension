@@ -25,7 +25,7 @@ object ElevenLabsApi {
 }
 
 class ElevenLabsApi(baseUrl: String = ElevenLabsApi.baseUrl, token: String, timeout: FiniteDuration = 3.minutes, env: Env, providerId: Option[String] = None) {
-  def rawCall(method: String, path: String, body: Option[JsValue])(using ec: ExecutionContext): Future[WSResponse] = {
+  def rawCall(method: String, path: String, body: Option[JsValue], query: Seq[(String, String)] = Seq.empty)(using ec: ExecutionContext): Future[WSResponse] = {
     val url = s"${baseUrl}${path}"
     ProviderHelpers.logCall("ElevenLabs", method, url, body)(using env)
     env.Ws
@@ -33,7 +33,9 @@ class ElevenLabsApi(baseUrl: String = ElevenLabsApi.baseUrl, token: String, time
       .withHttpHeaders(
         "xi-api-key" -> token,
         "Accept" -> "application/json",
-      ).applyOnWithOpt(body) {
+      )
+      .withQueryStringParameters(query*)
+      .applyOnWithOpt(body) {
         case (builder, body) => builder
           .addHttpHeaders("Content-Type" -> "application/json")
           .withBody(body)
@@ -101,6 +103,10 @@ class ElevenLabsAudioModelClient(val api: ElevenLabsApi, val ttsOptions: ElevenL
   override def textToSpeech(opts: AudioModelClientTextToSpeechInputOptions, rawBody: JsObject, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, (Source[ByteString, ?], String)]] = {
     val finalModel: String = opts.model.getOrElse(ttsOptions.model)
     val finalVoice: String = opts.voice.getOrElse(ttsOptions.voice)
+    val voice = UrlNames.segment("voice", finalVoice) match {
+      case Left(err) => return err.leftf
+      case Right(value) => value
+    }
     val finalFormat: String = opts.responseFormat.getOrElse(ttsOptions.format)
 
     val body = Json.obj(
@@ -108,7 +114,7 @@ class ElevenLabsAudioModelClient(val api: ElevenLabsApi, val ttsOptions: ElevenL
       "model_id" -> finalModel.json,
     )
 
-    api.rawCall("POST", s"/v1/text-to-speech/${finalVoice}?output_format=${finalFormat}", body.some).map { response =>
+    api.rawCall("POST", s"/v1/text-to-speech/${voice}", body.some, Seq("output_format" -> finalFormat)).map { response =>
       if (response.status == 200) {
         val contentType = response.contentType
         (response.bodyAsSource, contentType).right
