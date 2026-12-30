@@ -460,16 +460,18 @@ OpenAI keeps a published app on its URL, and keeps serving the published version
 next one. MCP Studio gives each version a server of its own, and moves the address when the time comes:
 
 - **prepare the next version**: a copy of the live server — its functions and apps copied, its sources
-  shared or copied — on an address of its own (`<server>-review`), with the same keys and the same
-  domain token. Change it freely, the store keeps calling the live one; submit it for review on its own
+  shared or copied — on an address of its own (`<server>-review`), with the same keys, the same
+  domain token, and what was set on it from the console: settings of the server, plugins of its route. Change it freely, the store keeps calling the live one; submit it for review on its own
   address;
-- **see what changes**: new tools (OpenAI holds them until it approves them), removed tools, and tools
-  whose description, schemas, effects or app changed;
+- **see what changes**: new tools (OpenAI holds them until it approves them), removed tools, tools
+  whose description, schemas, effects or app changed, and the plugins of the two routes that differ;
 - **switch** when the review is done, now or at a date and time: the next version takes the addresses
   of the live one without a gap, its alerts follow, and the version it replaces stays on a versioned
   address (`<server>-v1`) for the time you choose, to **roll back** in one click;
 - then the old version is **retired**: its server, its route, and the copies made for it that nothing
-  uses any more. A switch that would not pass the checks of the app directory waits for you.
+  uses any more. A switch that would not pass the checks of the app directory waits for you, and so
+  does one to a version whose route lacks a plugin of the live one (added there in the meantime, for
+  instance), or has it with other settings.
 
 Every step is kept in the history of the publication, and the list of servers shows which one is in the
 store, in review or previous.

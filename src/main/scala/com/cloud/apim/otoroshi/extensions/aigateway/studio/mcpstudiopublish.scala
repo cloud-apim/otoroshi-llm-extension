@@ -15,7 +15,7 @@ trait McpStudioPublish extends McpStudioChatApi {
 
   import AiStudioApiError.*
 
-  private def check(id: String, label: String, status: String, detail: String, fix: Option[String] = None, items: Seq[String] = Seq.empty): JsObject =
+  protected def check(id: String, label: String, status: String, detail: String, fix: Option[String] = None, items: Seq[String] = Seq.empty): JsObject =
     Json.obj("id" -> id, "label" -> label, "status" -> status, "detail" -> detail) ++
       fix.map(f => Json.obj("fix" -> f)).getOrElse(Json.obj()) ++
       (if (items.isEmpty) Json.obj() else Json.obj("items" -> items))

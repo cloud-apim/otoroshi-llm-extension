@@ -372,6 +372,9 @@ const HISTORY = {
   removed: 'Server deleted',
 };
 
+// the plugins added to a route from the console, by the last part of their id
+const pluginNames = (ids) => (ids || []).map((id) => id.split('.').pop()).join(', ');
+
 function VersionCard({ label, version, server, current, extra, children }) {
   const { workspace } = useWorkspace();
   const { navigate } = useRouter();
@@ -519,6 +522,21 @@ export function VersionsPanel({ server, publication, onChange, onServerChanged }
                   <Badge>Changed</Badge> <span className="mono small">{c.name}</span> <span className="faint small">{c.fields.join(', ')}</span>
                 </div>
               ))}
+              {diff.data.plugins && diff.data.plugins.missing.length > 0 && (
+                <div>
+                  <Badge kind="negative">Plugins it does not have</Badge> <span className="mono small">{pluginNames(diff.data.plugins.missing)}</span>
+                </div>
+              )}
+              {diff.data.plugins && diff.data.plugins.changed.length > 0 && (
+                <div>
+                  <Badge kind="negative">Plugins with other settings</Badge> <span className="mono small">{pluginNames(diff.data.plugins.changed)}</span>
+                </div>
+              )}
+              {diff.data.plugins && diff.data.plugins.added.length > 0 && (
+                <div>
+                  <Badge>New plugins</Badge> <span className="mono small">{pluginNames(diff.data.plugins.added)}</span>
+                </div>
+              )}
             </div>
           )}
         </Card>
@@ -538,7 +556,7 @@ export function VersionsPanel({ server, publication, onChange, onServerChanged }
           )}
           {blocked && (
             <div className="alert error stack tight">
-              <strong>The next version has blocking checks of the app directory:</strong>
+              <strong>The next version has blocking checks:</strong>
               <ul style={{ margin: 0, paddingLeft: 18 }}>
                 {blocked.map((c) => (
                   <li key={c.id}>
@@ -604,6 +622,8 @@ export function VersionsPanel({ server, publication, onChange, onServerChanged }
                     {h.planned_for && <div className="faint small">for {fmtDate(h.planned_for)}</div>}
                     {h.reason && <div className="faint small">{h.reason}</div>}
                     {h.tools && (h.tools.added || []).length > 0 && <div className="faint small">new tools: {h.tools.added.join(', ')}</div>}
+                    {h.plugins && (h.plugins.missing || []).length > 0 && <div className="faint small">without the plugins: {pluginNames(h.plugins.missing)}</div>}
+                    {h.plugins && (h.plugins.changed || []).length > 0 && <div className="faint small">plugins with other settings: {pluginNames(h.plugins.changed)}</div>}
                   </td>
                   <td className="faint small">{h.by}</td>
                 </tr>

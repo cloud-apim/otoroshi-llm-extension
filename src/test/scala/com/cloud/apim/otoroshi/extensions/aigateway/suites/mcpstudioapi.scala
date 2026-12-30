@@ -924,6 +924,79 @@ class McpStudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assert(aiEntity("mcp-publications", pubId).isEmpty)
   }
 
+  test("the next version of a server has the plugins added to its route, and takes its place with them") {
+    val wsId = expect(mcpStudio("POST", "/workspaces", Json.obj("name" -> "Plugins")), 201).select("id").asString
+    val server = expect(mcpStudio("POST", s"/workspaces/$wsId/servers", Json.obj("name" -> "Guarded", "auth" -> Json.obj("mode" -> "public"))), 201)
+    val sid = server.select("id").asString
+    val pub = s"/workspaces/$wsId/servers/$sid/publication"
+    val Validator = "cp:otoroshi.next.plugins.NgHasClientCertValidator"
+    val HeadersIn = "cp:otoroshi.next.plugins.AdditionalHeadersIn"
+    def routeEntity(id: String): JsObject = entity("proxy.otoroshi.io", "routes", id).get
+    def saveRoute(route: JsObject): Unit = {
+      val r = client.call("PUT", s"http://otoroshi-api.oto.tools:$port/apis/proxy.otoroshi.io/v1/routes/${route.select("id").asString}", Map("Authorization" -> s"Basic $basic"), Some(route)).awaitf(30.seconds)
+      assert(r.status == 200 || r.status == 201, r.body)
+    }
+    def addPlugin(routeId: String, plugin: String, config: JsObject = Json.obj()): Unit = {
+      val route = routeEntity(routeId)
+      saveRoute(route ++ Json.obj("plugins" -> (Json.obj("enabled" -> true, "plugin" -> plugin, "include" -> Json.arr(), "exclude" -> Json.arr(), "config" -> config) +: route.select("plugins").as[Seq[JsObject]])))
+    }
+    def pluginsOn(routeId: String): Seq[String] = routeEntity(routeId).select("plugins").as[Seq[JsObject]].map(_.select("plugin").asString)
+    // added from the console: a plugin, a tag, a metadata, the timeout of the client
+    val liveRoute = server.select("route_id").asString
+    addPlugin(liveRoute, Validator)
+    val current = routeEntity(liveRoute)
+    saveRoute(current ++ Json.obj(
+      "tags" -> (current.select("tags").as[Seq[String]] :+ "reviewed"),
+      "metadata" -> (current.select("metadata").as[JsObject] ++ Json.obj("owner" -> "platform")),
+      "backend" -> (current.select("backend").as[JsObject] ++ Json.obj("client" -> (current.select("backend").select("client").as[JsObject] ++ Json.obj("call_timeout" -> 12345)))),
+    ))
+
+    // and settings of the server the studio has no field for
+    val liveServer = aiEntity("mcp-virtual-servers", sid).get
+    val excluded = Json.obj("exclude_functions" -> Json.arr("internal_.*"), "exclude_prompts" -> Json.arr("draft_.*"))
+    val savedServer = client.call("PUT", s"http://otoroshi-api.oto.tools:$port/apis/ai-gateway.extensions.cloud-apim.com/v1/mcp-virtual-servers/$sid", Map("Authorization" -> s"Basic $basic"),
+      Some(liveServer ++ Json.obj("config" -> (liveServer.select("config").as[JsObject] ++ excluded)))).awaitf(30.seconds)
+    assert(savedServer.status == 200 || savedServer.status == 201, savedServer.body)
+    eventually("the settings of the live server") { aiEntity("mcp-virtual-servers", sid).exists(_.select("config").select("exclude_prompts").asOpt[Seq[String]].exists(_.nonEmpty)) }
+
+    val candidate = expect(mcpStudio("POST", s"$pub/_candidate", Json.obj()), 201)
+    val cid = candidate.select("candidate").select("id").asString
+    val nextConfig = aiEntity("mcp-virtual-servers", cid).get.select("config").as[JsObject]
+    excluded.fields.foreach { case (k, v) => assertEquals(nextConfig.select(k).asOpt[JsValue], Some(v), k) }
+    assertEquals(nextConfig.select("name").asOpt[String], Some("guarded-review"))
+    val nextRoute = expect(mcpStudio("GET", s"/workspaces/$wsId/servers/$cid"), 200).select("route_id").asString
+    assertNotEquals(nextRoute, liveRoute)
+    assertEquals(pluginsOn(nextRoute).count(_ == Validator), 1)
+    val next = routeEntity(nextRoute)
+    assert(next.select("tags").as[Seq[String]].contains("reviewed"))
+    assertEquals(next.select("metadata").select("owner").asOpt[String], Some("platform"))
+    assertEquals(next.select("metadata").select("mcp_studio_slug").asOpt[String], Some("guarded-review"))
+    assertEquals(next.select("backend").select("client").select("call_timeout").asOpt[Int], Some(12345))
+    // each route has the plugins of the studio once, on its own server
+    assertEquals(pluginsOn(nextRoute).sorted, pluginsOn(liveRoute).sorted)
+    assert(!next.toString.contains(sid), next.toString)
+    assertEquals(expect(mcpStudio("GET", s"$pub/_diff"), 200).select("plugins").as[JsObject], Json.obj("missing" -> Json.arr(), "changed" -> Json.arr(), "added" -> Json.arr()))
+
+    // a plugin added to the live route in the meantime: the switch waits for it
+    addPlugin(liveRoute, HeadersIn, Json.obj("headers" -> Json.obj("x-checked" -> "yes")))
+    assertEquals(expect(mcpStudio("GET", s"$pub/_diff"), 200).select("plugins").select("missing").as[Seq[String]], Seq(HeadersIn))
+    def refusedFor(): Option[JsObject] = {
+      val refused = mcpStudio("POST", s"$pub/_switch", Json.obj("grace_hours" -> 1))
+      assertEquals(refused.status, 409, refused.body)
+      refused.json.select("checks").as[Seq[JsObject]].find(_.select("id").asString == "route_plugins")
+    }
+    assertEquals(refusedFor().map(_.select("items").as[Seq[String]]), Some(Seq("AdditionalHeadersIn")))
+    // there, with other settings
+    addPlugin(nextRoute, HeadersIn, Json.obj("headers" -> Json.obj("x-checked" -> "no")))
+    assertEquals(expect(mcpStudio("GET", s"$pub/_diff"), 200).select("plugins").select("changed").as[Seq[String]], Seq(HeadersIn))
+    assert(refusedFor().isDefined)
+    // switched anyway: the history says it
+    val switched = expect(mcpStudio("POST", s"$pub/_switch", Json.obj("grace_hours" -> 1, "force" -> true)), 200)
+    assertEquals(switched.select("history").select(0).select("plugins").select("changed").as[Seq[String]], Seq(HeadersIn))
+    assertEquals(pluginsOn(nextRoute).count(_ == Validator), 1)
+    expect(mcpStudio("DELETE", s"/workspaces/$wsId"), 204)
+  }
+
   test("the quotas of a server: all its callers together, each caller, https only, as core plugins of its route") {
     val wsId = expect(mcpStudio("POST", "/workspaces", Json.obj("name" -> "Quotas")), 201).select("id").asString
     val fid = expect(mcpStudio("POST", s"/workspaces/$wsId/functions", Json.obj("name" -> "get_flight_times", "kind" -> "http", "http" -> Json.obj("method" -> "GET", "url" -> s"http://localhost:$apiPort/flight"))), 201).select("id").asString

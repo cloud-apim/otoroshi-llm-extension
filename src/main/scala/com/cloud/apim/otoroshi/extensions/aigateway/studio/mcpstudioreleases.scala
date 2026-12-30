@@ -499,7 +499,9 @@ trait McpStudioReleases extends McpStudioPublish {
         }),
       ) ++ JsObject(Seq("expose_as_meta", "meta_semantic_search", "structured_results", "resources_passthrough", "tool_scopes", "tool_rate_limits", "tool_cache_ttls", "zero_trust", "resources", "resource_fetch_allowed_hosts", "overlays", "capture_payloads", "audit_http_request", "chatgpt_compat", "allowed_ip_addresses", "blocked_ip_addresses", "protection")
         .flatMap(k => liveView.select(k).asOpt[JsValue].map(k -> _)))
-      created  <- saveServer(ws, candidateForm, None)
+      // what was set from the console comes with it: the settings of the server, the plugins of its route
+      liveServer <- workspaceServer(ws, liveView.select("id").asString)
+      created  <- saveServer(ws, candidateForm, None, like = Some(liveServer))
       cid       = created.select("id").asString
       _        <- workspaceServer(ws, cid).flatMap(withVersion(_, version))
       _        <- authorizeLikeLive(ws, liveView.select("route_id").asString, created.select("route_id").asString)
@@ -580,13 +582,39 @@ trait McpStudioReleases extends McpStudioPublish {
     )
   }
 
+  // the plugins added from the console: the ones of a route another one does not have (`missing`), or has with other
+  // settings (`changed`), and the ones only the other one has (`added`). A plugin turned off counts as not there
+  private def diffOfPlugins(before: Option[JsObject], after: Option[JsObject]): JsObject = {
+    def on(route: Option[JsObject]): Seq[JsObject] = route.toSeq.flatMap(addedPluginsOf).filter(_.select("enabled").asOptBoolean.getOrElse(true)).map(_ - "plugin_index" - "debug")
+    def names(plugins: Seq[JsObject]): Seq[String] = plugins.flatMap(_.select("plugin").asOptString).distinct
+    val (b, a) = (on(before), on(after))
+    val (lost, extra) = (b.diff(a), a.diff(b))
+    val (changed, missing) = names(lost).partition(names(extra).contains)
+    Json.obj("missing" -> missing, "changed" -> changed, "added" -> names(extra).filterNot(changed.contains))
+  }
+
+  private def pluginsBetween(ws: Workspace, fromId: String, toId: String)(using call: AiStudioApiRequest): Future[JsObject] =
+    for {
+      from <- workspaceServer(ws, fromId).flatMap(routeOf)
+      to   <- workspaceServer(ws, toId).flatMap(routeOf)
+    } yield diffOfPlugins(from, to)
+
+  // the plugins of the live route have to be on the one that takes its place
+  private def pluginsCheck(diff: JsObject): Option[JsObject] = {
+    val names = (stringsOf(diff.select("missing")) ++ stringsOf(diff.select("changed"))).map(_.split('.').last)
+    Option.when(names.nonEmpty)(check("route_plugins", "Plugins of the route", "fail",
+      s"The route of the live version has plugins the next one does not have, or not with the same settings: ${names.mkString(", ")}.",
+      Some("Add them to the route of the next version, or prepare it again."), names))
+  }
+
   protected def diffView(ws: Workspace, sid: String)(using call: AiStudioApiRequest): Future[JsObject] =
     for {
       pub    <- publicationOf(ws, sid).map(_.getOrElse(throw notFound("this server is not published")))
       cid     = pub.select("candidate").asOptString.getOrElse(throw notFound("this publication has no candidate"))
       before <- toolsOf(ws, pub.select("live").asString)
       after  <- toolsOf(ws, cid)
-    } yield diffOfTools(before, after) ++ Json.obj("live" -> pub.select("live").asString, "candidate" -> cid)
+      plugins <- pluginsBetween(ws, pub.select("live").asString, cid)
+    } yield diffOfTools(before, after) ++ Json.obj("plugins" -> plugins, "live" -> pub.select("live").asString, "candidate" -> cid)
 
   /////////////////////////////////////////////////////////////////////////////////////////////////
   // the switch
@@ -637,7 +665,7 @@ trait McpStudioReleases extends McpStudioPublish {
 
   /**
    * The candidate takes the place of the live version: run now, or planned (`at`, in the future). Refused while the
-   * candidate has a blocking check of the app directory, unless `force`.
+   * candidate has a blocking check of the app directory, or lacks a plugin of the live route, unless `force`.
    */
   protected def switchVersions(ws: Workspace, sid: String, form: JsObject)(using call: AiStudioApiRequest): Future[Either[JsObject, JsObject]] = {
     writable(ws)
@@ -662,11 +690,11 @@ trait McpStudioReleases extends McpStudioPublish {
   private def runSwitch(ws: Workspace, pub0: JsObject, graceHours: Int, force: Boolean)(using call: AiStudioApiRequest): Future[Either[JsObject, JsObject]] = {
     val liveId = pub0.select("live").asString
     val cid = pub0.select("candidate").asString
-    readiness(ws, cid).flatMap { checks =>
-      val blocking = checks.select("checks").asOpt[Seq[JsObject]].getOrElse(Seq.empty).filter(_.select("status").asOptString.contains("fail"))
+    readiness(ws, cid).flatMap(checks => pluginsBetween(ws, liveId, cid).map((checks, _))).flatMap { case (checks, plugins) =>
+      val blocking = checks.select("checks").asOpt[Seq[JsObject]].getOrElse(Seq.empty).filter(_.select("status").asOptString.contains("fail")) ++ pluginsCheck(plugins)
       if (blocking.nonEmpty && !force) Future.successful(Left(Json.obj(
         "error" -> "not_ready",
-        "error_description" -> s"the candidate has ${blocking.size} blocking check(s) of the app directory: fix them, or switch anyway",
+        "error_description" -> s"the candidate has ${blocking.size} blocking check(s): fix them, or switch anyway",
         "checks" -> blocking,
       )))
       else for {
@@ -693,7 +721,7 @@ trait McpStudioReleases extends McpStudioPublish {
           "previous" -> liveId,
           "previous_until" -> (System.currentTimeMillis() + graceHours * 3600000L),
           "schedule" -> JsNull,
-        ), entry("switch", "from" -> JsString(liveId), "to" -> JsString(cid), "version" -> JsNumber(version), "forced" -> JsBoolean(blocking.nonEmpty), "tools" -> diff)))
+        ), entry("switch", "from" -> JsString(liveId), "to" -> JsString(cid), "version" -> JsNumber(version), "forced" -> JsBoolean(blocking.nonEmpty), "tools" -> diff, "plugins" -> plugins)))
         view    <- publicationView(ws, cid)
       } yield Right(view)
     }
@@ -710,6 +738,7 @@ trait McpStudioReleases extends McpStudioPublish {
       live    <- workspaceServer(ws, liveId)
       prev    <- workspaceServer(ws, prevId)
       servers <- serversOf(ws.id)
+      plugins <- pluginsBetween(ws, liveId, prevId)
       _       <- if (prev.select("enabled").asOptBoolean.contains(false)) saveServer(ws, Json.obj("enabled" -> true), Some(prev)).map(_ => ()) else ().vfuture
       _       <- moveAddresses(ws, liveId, prevId, freeSlug(reviewSlugOf(metaOf(live, MetaSlug).getOrElse("")), servers, liveId))
       _       <- moveAlerts(ws, liveId, prevId)
@@ -722,7 +751,7 @@ trait McpStudioReleases extends McpStudioPublish {
         "previous" -> JsNull,
         "previous_until" -> JsNull,
         "schedule" -> JsNull,
-      ), entry("rollback", "from" -> JsString(liveId), "to" -> JsString(prevId), "version" -> JsNumber(version))))
+      ), entry("rollback", "from" -> JsString(liveId), "to" -> JsString(prevId), "version" -> JsNumber(version), "plugins" -> plugins)))
       view    <- viewFrom(ws, sid)
     } yield view
   }
