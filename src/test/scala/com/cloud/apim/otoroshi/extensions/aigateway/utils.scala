@@ -11,7 +11,7 @@ import otoroshi.api.Otoroshi
 import otoroshi.models.Entity
 import otoroshi.utils.syntax.implicits.*
 import play.api.Configuration
-import play.api.libs.json.{JsObject, JsValue}
+import play.api.libs.json.{JsObject, JsString, JsValue, Json}
 import play.api.libs.ws.ahc.{AhcWSClient, AhcWSClientConfig}
 import play.api.libs.ws.{WSClient, WSClientConfig, WSConfigParser, WSResponse}
 import play.api.libs.ws.WSBodyWritables.given
@@ -334,6 +334,8 @@ object Utils {
 
   def startOtoroshi(port: Int = freePort): Otoroshi = {
     given ec: ExecutionContext = actorSystem.dispatcher
+    // a suite calls otoroshi from one address, and more than the 500 times in 10 seconds a new instance allows
+    val customization = JsString(Json.obj("config" -> Json.obj("perIpThrottlingQuota" -> 1000000)).stringify)
     val cfg = s"""
                  |include "application.conf"
                  |
@@ -346,6 +348,7 @@ object Utils {
                  |datastax-java-driver.basic.request.timeout=1
                  |
                  |otoroshi.next.state-sync-interval=1
+                 |app.initialCustomization = ${customization.stringify}
                  |http.port=${port}
                  |
                  |otoroshi.storage = "inmemory"
