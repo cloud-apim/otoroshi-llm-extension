@@ -202,7 +202,7 @@ class AnthropicApi(baseUrl: String = AnthropicApi.baseUrl, token: String, anthro
       }
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .execute().observeQuotas("Anthropic", url, providerId)(using ec, env)
+      .execute().observeQuotas("Anthropic", url, token, providerId)(using ec, env)
   }
 
   override def call(method: String, path: String, body: Option[JsValue], acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, AnthropicApiResponse]] = {

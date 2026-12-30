@@ -70,7 +70,7 @@ class MistralAiApi(_baseUrl: String = MistralAiApi.baseUrl, token: String, timeo
       }
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .execute().observeQuotas("Mistral", url, providerId)(using ec, env)
+      .execute().observeQuotas("Mistral", url, token, providerId)(using ec, env)
   }
 
   def rawCallForm(method: String, path: String, body: Multipart)(using ec: ExecutionContext): Future[WSResponse] = {
@@ -89,7 +89,7 @@ class MistralAiApi(_baseUrl: String = MistralAiApi.baseUrl, token: String, timeo
       .withBody(entity.dataBytes)
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .execute().observeQuotas("Mistral", url, providerId)(using ec, env)
+      .execute().observeQuotas("Mistral", url, token, providerId)(using ec, env)
   }
 
   def call(method: String, path: String, body: Option[JsValue], acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, MistralAiApiResponse]] = {

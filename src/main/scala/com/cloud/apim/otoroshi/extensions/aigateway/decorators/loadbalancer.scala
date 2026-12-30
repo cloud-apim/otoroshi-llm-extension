@@ -163,13 +163,14 @@ class LoadBalancerChatClient(provider: AiProvider, clientEnv: Env) extends KindB
       Json.obj("error" -> "no provider configured").leftf
     } else {
       val selector_expr = provider.options.select("selector_expr").asOpt[String]
-      // one provider instance per target (with the model of the target applied), repeated by weight: the
-      // strategies pick one of these instances, which tells which target was selected
+      // one provider instance per target (with the model of the target applied), repeated by weight (at least once,
+      // a weight of 0 does not take a target out): the strategies pick one of these instances, which tells which
+      // target was selected
       val targets: Seq[(LoadBalancingTarget, AiProvider)] = refs
         .flatMap(r => env.adminExtensions.extension[AiExtension].flatMap(_.states.provider(r.ref)).map(v => (r, v.withModel(r.model))))
       val withModel: Seq[AiProvider] = targets.collect { case (r, v) if r.model.isDefined => v }
       val all_providers: Seq[(AiProvider, Option[String])] = targets
-        .flatMap { case (r, v) => if (r.weight <= 1) Seq((v, r.selector)) else (0 to r.weight).map(_ => (v, r.selector)) }
+        .flatMap { case (r, v) => Seq.fill(r.weight.max(1))((v, r.selector)) }
       // val index = LoadBalancerChatClient.counter.incrementAndGet() % (if (providers.nonEmpty) providers.size else 1)
 
       def filterAll(body: JsObject, f: (JsObject, Option[String]) => JsLookupResult): Seq[(AiProvider, Option[String])] = {

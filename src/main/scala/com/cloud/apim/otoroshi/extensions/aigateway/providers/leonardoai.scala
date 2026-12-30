@@ -33,7 +33,7 @@ class LeonardoAIApi(baseUrl: String = LeonardoAIApi.baseUrl, token: String, time
       }
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .execute().observeQuotas("LeonardoAI", url, providerId)(using ec, env)
+      .execute().observeQuotas("LeonardoAI", url, token, providerId)(using ec, env)
       .map { resp =>
         resp
       }

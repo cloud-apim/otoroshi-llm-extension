@@ -112,7 +112,7 @@ class CohereAiApi(baseUrl: String = CohereAiApi.baseUrl, token: String, timeout:
       }
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .execute().observeQuotas("Cohere", url, providerId)(using ec, env)
+      .execute().observeQuotas("Cohere", url, token, providerId)(using ec, env)
   }
 
   def call(method: String, path: String, body: Option[JsValue], acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, CohereAiApiResponse]] = {

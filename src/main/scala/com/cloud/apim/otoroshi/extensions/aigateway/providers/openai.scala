@@ -189,6 +189,8 @@ class OpenAiApi(
     hdrs.map { case (k, v) => k -> v.replace("{api_key}", token).replace("{token}", token) }.toSeq
   }
 
+  private lazy val quotaCredential: String = ProviderQuotas.credentialOf(token, headers)
+
   private def applyParamMappings(body: Option[JsValue]): Option[JsValue] = {
     body.map { b =>
       val withMappings = if (param_mappings.isEmpty) b.asObject
@@ -234,7 +236,7 @@ class OpenAiApi(
       }
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .execute().observeQuotas(providerName, url, providerId)(using ec, env)
+      .execute().observeQuotas(providerName, url, quotaCredential, providerId)(using ec, env)
       // .map { resp =>
       //   println(s"resp: ${resp.status} - ${resp.body}")
       //   println("\n\n================================\n")
@@ -258,7 +260,7 @@ class OpenAiApi(
       .withBody(entity.dataBytes)
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .execute().observeQuotas(providerName, url, providerId)(using ec, env)
+      .execute().observeQuotas(providerName, url, quotaCredential, providerId)(using ec, env)
       // .map { resp =>
       //   println(s"form resp: ${resp.status} - ${resp.body}")
       //   println("\n\n================================\n")
@@ -341,7 +343,7 @@ class OpenAiApi(
       }
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .stream().observeStreamQuotas(providerName, url, providerId)(using ec, env)
+      .stream().observeStreamQuotas(providerName, url, quotaCredential, providerId)(using ec, env)
       .flatMap(r => ProviderHelpers.wrapStreamResponse(providerName, r, env) { resp =>
         (resp.bodyAsSource
           .via(Framing.delimiter(ByteString("\n\n"), Int.MaxValue, false))
@@ -378,7 +380,7 @@ class OpenAiApi(
       }
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .stream().observeStreamQuotas(providerName, url, providerId)(using ec, env)
+      .stream().observeStreamQuotas(providerName, url, quotaCredential, providerId)(using ec, env)
   }
 
   override def streamWithToolSupport(method: String, path: String, body: Option[JsValue], mcpConnectors: Seq[String], attrs: TypedMap, nameToFunction: Map[String, String], maxCalls: Int, currentCallCounter: Int, acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, (Source[OpenAiChatResponseChunk, ?], WSResponse)]] = {

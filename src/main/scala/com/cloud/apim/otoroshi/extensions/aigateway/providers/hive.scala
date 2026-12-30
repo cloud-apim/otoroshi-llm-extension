@@ -33,7 +33,7 @@ class HiveApi(baseUrl: String = HiveApi.baseUrl, token: String, timeout: FiniteD
       }
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .execute().observeQuotas("Hive", url, providerId)(using ec, env)
+      .execute().observeQuotas("Hive", url, token, providerId)(using ec, env)
       .map { resp =>
         resp
       }

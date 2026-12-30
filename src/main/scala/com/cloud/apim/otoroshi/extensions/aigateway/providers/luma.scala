@@ -33,7 +33,7 @@ class LumaApi(baseUrl: String = LumaApi.baseUrl, token: String, timeout: FiniteD
       }
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .execute().observeQuotas("Luma", url, providerId)(using ec, env)
+      .execute().observeQuotas("Luma", url, token, providerId)(using ec, env)
       .map { resp =>
         resp
       }

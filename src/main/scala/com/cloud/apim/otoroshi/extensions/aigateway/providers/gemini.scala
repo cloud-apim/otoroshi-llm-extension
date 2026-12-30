@@ -60,7 +60,7 @@ class GeminiApi(val model: String, token: String, timeout: FiniteDuration = 10.s
       }
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .execute().observeQuotas("Gemini", url, providerId)(using ec, env)
+      .execute().observeQuotas("Gemini", url, token, providerId)(using ec, env)
   }
 
   def call(method: String, patkh: String, body: Option[JsValue])(using ec: ExecutionContext): Future[Either[JsValue, GeminiApiResponse]] = {

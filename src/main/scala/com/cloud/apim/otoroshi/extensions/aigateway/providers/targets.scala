@@ -320,7 +320,7 @@ object TargetSelection {
   // a quota episode on the endpoint of a target keeps it out while the provider said not to come back. Without a
   // date, the circuit of the target, opened on the refusal, keeps it out for a bounded time
   def quotaOf(model: ModelEntity, target: ProviderTarget): Option[QuotaEpisode] = {
-    ProviderQuotas.all.find(e => e.endpoint == target.endpoint && e.providerIds.contains(model.id))
+    ProviderQuotas.episodeForProvider(model.id, target.endpoint)
   }
 
   private def quotaHolds(model: ModelEntity, target: ProviderTarget, now: Long): Boolean = {

@@ -202,7 +202,7 @@ class AzureOpenAiApi(val resourceName: String, val deploymentId: String, val ver
       }
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .execute().observeQuotas("AzureOpenai", url, providerId)(using ec, env)
+      .execute().observeQuotas("AzureOpenai", url, apikey.orElse(bearer).getOrElse(""), providerId)(using ec, env)
   }
 
   def rawCallForm(method: String, path: String, body: Multipart)(using ec: ExecutionContext): Future[WSResponse] = {
@@ -224,7 +224,7 @@ class AzureOpenAiApi(val resourceName: String, val deploymentId: String, val ver
       .withBody(entity.dataBytes)
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .execute().observeQuotas("AzureOpenai", url, providerId)(using ec, env)
+      .execute().observeQuotas("AzureOpenai", url, apikey.orElse(bearer).getOrElse(""), providerId)(using ec, env)
   }
 
   /** raw streamed POST, used by the native /responses path */
@@ -249,7 +249,7 @@ class AzureOpenAiApi(val resourceName: String, val deploymentId: String, val ver
       }
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .stream().observeStreamQuotas("AzureOpenai", url, providerId)(using ec, env)
+      .stream().observeStreamQuotas("AzureOpenai", url, apikey.orElse(bearer).getOrElse(""), providerId)(using ec, env)
   }
 
   def call(method: String, path: String, body: Option[JsValue], acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, AzureOpenAiApiResponse]] = {

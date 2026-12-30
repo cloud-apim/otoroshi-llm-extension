@@ -69,6 +69,8 @@ class SystemOneApi(
     hdrs.map { case (k, v) => k -> v.replace("{api_key}", token).replace("{token}", token) }.toSeq
   }
 
+  private lazy val quotaCredential: String = ProviderQuotas.credentialOf(token, headers)
+
   // `extra` are the headers of the call (the danger zone of TypeSafe): they win over the ones of the entity
   def call(url: String, body: JsValue, extra: Map[String, String] = Map.empty)(using ec: ExecutionContext): Future[WSResponse] = {
     ProviderHelpers.logCall(providerName, "POST", url, body.some)(using env)
@@ -80,7 +82,7 @@ class SystemOneApi(
       .withMethod("POST")
       .withRequestTimeout(timeout)
       .execute()
-      .observeQuotas(providerName, url, providerId)(using ec, env)
+      .observeQuotas(providerName, url, quotaCredential, providerId)(using ec, env)
   }
 }
 
