@@ -37,6 +37,11 @@ export function localBackend() {
       organizations: () => api.get(`${ADMIN_API}/organizations`),
     },
     catalog: () => api.get(`${ADMIN_API}/catalog`),
+    // the free offers for who has no workspace yet: `start` opens one with the offer that needs no account
+    freeOffers: {
+      list: () => api.get(`${ADMIN_API}/free-offers`),
+      start: (form) => api.post(`${ADMIN_API}/free-offers/_start`, form),
+    },
     // the preferences of the backoffice user (the theme)
     // a json value: the api client sends a string body as it is, and `light` is no json
     prefs: { set: (key, value) => api.post(`/bo/api/me/preferences/${key}`, JSON.stringify(value)) },

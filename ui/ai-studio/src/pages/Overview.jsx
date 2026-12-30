@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useCan, useWorkspace } from '../App';
 import { Badge, CopyButton, useAsync } from '../components/ui';
+import { TryFreeButton } from '../components/freeoffers';
 import { Snippets } from '../components/snippets';
 import { WeekUsage } from '../components/usage';
 import { QUICKSTARTS, servingOf, snippetsOf } from '../lib/apidocs';
@@ -54,8 +55,11 @@ export function OverviewPage() {
       </div>
 
       {knowsProviders && providers.length === 0 && (
-        <div className="alert info mb">
-          This workspace has no provider yet. <Link className="link" to={`/workspaces/${workspace.id}/providers`}>Connect a provider</Link> to start routing requests.
+        <div className="alert info mb row between wrap">
+          <span>
+            This workspace has no provider yet. <Link className="link" to={`/workspaces/${workspace.id}/providers`}>Connect a provider</Link> to start routing requests.
+          </span>
+          {can('config:write') && <TryFreeButton workspace={workspace} className="btn sm" />}
         </div>
       )}
 

@@ -86,6 +86,7 @@ export function gatewayError(text, status, statusText) {
   } catch (e) {}
   const error = new Error(`${status} - ${message || statusText}`);
   error.budgetExceeded = budgetExceeded;
+  error.status = status;
   return error;
 }
 

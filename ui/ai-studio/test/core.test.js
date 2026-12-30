@@ -16,7 +16,7 @@ test('every operation declares a known access', () => {
 test('every operation is served by a route of the studio admin api', () => {
   assert.ok(ROUTES.length > 40, 'the routes of api.scala are read');
   Object.entries(ops).forEach(([name, op]) => {
-    const path = `/workspaces/:id${op.path}`.replace(/:(cid|kid|bid|lid|rid|pid|tid|kind)/g, ':$1');
+    const path = `/workspaces/:id${op.path}`.replace(/:(cid|kid|bid|lid|rid|pid|tid|kind|offer)/g, ':$1');
     assert.ok(ROUTES.includes(`${op.method} ${path}`), `${name}: ${op.method} ${path}`);
   });
 });

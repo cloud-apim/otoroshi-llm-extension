@@ -60,6 +60,12 @@ export const ops = defineOps({
   'providers.delete': { access: 'config:write', method: 'DELETE', path: '/providers/:cid', audit: true },
   // the models of a provider being edited, from its kind or from a saved connection
   'providers.draftModels': { access: 'config:write', method: 'POST', path: '/providers/_models' },
+  // the free offers of the providers, and the accounts this workspace has of them: connecting one says that its
+  // conditions are accepted. A sign in at the provider is a page to go to, then the code it gave
+  'freeOffers.list': { access: 'config:read', method: 'GET', path: '/free-offers' },
+  'freeOffers.add': { access: 'config:write', method: 'POST', path: '/free-offers', audit: true },
+  'freeOffers.authorize': { access: 'config:write', method: 'POST', path: '/free-offers/:offer/_authorize' },
+  'freeOffers.exchange': { access: 'config:write', method: 'POST', path: '/free-offers/:offer/_exchange', audit: true },
   // every model entity, load balancers and routers included: what the pickers offer
   'modelEntities.list': { access: 'config:read', method: 'GET', path: '/model-entities' },
 
