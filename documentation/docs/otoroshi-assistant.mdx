@@ -26,7 +26,7 @@ The assistant draws on the official Otoroshi documentation and your running inst
 
 ### Performs admin tasks on your behalf
 
-Describe what you want — *"create a route that exposes example.com on my-api.oto.tools with the API key plugin"*, *"list all disabled LLM providers"*, *"give route abc123 the same JWT verifier as route xyz789"* — and the assistant runs the matching admin API calls. Read, write, and delete permissions are each toggleable, so you can scope what the assistant is allowed to touch on a given environment.
+Describe what you want — *"create a route that exposes example.com on my-api.oto.tools with the API key plugin"*, *"list all disabled LLM providers"*, *"give route abc123 the same JWT verifier as route xyz789"* — and the assistant runs the matching admin API calls. It works with your own rights: it reads and writes what you can read and write in the backoffice, in the organization you are working in. Read, write, and delete permissions are each toggleable, so you can scope what the assistant is allowed to touch on a given environment.
 
 ### Handles multi-step workflows
 
@@ -49,9 +49,9 @@ The assistant is configured in the global Otoroshi configuration (Danger Zone), 
 | Setting | Description |
 |---------|-------------|
 | **Assistant enabled** | Toggle the floating button on/off across the backoffice. |
-| **Assistant llm provider** | The [LLM provider](/docs/llm-gateway/providers) the assistant uses for completions. Pick a provider that supports tool calling and streaming (e.g. OpenAI gpt-5, Anthropic Claude, Mistral, etc.). |
+| **Assistant llm provider** | The [LLM provider](/docs/llm-gateway/providers) the assistant uses for completions. The assistant is only available once a provider is named here. Pick a provider that supports tool calling and streaming (e.g. OpenAI gpt-5, Anthropic Claude, Mistral, etc.), and that only trusted admins can write: its model decides which tools are called. |
 | **Assistant model** | The model of that provider the assistant uses. Leave it empty to use the default model of the provider. |
-| **Assistant apikey** | An Otoroshi admin API key used by the `execute` tool to call the admin API on the user's behalf. The assistant inherits the rights of this api key — scope it accordingly. |
+| **Assistant apikey** | An Otoroshi admin API key used by the `execute` tool to call the admin API on the user's behalf. A call can do what **both** this api key and the user who asks can do, see [Rights](#rights). Without an api key, `execute` answers that it is not configured. |
 | **Max. tool calls** | Hard limit on tool-calling iterations per user message. Prevents runaway loops. Default `20`. |
 | **Allow admin. api usage** | Master switch for the `execute` tool. When off, the model can still answer with `search` and `doc`, but cannot call the admin API. |
 | **Allow admin. api write** | When off, the assistant cannot perform `POST` / `PUT` / `PATCH` calls. |
@@ -60,6 +60,16 @@ The assistant is configured in the global Otoroshi configuration (Danger Zone), 
 Once enabled, save the configuration and refresh any backoffice page. The floating button appears in the bottom-right corner.
 
 > **Tip — provider choice**: The assistant streams responses, supports parallel tool calls, and benefits from longer context windows (the system prompt embeds the resource list and URL map). Modern frontier models with native tool-calling work best.
+
+## Rights
+
+The `execute` tool calls the admin API with the api key of the settings, for the backoffice user who talks to the assistant. The rights of a call are the ones the api key and the user have in common:
+
+- a user never gets more from the assistant than from the pages of the backoffice. Someone who only reads the entities of one team reads the entities of this team, and writes nothing.
+- the api key is an upper limit for everyone, super admins included. An api key without the `otoroshi-access-rights` metadata has no limit of its own: the rights are then the ones of the user. With `[{"tenant": "*:r", "teams": ["*:r"]}]`, nobody does more than reading through the assistant.
+- the calls work in the organization selected in the backoffice. A super admin, who has none to select, sees every organization with an api key without limits, and works in the organization `default` with an api key that has some.
+
+The events of the admin API name the user, as for a change made in a page of the backoffice. The calls to the LLM provider are the ones of the user too: they count in the budgets of the user, and a persistent memory set on the provider keeps the conversations of each user apart.
 
 ## How to use
 
@@ -80,7 +90,7 @@ Examples of prompts that work well:
 ## Security model
 
 - The `execute` tool only calls the Otoroshi admin API of the **same instance** (origin-locked). Absolute URLs and cross-origin paths are rejected.
-- The `execute` tool always uses the configured admin api key — the model cannot override `Authorization`, `Cookie`, `Host`, or `Proxy-Authorization` headers.
+- The `execute` tool always uses the configured admin api key and the rights of the user (see [Rights](#rights)) — the model cannot override `Authorization`, `Cookie`, `Host`, or `Proxy-Authorization` headers.
 - Sensitive response headers (`set-cookie`, `www-authenticate`, …) are stripped from results before being surfaced to the model.
 - The `doc` tool only fetches from an exact-match host allowlist over `https`, following a redirect only when it leads to a page of the same allowlist (three times at most), and reading no more than the first megabyte of a page before the HTML→text conversion (SSRF / ReDoS mitigation).
 - Tool outputs are truncated to 24 KB before being fed back to the model.

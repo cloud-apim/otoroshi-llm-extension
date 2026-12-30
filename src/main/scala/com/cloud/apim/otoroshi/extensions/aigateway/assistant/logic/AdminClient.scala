@@ -1,131 +1,60 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.assistant.logic
 
-import com.cloud.apim.otoroshi.extensions.aigateway.assistant.tools.ToolCallContext
+import com.cloud.apim.otoroshi.extensions.aigateway.assistant.tools.{AssistantCaller, ToolCallContext}
+import otoroshi.actions.ApiActionContextCapable
 import otoroshi.env.Env
-import otoroshi.models.ApiKey
-import otoroshi.utils.syntax.implicits.*
+import otoroshi.models.{ApiKey, BackOfficeUser, TenantId, UserRights}
 import play.api.libs.json.*
+import play.api.libs.typedmap.TypedMap
+import play.api.mvc.request.{RemoteConnection, RequestFactory, RequestTarget}
+import play.api.mvc.{Headers, RequestHeader}
 
-import java.net.URI
-import scala.concurrent.duration.*
-import scala.concurrent.{ExecutionContext, Future}
-import play.api.libs.ws.WSBodyWritables.given
+import scala.util.Try
 
-case class AdminCredentials(baseUrl: String, apikey: ApiKey) {
-  def bearer: String = apikey.toBearer()
-  def bearerHeader: String = "Bearer " + apikey.toBearer()
-  def origin: String = new URI(baseUrl).resolve("/").toString.stripSuffix("/")
-}
+/**
+ * What the calls of the assistant to the admin api are made with: the api key of its settings, the organization they
+ * work in and, for a user of the backoffice, this user with the rights that both the user and the api key have.
+ */
+case class AdminCredentials(apikey: ApiKey, tenant: TenantId, user: Option[BackOfficeUser])
 
 object AdminCredentials {
 
-  val metadataKey: String = "otoroshi_assistant_admin_apikey_id"
+  // the credentials of a call, or why it cannot be made
+  def fetch(ctx: ToolCallContext): Either[String, AdminCredentials] = {
+    given Env = ctx.env
+    val tenant = ctx.caller.tenant
+    for {
+      apikey <- ctx.config.apikey.flatMap(id => ctx.env.proxyState.apikey(id)).toRight(
+        "admin API credentials are not configured: an admin api key has to be named in the settings. The 'execute' tool is unavailable until then. Use 'search' for discovery and answer with concrete payload examples instead."
+      )
+      rights <- rightsOf(apikey, tenant)
+    } yield AdminCredentials(apikey, tenant, ctx.caller match {
+      case AssistantCaller.User(user, _) => Some(user.copy(rights = rights.fold(user.rights)(user.rights.intersect)))
+      case AssistantCaller.Route(_) => None
+    })
+  }
 
-  def fetch(ctx: ToolCallContext): Option[AdminCredentials] = {
-    ctx.config.apikey.flatMap(id => ctx.env.proxyState.apikey(id)) match {
-      case Some(apikey) => {
-        AdminCredentials(
-          baseUrl = s"${ctx.env.exposedRootScheme}://${ctx.env.adminApiExposedHost}${ctx.env.bestExposedPort}",
-          apikey = apikey,
-        ).some
-      }
-      case _ => {
-        for {
-          provider <- ctx.ext.states.allProviders().find(_.isOtoroshiAssistant)
-          apikeyId <- provider.metadata.get(metadataKey).map(_.trim).filter(_.nonEmpty).orElse(ctx.env.backOfficeApiKey.clientId.some)
-          apikey <- ctx.env.proxyState.apikey(apikeyId)
-        } yield AdminCredentials(
-          baseUrl = s"${ctx.env.exposedRootScheme}://${ctx.env.adminApiExposedHost}${ctx.env.bestExposedPort}",
-          apikey = apikey,
-        )
-      }
+  // the rights the admin api gives to the calls made with this api key alone, none when it does not limit them
+  private def rightsOf(key: ApiKey, tenant: TenantId)(using env: Env): Either[String, Option[UserRights]] = {
+    val call = new ApiActionContextCapable {
+      override def apiKey: ApiKey = key
+      override def request: RequestHeader = RequestFactory.plain.createRequestHeader(
+        RemoteConnection("127.0.0.1", secure = false, None), "GET", RequestTarget("/", "/", Map.empty), "HTTP/1.1",
+        Headers("Otoroshi-Tenant" -> tenant.value), TypedMap.empty,
+      )
     }
+    Try(call.backOfficeUser.map(_.map(_.rights))).getOrElse(Left("the rights of the admin api key cannot be read"))
   }
 }
 
-case class AdminResponse(status: Int, ok: Boolean, headers: Map[String, String], data: JsValue)
-
 object AdminClient {
 
-  private val forbiddenRequestHeaders: Set[String] = Set("authorization", "cookie", "host", "proxy-authorization")
-  private val sensitiveResponseHeaders: Set[String] = Set("authorization", "proxy-authorization", "set-cookie", "www-authenticate", "proxy-authenticate")
-  private val defaultRequestTimeout: FiniteDuration = 30.seconds
+  val sensitiveResponseHeaders: Set[String] = Set("authorization", "proxy-authorization", "set-cookie", "www-authenticate", "proxy-authenticate")
 
   case class CallOptions(
     pathParams: Map[String, String] = Map.empty,
     query: Map[String, String] = Map.empty,
     body: Option[JsValue] = None,
     headers: Map[String, String] = Map.empty,
-  ) {
-    def json: JsValue = Json.obj(
-      "pathParams" -> pathParams,
-      "queryParams" -> query,
-      "body" -> body,
-      "headers" -> headers,
-    )
-  }
-
-  private def filterHeaders(h: Map[String, String]): Map[String, String] =
-    h.filterNot { case (k, _) => forbiddenRequestHeaders.contains(k.toLowerCase) }
-
-  private def interpolatePath(path: String, params: Map[String, String]): String = {
-    """\{([^}]+)\}""".r.replaceAllIn(path, m => {
-      val key = m.group(1)
-      val value = params.getOrElse(key, throw new IllegalArgumentException(s"Missing path parameter '$key' for $path"))
-      java.net.URLEncoder.encode(value, "UTF-8")
-    })
-  }
-
-  private def buildQuery(q: Map[String, String]): String = {
-    val parts = q.collect { case (k, v) if v != null => s"${java.net.URLEncoder.encode(k, "UTF-8")}=${java.net.URLEncoder.encode(v, "UTF-8")}" }
-    if (parts.isEmpty) "" else parts.mkString("?", "&", "")
-  }
-
-  def request(creds: AdminCredentials, method: String, path: String, opts: CallOptions = CallOptions())(using ec: ExecutionContext, env: Env): Future[Either[String, AdminResponse]] = {
-    val resolvedPath = try interpolatePath(path, opts.pathParams) catch { case e: IllegalArgumentException => return Left(e.getMessage).vfuture }
-    if (resolvedPath.matches("(?i)^[a-z][a-z0-9+.-]*:.*")) return Left(s"Refusing absolute URL in path: $resolvedPath").vfuture
-    if (resolvedPath.startsWith("//")) return Left(s"Refusing protocol-relative path: $resolvedPath").vfuture
-    val withSlash = if (resolvedPath.startsWith("/")) resolvedPath else s"/$resolvedPath"
-    val finalUrl = s"${creds.baseUrl.stripSuffix("/")}$withSlash${buildQuery(opts.query)}"
-
-    val targetOrigin = try {
-      val u = new URI(finalUrl)
-      s"${u.getScheme}://${u.getHost}${if (u.getPort > 0) s":${u.getPort}" else ""}"
-    } catch { case _: Throwable => "" }
-    if (targetOrigin != creds.origin) return Left(s"Refusing cross-origin URL $targetOrigin (expected ${creds.origin})").vfuture
-
-    val userHeaders = filterHeaders(opts.headers)
-    val baseHeaders = Map("Accept" -> "application/json") ++ userHeaders + ("Authorization" -> creds.bearerHeader)
-    val httpMethod = method.toUpperCase
-    val hasBody = opts.body.isDefined && httpMethod != "GET" && httpMethod != "HEAD"
-    val finalHeaders = if (hasBody) baseHeaders + ("Content-Type" -> "application/json") else baseHeaders
-
-    var builder = env.Ws.url(finalUrl)
-      .withHttpHeaders(finalHeaders.toSeq*)
-      .withMethod(httpMethod)
-      .withRequestTimeout(defaultRequestTimeout)
-      .withFollowRedirects(false)
-    if (hasBody) builder = builder.withBody(opts.body.get)
-
-    builder.execute().map { resp =>
-      val respHeaders = resp.headers.collect {
-        case (k, v) if !sensitiveResponseHeaders.contains(k.toLowerCase) => k -> v.headOption.getOrElse("")
-      }
-      val data: JsValue = {
-        val ct = resp.contentType
-        if (resp.status == 204 || resp.body.isEmpty) JsNull
-        else if (ct.contains("application/json")) {
-          scala.util.Try(Json.parse(resp.body)).getOrElse(JsString(resp.body))
-        } else JsString(resp.body)
-      }
-      Right(AdminResponse(resp.status, resp.status >= 200 && resp.status < 300, respHeaders, data))
-    }.recover { case t: Throwable => Left(s"http call failed: ${t.getMessage}") }
-  }
-
-  def call(creds: AdminCredentials, catalog: Catalog.Document, operationId: String, opts: CallOptions = CallOptions())(using ec: ExecutionContext, env: Env): Future[Either[String, AdminResponse]] = {
-    catalog.byOperationId.get(operationId) match {
-      case None => Left(s"Unknown operationId '$operationId'. Use the 'search' tool to discover operations.").vfuture
-      case Some(op) => request(creds, op.method, op.path, opts)
-    }
-  }
+  )
 }

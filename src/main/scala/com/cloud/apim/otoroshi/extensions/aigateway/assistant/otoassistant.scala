@@ -2,11 +2,11 @@ package com.cloud.apim.otoroshi.extensions.aigateway.assistant
 
 import org.apache.pekko.stream.scaladsl.Source
 import org.apache.pekko.util.ByteString
-import com.cloud.apim.otoroshi.extensions.aigateway.assistant.tools.{AssistantTool, ToolCallContext, ToolRegistry}
+import com.cloud.apim.otoroshi.extensions.aigateway.assistant.tools.{AssistantCaller, AssistantTool, ToolCallContext, ToolRegistry}
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
 import com.cloud.apim.otoroshi.extensions.aigateway.*
 import otoroshi.env.Env
-import otoroshi.models.BackOfficeUser
+import otoroshi.models.{BackOfficeUser, TenantId}
 import otoroshi.next.extensions.*
 import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
@@ -140,6 +140,66 @@ object OtoroshiAssistant {
        |${backofficeUrls}
        |""".stripMargin
 
+  // the settings of the assistant in the danger zone
+  val dangerZonePart: String =
+    """{
+      |  title: 'Otoroshi Assistant (LLM)',
+      |  flow: [
+      |    KEY.enabled`,
+      |    KEY.provider`,
+      |    KEY.model`,
+      |    KEY.apikey`,
+      |    KEY.max_tool_calls`,
+      |    KEY.allow_api_usage`,
+      |    KEY.allow_api_write`,
+      |    KEY.allow_api_delete`,
+      |  ],
+      |  schema: {
+      |    [KEY.enabled`]: {
+      |      type: 'bool',
+      |      props: { label: 'Assistant enabled' },
+      |    },
+      |    [KEY.provider`]: {
+      |      type: 'select',
+      |      props: {
+      |        label: 'Assistant llm provider',
+      |        help: 'Required. Its model decides which tools are called: pick a provider only trusted admins can write',
+      |        valuesFrom: "/bo/api/proxy/apis/ai-gateway.extensions.cloud-apim.com/v1/providers",
+      |        transformer: (item) => ({ label: item.name, value: item.id }),
+      |      },
+      |    },
+      |    [KEY.model`]: {
+      |      type: 'string',
+      |      props: { label: 'Assistant model', placeholder: 'Default model of the provider' },
+      |    },
+      |    [KEY.apikey`]: {
+      |      type: 'select',
+      |      props: {
+      |        label: 'Assistant apikey',
+      |        help: 'Required to call the admin. api. The assistant can do what both this apikey and the user talking to it can do',
+      |        valuesFrom: "/bo/api/proxy/apis/apim.otoroshi.io/v1/apikeys",
+      |        transformer: (item) => ({ label: item.clientName, value: item.clientId }),
+      |      },
+      |    },
+      |    [KEY.max_tool_calls`]: {
+      |      type: 'number',
+      |      props: { label: 'Max. tool calls' },
+      |    },
+      |    [KEY.allow_api_usage`]: {
+      |      type: 'bool',
+      |      props: { label: 'Allow admin. api usage' },
+      |    },
+      |    [KEY.allow_api_write`]: {
+      |      type: 'bool',
+      |      props: { label: 'Allow admin. api write' },
+      |    },
+      |    [KEY.allow_api_delete`]: {
+      |      type: 'bool',
+      |      props: { label: 'Allow admin. api delete' },
+      |    },
+      |  }
+      |}""".stripMargin.replace("KEY", "`extensions.${extensionId.replace(/\\./g, '_')}.otoroshiassistant")
+
   def systemPrompt(user: Option[BackOfficeUser], currentUrl: Option[String], now: java.time.ZonedDateTime, env: Env): String = {
     val userName  = user.map(_.name).filter(_.nonEmpty).getOrElse("unknown")
     val userEmail = user.map(_.email).filter(_.nonEmpty).getOrElse("unknown")
@@ -200,12 +260,10 @@ class OtoroshiAssistant(env: Env, ext: AiExtension) {
     AssistantConfiguration.fromJson(gc.extensions.get("cloud-apim_extensions_LlmExtension").flatMap(_.select("otoroshiassistant").asOpt[JsObject]).getOrElse(Json.obj()))
   }
 
+  // only the one named in the settings: what it answers is run with the rights of whoever talks to the assistant
   def assistantProvider: Option[AiProvider] = {
     val conf = config
-    (conf.provider match {
-      case None => ext.states.allProviders().find(_.isOtoroshiAssistant)
-      case Some(id) => ext.states.provider(id)
-    }).map(_.withModel(conf.model))
+    conf.provider.flatMap(ext.states.provider).map(_.withModel(conf.model))
   }
 
   def isEnabled: Boolean = config.enabled && assistantProvider.isDefined
@@ -215,9 +273,10 @@ class OtoroshiAssistant(env: Env, ext: AiExtension) {
     given mat: Materializer = env.otoroshiMaterializer
     given ev: Env = env
     if (isEnabled) {
-      body match {
-        case None => Results.BadRequest(Json.obj("error" -> "No body")).vfuture
-        case Some(body) => body.runFold(ByteString.empty)(_ ++ _).map(_.utf8String).flatMap { bodyRaw =>
+      (body, user) match {
+        case (_, None) => Results.Unauthorized(Json.obj("error" -> "you're not logged in")).vfuture
+        case (None, _) => Results.BadRequest(Json.obj("error" -> "No body")).vfuture
+        case (Some(body), Some(user)) => body.runFold(ByteString.empty)(_ ++ _).map(_.utf8String).flatMap { bodyRaw =>
           val provider = assistantProvider.get
           provider.getChatClient() match {
             case None => Results.InternalServerError(Json.obj("error" -> "Unable to create llm client")).vfuture
@@ -229,19 +288,20 @@ class OtoroshiAssistant(env: Env, ext: AiExtension) {
               val now = java.time.ZonedDateTime.now()
               val systemMessage = InputChatMessage.fromJson(Json.obj(
                 "role" -> "system",
-                "content" -> OtoroshiAssistant.systemPrompt(user, currentUrl, now, env),
+                "content" -> OtoroshiAssistant.systemPrompt(Some(user), currentUrl, now, env),
               ))
               val withoutClientSystem = incoming.filterNot(_.role == "system")
               val initialMessages = systemMessage +: withoutClientSystem
 
               val registry = ToolRegistry.default
-              val toolCtx = ToolCallContext(env, ext, user, config)
+              val tenant = TenantId(req.headers.get("Otoroshi-Tenant").getOrElse(TenantId.default.value))
+              val toolCtx = ToolCallContext(env, ext, AssistantCaller.User(user, tenant), config)
               val baseBody = (bodyJson - "messages") ++ Json.obj(
                 "tools" -> registry.openaiJson,
                 "tool_choice" -> JsString("auto"),
               )
               if (streaming) {
-                streamingChatLoop(client, initialMessages, baseBody, registry, toolCtx, 0).map {
+                streamingChatLoop(client, initialMessages, baseBody, registry, toolCtx, user, 0).map {
                   case Left(err) => Results.InternalServerError(Json.obj("error" -> err))
                   case Right(source) => {
                     val finalSource = source
@@ -251,7 +311,7 @@ class OtoroshiAssistant(env: Env, ext: AiExtension) {
                   }
                 }
               } else {
-                chatLoop(client, initialMessages, baseBody, registry, toolCtx, 0).map {
+                chatLoop(client, initialMessages, baseBody, registry, toolCtx, user, 0).map {
                   case Left(err) => Results.InternalServerError(Json.obj("error" -> err))
                   case Right(resp) => Results.Ok(resp.openaiJson("model", env))
                 }
@@ -265,19 +325,25 @@ class OtoroshiAssistant(env: Env, ext: AiExtension) {
     }
   }
 
+  // the calls to the model are the ones of the user: a memory keeps the conversations of each user apart, the budgets and
+  // the events know who it is
+  private def attrsOf(user: BackOfficeUser): TypedMap =
+    TypedMap.empty.put(otoroshi.plugins.Keys.UserKey -> ext.studio.studioUser(user.email, user.name))
+
   private def chatLoop(
     client: ChatClient,
     messages: Seq[InputChatMessage],
     baseBody: JsObject,
     registry: ToolRegistry,
     toolCtx: ToolCallContext,
+    user: BackOfficeUser,
     iteration: Int,
   )(using ec: ExecutionContext): Future[Either[JsValue, ChatResponse]] = {
     given ev: Env = env
     if (iteration >= config.maxToolCalls) {
       Left[JsValue, ChatResponse](JsString(s"Max tool-call iterations reached (${config.maxToolCalls}).")).vfuture
     } else {
-      client.call(ChatPrompt(messages, None), TypedMap.empty, baseBody).flatMap {
+      client.call(ChatPrompt(messages, None), attrsOf(user), baseBody).flatMap {
         case Left(err) => Left[JsValue, ChatResponse](err).vfuture
         case Right(resp) =>
           val gen = resp.headGeneration
@@ -292,7 +358,7 @@ class OtoroshiAssistant(env: Env, ext: AiExtension) {
             val toolResultsF = Future.sequence(toolCalls.map(tc => runToolCall(tc, registry, toolCtx)))
             toolResultsF.flatMap { results =>
               val newMessages = (messages :+ assistantMsg) ++ results
-              chatLoop(client, newMessages, baseBody, registry, toolCtx, iteration + 1)
+              chatLoop(client, newMessages, baseBody, registry, toolCtx, user, iteration + 1)
             }
           }
       }
@@ -361,6 +427,7 @@ class OtoroshiAssistant(env: Env, ext: AiExtension) {
     baseBody: JsObject,
     registry: ToolRegistry,
     toolCtx: ToolCallContext,
+    user: BackOfficeUser,
     iteration: Int,
   )(using ec: ExecutionContext): Future[Either[JsValue, Source[AssistantStreamEvent, ?]]] = {
     given ev: Env = env
@@ -368,7 +435,7 @@ class OtoroshiAssistant(env: Env, ext: AiExtension) {
       Left[JsValue, Source[AssistantStreamEvent, ?]](JsString(s"Max tool-call iterations reached (${config.maxToolCalls}).")).vfuture
     } else {
       // println(s"[assistant.stream] iter=$iteration starting (messages=${messages.size})")
-      client.stream(ChatPrompt(messages, None), TypedMap.empty, baseBody).map {
+      client.stream(ChatPrompt(messages, None), attrsOf(user), baseBody).map {
         case Left(err) =>
           // println(s"[assistant.stream] iter=$iteration upstream LEFT: $err")
           Left[JsValue, Source[AssistantStreamEvent, ?]](err)
@@ -446,7 +513,7 @@ class OtoroshiAssistant(env: Env, ext: AiExtension) {
                   val msgs = results.map(_._1)
                   val finishedEvents: List[AssistantStreamEvent] = results.map(_._2: AssistantStreamEvent).toList
                   val newMessages = (messages :+ assistantMsg) ++ msgs
-                  streamingChatLoop(client, newMessages, baseBody, registry, toolCtx, iteration + 1).map {
+                  streamingChatLoop(client, newMessages, baseBody, registry, toolCtx, user, iteration + 1).map {
                     case Left(err) => Source.failed[AssistantStreamEvent](new RuntimeException(err.stringify))
                     case Right(nextSource) => Source(finishedEvents) ++ nextSource
                   }

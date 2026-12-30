@@ -2,10 +2,11 @@ package otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins
 
 import org.apache.pekko.stream.Materializer
 import com.cloud.apim.otoroshi.extensions.aigateway.assistant.AssistantConfiguration
-import com.cloud.apim.otoroshi.extensions.aigateway.assistant.tools.{ToolCallContext, ToolRegistry}
+import com.cloud.apim.otoroshi.extensions.aigateway.assistant.tools.{AssistantCaller, ToolCallContext, ToolRegistry}
 import com.cloud.apim.otoroshi.extensions.aigateway.mcp.McpProtocol
 import com.cloud.apim.otoroshi.extensions.aigateway.mcp.McpProtocol.ErrorCodes
 import otoroshi.env.Env
+import otoroshi.next.models.NgRoute
 import otoroshi.next.plugins.api.*
 import otoroshi.next.proxy.NgProxyEngineError
 import otoroshi.utils.TypedMap
@@ -126,7 +127,7 @@ object AssistantMcpEndpoint {
 }
 
 // the Otoroshi Assistant tools surface served over Streamable HTTP
-case class AssistantMcpBackend(config: AssistantMcpEndpointConfig) extends McpStreamableHttpBackend {
+case class AssistantMcpBackend(config: AssistantMcpEndpointConfig, route: NgRoute) extends McpStreamableHttpBackend {
 
   private val logger = AssistantMcpEndpoint.logger
 
@@ -172,7 +173,7 @@ case class AssistantMcpBackend(config: AssistantMcpEndpointConfig) extends McpSt
           Left(McpRpcError(ErrorCodes.InvalidParams, s"Unknown tool: $toolName")).vfuture
         case Some(tool) =>
           val ext = env.adminExtensions.extension[AiExtension].get
-          val toolCtx = ToolCallContext(env, ext, user = None, config = config.toAssistantConfiguration)
+          val toolCtx = ToolCallContext(env, ext, AssistantCaller.Route(route), config.toAssistantConfiguration)
           val started = System.currentTimeMillis()
           tool.call(arguments, toolCtx).map { text =>
             if (logger.isDebugEnabled) logger.debug(s"assistant-mcp tools/call ok: tool=$toolName took=${System.currentTimeMillis() - started}ms outputLen=${text.length}")
@@ -217,6 +218,6 @@ class AssistantMcpEndpoint extends NgBackendCall {
 
   override def callBackend(ctx: NgbBackendCallContext, delegates: () => Future[Either[NgProxyEngineError, BackendCallResponse]])(using env: Env, ec: ExecutionContext, mat: Materializer): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
     val config = ctx.cachedConfig(internalName)(AssistantMcpEndpointConfig.format).getOrElse(AssistantMcpEndpointConfig.default)
-    McpStreamableHttpServer.handle(ctx, AssistantMcpBackend(config))
+    McpStreamableHttpServer.handle(ctx, AssistantMcpBackend(config, ctx.route))
   }
 }

@@ -1320,61 +1320,7 @@ class AiExtension(val env: Env) extends AdminExtension {
             |          }
             |        },
             |${McpStudioBackofficeJs.dangerZonePart(env.domain)}
-            |        {
-            |          title: 'Otoroshi Assistant (LLM)',
-            |          flow: [
-            |            `extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.enabled`,
-            |            `extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.provider`,
-            |            `extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.model`,
-            |            `extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.apikey`,
-            |            `extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.max_tool_calls`,
-            |            `extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.allow_api_usage`,
-            |            `extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.allow_api_write`,
-            |            `extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.allow_api_delete`,
-            |          ],
-            |          schema: {
-            |            [`extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.enabled`]: {
-            |              type: 'bool',
-            |              props: { label: 'Assistant enabled' },
-            |            },
-            |            [`extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.provider`]: {
-            |              type: 'select',
-            |              props: {
-            |                label: 'Assistant llm provider',
-            |                valuesFrom: "/bo/api/proxy/apis/ai-gateway.extensions.cloud-apim.com/v1/providers",
-            |                transformer: (item) => ({ label: item.name, value: item.id }),
-            |              },
-            |            },
-            |            [`extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.model`]: {
-            |              type: 'string',
-            |              props: { label: 'Assistant model', placeholder: 'Default model of the provider' },
-            |            },
-            |            [`extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.apikey`]: {
-            |              type: 'select',
-            |              props: {
-            |                label: 'Assistant apikey',
-            |                valuesFrom: "/bo/api/proxy/apis/apim.otoroshi.io/v1/apikeys",
-            |                transformer: (item) => ({ label: item.clientName, value: item.clientId }),
-            |              },
-            |            },
-            |            [`extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.max_tool_calls`]: {
-            |              type: 'number',
-            |              props: { label: 'Max. tool calls' },
-            |            },
-            |            [`extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.allow_api_usage`]: {
-            |              type: 'bool',
-            |              props: { label: 'Allow admin. api usage' },
-            |            },
-            |            [`extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.allow_api_write`]: {
-            |              type: 'bool',
-            |              props: { label: 'Allow admin. api write' },
-            |            },
-            |            [`extensions.$${extensionId.replace(/\\./g, '_')}.otoroshiassistant.allow_api_delete`]: {
-            |              type: 'bool',
-            |              props: { label: 'Allow admin. api write' },
-            |            },
-            |          }
-            |        }
+            |${OtoroshiAssistant.dangerZonePart}
             |      ],
             |      categories:[{
             |        title: 'AI - LLM',
