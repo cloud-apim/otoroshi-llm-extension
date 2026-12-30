@@ -113,8 +113,23 @@ abstract class McpStudioApiCore(env: Env, ext: AiExtension) extends StudioApiBas
   protected val readPermissions: Seq[String] = Seq("workspace:read", "config:read", "activity:read", "audit:read")
   protected val writePermissions: Seq[String] = readPermissions ++ Seq("config:write", "keys:manage", "chat:use", "workspace:delete")
 
-  protected def permissionsOn(entity: JsObject)(using call: AiStudioApiRequest): Seq[String] =
-    if (Workspaces.canWrite(entity)) writePermissions else if (Workspaces.canRead(entity)) readPermissions else Seq.empty
+  // the calls sealed in the audit trail are the ones of the whole organization, not only of the workspace
+  protected val organizationPermissions: Seq[String] = Seq("audit:rows")
+
+  protected def permissionsOn(entity: JsObject)(using call: AiStudioApiRequest): Seq[String] = {
+    val own = if (Workspaces.canWrite(entity)) writePermissions else if (Workspaces.canRead(entity)) readPermissions else Seq.empty
+    if (own.nonEmpty && readsAllOf(entity.select("_loc").select("tenant").asOptString.getOrElse("default"))) own ++ organizationPermissions else own
+  }
+
+  // whether the caller reads everything of an organization, whatever the team
+  protected def readsAllOf(tenant: String)(using call: AiStudioApiRequest): Boolean = call.backOfficeUser match {
+    case Left(_)           => false
+    case Right(None)       => true
+    case Right(Some(user)) =>
+      user.rights.superAdmin || user.rights.rights.exists(r =>
+        r.tenant.matches(TenantId(tenant)) && r.tenant.canRead && r.teams.exists(t => t.wildcard && t.canRead) && r.entities.unrestricted
+      )
+  }
 
   protected def workspaceJson(entity: JsObject, servers: Seq[JsObject])(using call: AiStudioApiRequest): JsObject = {
     val wsId = entity.select("id").asString

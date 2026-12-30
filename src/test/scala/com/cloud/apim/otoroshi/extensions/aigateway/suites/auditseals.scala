@@ -254,6 +254,89 @@ class McpAuditSealsSuite extends munit.FunSuite {
     assertEquals((verify("initech") \ "intact").as[Boolean], true)
   }
 
+  test("a long period is checked by pages until its end, or goes on from where it stopped") {
+    insert((1 to 7).map(i => call(s"u$i", "umbrella", base + i * 1000L)))
+    sealAndSign(batch = 1)
+    def paged(after: Long = 0L, within: FiniteDuration = 1.minute, most: Int = 200): JsObject =
+      await(McpAuditSeals.verify(settings, pool, publicKeys.get, "umbrella", Instant.EPOCH, Instant.now().plusSeconds(3600), after = after, pageSize = 2, within = within, most = most))
+    // the same report, whatever the pages
+    val whole = paged()
+    assertEquals((whole \ "intact").as[Boolean], true, whole.toString)
+    assertEquals((whole \ "complete").as[Boolean], true)
+    assertEquals((whole \ "checked").as[Int], 7)
+    assertEquals((whole \ "rows").as[Int], 7)
+    assertEquals((whole \ "seals").as[JsArray], (verify("umbrella") \ "seals").as[JsArray])
+    // a call changed under the last seal
+    sql(s"UPDATE $calls SET tool = 'delete_everything' WHERE id = 'u7'")
+    val changed = Seq(7L -> Seq("calls were changed since they were sealed"))
+    assertEquals(issuesOf(paged()), changed)
+    // out of time after a page: never intact, and what is left is said
+    val first = paged(within = Duration.Zero)
+    assertEquals(issuesOf(first), Seq.empty)
+    assertEquals((first \ "intact").as[Boolean], false, first.toString)
+    assertEquals((first \ "complete").as[Boolean], false)
+    assertEquals((first \ "checked").as[Int], 2)
+    assertEquals((first \ "left").as[Int], 5)
+    assertEquals((first \ "next").as[Long], 2L)
+    // the rest, from there
+    val rest = paged(after = 2L)
+    assertEquals((rest \ "complete").as[Boolean], true)
+    assertEquals((rest \ "checked").as[Int], 5)
+    assertEquals(issuesOf(rest), changed)
+    // a seal missing between two pages
+    sql(s"CREATE TABLE ${settings.schema}.umbrella_backup AS SELECT * FROM $table WHERE tenant = 'umbrella'")
+    sql(s"DELETE FROM $table WHERE tenant = 'umbrella' AND seq = 3")
+    assert(issuesOf(paged()).contains(4L -> Seq("the seals 3 to 3 are missing")), paged().toString)
+    assert(issuesOf(paged(after = 2L)).contains(4L -> Seq("the seals 3 to 3 are missing")))
+    sql(s"DELETE FROM $table WHERE tenant = 'umbrella'")
+    sql(s"INSERT INTO $table SELECT * FROM ${settings.schema}.umbrella_backup")
+    // past the most it lists, only the seals with something to say, all of them counted
+    val short = paged(most = 3)
+    assertEquals((short \ "checked").as[Int], 7)
+    assertEquals((short \ "altered").as[Int], 1)
+    assertEquals((short \ "seals").as[Seq[JsObject]].map(x => (x \ "seq").as[Long]), Seq(7L))
+    sql(s"UPDATE $calls SET tool = 'get_weather' WHERE id = 'u7'")
+    assertEquals((paged() \ "intact").as[Boolean], true)
+  }
+
+  test("a proof has all the seals and the anchors of its period, or is refused") {
+    def seals(max: Int) = await(McpAuditSeals.exportSeals(settings, pool, "umbrella", McpAuditSeals.Calls, Instant.EPOCH, Instant.now().plusSeconds(3600), 0L, withRows = false, maxSeals = max))
+    assertEquals(seals(7).size, 7)
+    assertEquals(intercept[AiStudioApiError](seals(6)).status, 400)
+    await(McpAuditAnchors.makeAll(settings, pool, key, Duration.Zero))
+    def anchored(max: Int) = await(McpAuditAnchors.exportAnchors(settings, pool, "umbrella", Instant.EPOCH, Instant.now().plusSeconds(3600), maxAnchors = max))
+    assertEquals(anchored(1).size, 1)
+    assertEquals(intercept[AiStudioApiError](anchored(0)).status, 400)
+  }
+
+  test("the anchors of a long period are checked by pages too") {
+    (8 to 11).foreach { i =>
+      insert(Seq(call(s"u$i", "umbrella", base + i * 1000L)))
+      sealAndSign(batch = 1)
+      await(McpAuditAnchors.makeAll(settings, pool, key, Duration.Zero))
+    }
+    def paged(after: Long = 0L, within: FiniteDuration = 1.minute): JsObject =
+      await(McpAuditAnchors.verify(settings, pool, publicKeys.get, "umbrella", Instant.EPOCH, Instant.now().plusSeconds(3600), Seq.empty, Seq.empty, stamped = false, None, after = after, pageSize = 2, within = within))
+    val whole = paged()
+    assertEquals((whole \ "intact").as[Boolean], true, whole.toString)
+    assertEquals((whole \ "checked").as[Int], 5)
+    // the last anchor changed
+    sql(s"UPDATE $anchorsTable SET prev_hash = 'other' WHERE tenant = 'umbrella' AND seq = 5")
+    assertEquals(anchorIssues(paged()).map(_._1), Seq(5L))
+    val first = paged(within = Duration.Zero)
+    assertEquals((first \ "intact").as[Boolean], false)
+    assertEquals((first \ "complete").as[Boolean], false)
+    assertEquals((first \ "next").as[Long], 2L)
+    assertEquals((first \ "left").as[Int], 3)
+    val rest = paged(after = 2L)
+    assertEquals((rest \ "checked").as[Int], 3)
+    assertEquals(anchorIssues(rest).map(_._1), Seq(5L))
+    // these anchors are no one else's business: the next tests count the ones waiting
+    sql(s"DELETE FROM $anchorsTable WHERE tenant = 'umbrella'")
+    sql(s"DELETE FROM $table WHERE tenant = 'umbrella'")
+    sql(s"DELETE FROM $calls WHERE tenant = 'umbrella'")
+  }
+
   test("a seal made long after its rows says so") {
     insert(Seq(call("old1", "hooli", Instant.now().minusSeconds(3 * 3600).toEpochMilli)))
     sealAndSign()

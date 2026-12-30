@@ -14,6 +14,8 @@ export const PERMISSIONS = [
   'keys:manage',
   'activity:read',
   'audit:read',
+  // the calls of the whole organization, which the audit trail seals
+  'audit:rows',
   'chat:use',
   'workspace:delete',
 ];

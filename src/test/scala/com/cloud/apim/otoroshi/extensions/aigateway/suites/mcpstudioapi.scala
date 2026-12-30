@@ -184,6 +184,19 @@ class McpStudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     val readerView = expect(mcpStudioAs(reader, "GET", s"/workspaces/$mine"), 200)
     assertEquals(readerView.select("permissions").as[Seq[String]].sorted, Seq("activity:read", "audit:read", "config:read", "workspace:read"))
     expect(mcpStudioAs(reader, "PATCH", s"/workspaces/$mine", Json.obj("description" -> "read-only")), 403)
+    // the audit trail is the one of the organization: its rows are for who reads all of it (no analytics here: 412)
+    val auditor = adminApikey("mcp-studio-auditor", Json.arr(Json.obj("tenant" -> "default:r", "teams" -> Json.arr("*:r"))))
+    eventually("the key of the auditor") { mcpStudioAs(auditor, "GET", s"/workspaces/$mine").status == 200 }
+    def proof(auth: String, rows: Boolean): Int = mcpStudioAs(auth, "GET", s"/workspaces/$mine/audit/_proof?rows=$rows").status
+    Seq(reader, writer).foreach { key =>
+      assertEquals(proof(key, rows = true), 403)
+      assertEquals(proof(key, rows = false), 412)
+      assert(!expect(mcpStudioAs(key, "GET", s"/workspaces/$mine"), 200).select("permissions").as[Seq[String]].contains("audit:rows"))
+    }
+    Seq(auditor, basic).foreach { key =>
+      assertEquals(proof(key, rows = true), 412)
+      assert(expect(mcpStudioAs(key, "GET", s"/workspaces/$mine"), 200).select("permissions").as[Seq[String]].contains("audit:rows"))
+    }
     expect(mcpStudioAs(reader, "DELETE", s"/workspaces/$mine"), 403)
 
     expect(mcpStudioAs(writer, "DELETE", s"/workspaces/$mine"), 204)

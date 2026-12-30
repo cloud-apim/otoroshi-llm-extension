@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { ops, PERMISSIONS, routeOf } from '../src/mcp/core/ops.js';
 import { DEFAULT_SYSTEM_PROMPT, systemPromptOf } from '../src/mcp/lib/systemprompt.js';
+import { checkPeriod } from '../src/mcp/lib/audit.js';
 
 // the routes of the MCP Studio admin api, read from the sources of its parts (studio/mcpstudio*.scala)
 const DIR = new URL('../../../src/main/scala/com/cloud/apim/otoroshi/extensions/aigateway/studio/', import.meta.url);
@@ -47,4 +48,46 @@ test('the system prompt of the chat has the model call the tools with an app fir
   // a prompt of its own, without the variable, is left as it is
   assert.equal(systemPromptOf('Be brief.', { server, apps: ['get_forecast'], date }), 'Be brief.');
   assert.ok(DEFAULT_SYSTEM_PROMPT.includes('{apps}'));
+});
+
+test('the check of a period goes on until its end, and its parts add up to one report', async () => {
+  const part = (calls, anchors, complete, altered = 0) => ({
+    complete,
+    intact: complete && altered === 0,
+    next: { calls, payloads: 0, anchors },
+    trails: [{ trail: 'calls', complete, checked: 200, rows: 1000, altered, waiting_signature: 1, seals: altered ? [{ seq: calls, ok: false }] : [], intact: complete && altered === 0 }],
+    anchors: { complete: true, checked: 1, altered: 0, anchors: [{ seq: anchors }], issues: [], intact: true },
+  });
+  const run = async (parts) => {
+    const asked = [];
+    const seen = [];
+    const report = await checkPeriod(
+      async (after) => {
+        asked.push(after);
+        return parts[asked.length - 1];
+      },
+      (r) => {
+        seen.push(r.intact);
+      }
+    );
+    return { asked, seen, report };
+  };
+  const whole = await run([part(200, 1, false), part(400, 2, false), part(600, 3, true)]);
+  assert.deepEqual(whole.asked, [undefined, { calls: 200, payloads: 0, anchors: 1 }, { calls: 400, payloads: 0, anchors: 2 }]);
+  // never intact before its end
+  assert.deepEqual(whole.seen, [false, false, true]);
+  assert.equal(whole.report.trails[0].checked, 600);
+  assert.equal(whole.report.trails[0].rows, 3000);
+  assert.equal(whole.report.trails[0].waiting_signature, 3);
+  assert.equal(whole.report.anchors.anchors.length, 3);
+  // a seal altered in a part is altered in the whole period
+  const altered = await run([part(200, 1, false, 1), part(400, 2, true)]);
+  assert.equal(altered.report.intact, false);
+  assert.equal(altered.report.complete, true);
+  assert.equal(altered.report.trails[0].altered, 1);
+  assert.deepEqual(altered.report.trails[0].seals.map((x) => x.seq), [200]);
+  // a part that does not go further ends the check, not complete
+  const stuck = await run([part(200, 1, false), part(200, 1, false)]);
+  assert.equal(stuck.report.complete, false);
+  assert.equal(stuck.report.intact, false);
 });
