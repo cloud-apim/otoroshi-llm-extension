@@ -1,7 +1,7 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.entities
 
 import com.cloud.apim.otoroshi.extensions.aigateway.ChatClient
-import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{ChatClientDecorators, CircuitBreakerSettings, Guardrails, LoadBalancerChatClient, OtoroshiRouterChatClient}
+import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{ChatClientDecorators, CircuitBreakerSettings, Guardrails, GuardrailsStream, LoadBalancerChatClient, OtoroshiRouterChatClient}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.*
 import otoroshi.api.{GenericResourceAccessApiWithStateAndWriteValidation, Resource, ResourceVersion}
 import otoroshi.env.Env
@@ -247,6 +247,8 @@ case class AiProvider(
                        cache: CacheSettings = CacheSettings(),
                        guardrails: Guardrails = Guardrails.empty,
                        guardrailsFailOnDeny: Boolean = false,
+                       // what is done of the streamed answers the guardrails have to judge, see `GuardrailsStream`
+                       guardrailsStream: String = GuardrailsStream.Buffer,
                        context: ContextSettings = ContextSettings.empty,
                        models: ModelSettings = ModelSettings.empty,
                        memory: Option[String] = None,
@@ -564,6 +566,7 @@ object AiProvider {
       "models"            -> o.models.json,
       "guardrails"        -> o.guardrails.json,
       "guardrails_fail_on_deny" -> o.guardrailsFailOnDeny,
+      "guardrails_stream" -> o.guardrailsStream,
       "healthcheck" -> o.healthcheck.json,
     ) ++ o.pushedState.map(p => Json.obj("pushed_state" -> p.json)).getOrElse(Json.obj()) ++
       o.quotaMemory.map(q => Json.obj("quota_memory" -> q.json)).getOrElse(Json.obj()) ++ Json.obj(
@@ -593,6 +596,7 @@ object AiProvider {
         memory = (json \ "memory").asOpt[String],
         guardrails = json.select("guardrails").asOpt[JsArray].orElse(json.select("fences").asOpt[JsArray]).flatMap(seq => Guardrails.format.reads(seq).asOpt).getOrElse(Guardrails.empty),
         guardrailsFailOnDeny = json.select("guardrails_fail_on_deny").asOpt[Boolean].getOrElse(false),
+        guardrailsStream = json.select("guardrails_stream").asOpt[String].getOrElse(GuardrailsStream.Buffer),
         healthcheck = json.select("healthcheck").asOpt(using ProviderHealthcheck.format).getOrElse(ProviderHealthcheck.disabled),
         pushedState = json.select("pushed_state").asOpt[JsObject].flatMap(o => PushedStateSettings.format.reads(o).asOpt),
         quotaMemory = json.select("quota_memory").asOpt[JsObject].map(QuotaMemorySettings.read),
@@ -784,6 +788,7 @@ object AiProvider {
             _ <- PushedStateSettings.validateJson(body)
             _ <- QuotaMemorySettings.validateJson(entity, body)
             _ <- Guardrails.validateJson("guardrails", body.select("guardrails").asOpt[JsValue].orElse(body.select("fences").asOpt[JsValue]))
+            _ <- GuardrailsStream.validateJson(body.select("guardrails_stream").asOpt[JsValue])
           } yield entity) match {
             // the admin api answers with this status instead of a 500
             case Left(error) => Json.obj("error" -> error, "http_status_code" -> 400).leftf

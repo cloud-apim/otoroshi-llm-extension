@@ -92,6 +92,28 @@ one covers.
 
 *The same filters, without writing json: what is read on the call, how it is compared, and to what.*
 
+### Streamed responses
+
+A guardrail with `"after": true` judges the whole response of the model. When the caller asks for a stream, the
+`guardrails_stream` field of the provider says what to do:
+
+| `guardrails_stream` | A streamed response |
+|---------------------|---------------------|
+| `buffer` (default) | is read until its end, judged as a response without a stream, then sent as a stream: same text, tool calls, reasoning, usage and finish reason, or the text of the guardrail when it rewrites it |
+| `refuse` | is refused with an error before the model is called: the caller has to ask for a response without a stream |
+| `skip` | is sent as it comes, and no guardrail judges it. A warning is logged once for the provider |
+
+With `buffer`, nothing is sent while the model writes: the first token comes once the response is complete and judged,
+as late as a response without a stream. A `ttft_timeout` on a load balancer or on a router in front of the provider
+has to leave it that time. A denied response is the message of the guardrail, or an error with its own HTTP
+status when `guardrails_fail_on_deny` is enabled, as without a stream. The guardrails of an
+[agent](/docs/agents/ai-agent-node#guardrails) follow the `guardrails_stream` of its provider, and a denied response of an
+agent that streams is always the message of the guardrail.
+
+This only concerns the calls a guardrail with `"after": true` applies to. The responses of the other providers, of the ones
+with only `"before": true` guardrails, and the calls the [consumer filters](#apply-a-guardrail-to-some-calls-only) leave
+alone, are streamed as the model writes them.
+
 ### A guardrail that does not exist
 
 An enabled guardrail has to be one of the list below. A provider naming another one is refused when it is saved,

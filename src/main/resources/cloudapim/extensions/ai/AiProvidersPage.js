@@ -1694,6 +1694,18 @@ class AiProvidersPage extends Component {
         help: 'if enabled, then the request to the API will return an error instead of an error message in the conversation'
       }
     },
+    guardrails_stream: {
+      type: 'select',
+      props: {
+        label: 'Streamed answers',
+        help: 'what is done of a streamed answer when a guardrail applies after the call',
+        possibleValues: [
+          { label: 'Judge them once they are whole, then send them', value: 'buffer' },
+          { label: 'Refuse to stream them', value: 'refuse' },
+          { label: 'Stream them, no guardrail judges them', value: 'skip' },
+        ]
+      }
+    },
     guardrails: {
       type: 'array',
       props: {
@@ -1760,6 +1772,7 @@ class AiProvidersPage extends Component {
         (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
         '>>>Guardrails validation',
         'guardrails_fail_on_deny',
+        'guardrails_stream',
         'guardrails',
         '>>>Metadata and tags',
         'tags',
@@ -1877,6 +1890,7 @@ class AiProvidersPage extends Component {
         (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
         '>>>Guardrails validation',
         'guardrails_fail_on_deny',
+        'guardrails_stream',
         'guardrails',
         '>>>Tools',
         'options.tool_functions',
@@ -1930,6 +1944,7 @@ class AiProvidersPage extends Component {
         (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
         '>>>Guardrails validation',
         'guardrails_fail_on_deny',
+        'guardrails_stream',
         'guardrails',
         '>>>Tester',
         'tester',
@@ -1978,6 +1993,7 @@ class AiProvidersPage extends Component {
         (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
         '>>>Guardrails validation',
         'guardrails_fail_on_deny',
+        'guardrails_stream',
         'guardrails',
         '>>>Tester',
         'tester',
@@ -2033,6 +2049,7 @@ class AiProvidersPage extends Component {
         (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
         '>>>Guardrails validation',
         'guardrails_fail_on_deny',
+        'guardrails_stream',
         'guardrails',
         '>>>Tools',
         'options.tool_functions',
@@ -2095,6 +2112,7 @@ class AiProvidersPage extends Component {
         (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
         '>>>Guardrails validation',
         'guardrails_fail_on_deny',
+        'guardrails_stream',
         'guardrails',
         '>>>Tools',
         'options.tool_functions',
@@ -2157,6 +2175,7 @@ class AiProvidersPage extends Component {
         (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
         '>>>Guardrails validation',
         'guardrails_fail_on_deny',
+        'guardrails_stream',
         'guardrails',
         '>>>Tools',
         'options.tool_functions',
@@ -2218,6 +2237,7 @@ class AiProvidersPage extends Component {
         (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
         '>>>Guardrails validation',
         'guardrails_fail_on_deny',
+        'guardrails_stream',
         'guardrails',
         '>>>Tools',
         'options.tool_functions',
@@ -2277,6 +2297,7 @@ class AiProvidersPage extends Component {
         (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
         '>>>Guardrails validation',
         'guardrails_fail_on_deny',
+        'guardrails_stream',
         'guardrails',
         '>>>Tools',
         'options.tool_functions',
@@ -2386,6 +2407,7 @@ class AiProvidersPage extends Component {
         (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
         '>>>Guardrails validation',
         'guardrails_fail_on_deny',
+        'guardrails_stream',
         'guardrails',
         '>>>Tools',
         'options.tool_functions',
@@ -2446,6 +2468,7 @@ class AiProvidersPage extends Component {
         (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
         '>>>Guardrails validation',
         'guardrails_fail_on_deny',
+        'guardrails_stream',
         'guardrails',
         // Tools not supported
         '>>>Tester',
@@ -2501,6 +2524,7 @@ class AiProvidersPage extends Component {
         (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
         '>>>Guardrails validation',
         'guardrails_fail_on_deny',
+        'guardrails_stream',
         'guardrails',
         // tools not supported
         '>>>Tester',
@@ -2554,6 +2578,7 @@ class AiProvidersPage extends Component {
         (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
         '>>>Guardrails validation',
         'guardrails_fail_on_deny',
+        'guardrails_stream',
         'guardrails',
         // tools not supported
         '>>>Tester',
@@ -2617,6 +2642,7 @@ class AiProvidersPage extends Component {
       (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
       '>>>Guardrails validation',
       'guardrails_fail_on_deny',
+      'guardrails_stream',
       'guardrails',
       '>>>Tools',
       'options.tool_functions',
@@ -2678,6 +2704,7 @@ class AiProvidersPage extends Component {
       (state.cache.strategy === 'simple' || state.cache.strategy === 'semantic') ? 'cache.caller' : null,
       '>>>Guardrails validation',
       'guardrails_fail_on_deny',
+      'guardrails_stream',
       'guardrails',
       '>>>Tools',
       'options.tool_functions',

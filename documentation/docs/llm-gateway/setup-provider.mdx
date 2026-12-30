@@ -379,6 +379,7 @@ The `guardrails` array configures content validation rules that are applied befo
 |-------|------|---------|-------------|
 | `guardrails` | array | `[]` | List of guardrail items |
 | `guardrails_fail_on_deny` | boolean | `false` | When `true`, denied requests return an error. When `false`, the guardrail denial message is returned as the assistant response |
+| `guardrails_stream` | string | `"buffer"` | What to do with a streamed response that a guardrail has to judge: `"buffer"`, `"refuse"` or `"skip"`. See [streamed responses](/docs/guardrails/overview#streamed-responses) |
 
 Each guardrail item has:
 
