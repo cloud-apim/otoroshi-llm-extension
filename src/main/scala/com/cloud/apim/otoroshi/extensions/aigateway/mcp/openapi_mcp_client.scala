@@ -1,5 +1,7 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.mcp
 
+import org.apache.pekko.stream.StreamLimitReachedException
+import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.assistant.logic.Catalog
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.{McpConnector, McpSupport}
 import com.fasterxml.jackson.databind.ObjectMapper
@@ -29,23 +31,77 @@ import play.api.libs.ws.WSBodyWritables.given
  * and not reachable from here, hence this re-implementation.
  *
  * `$ref` are resolved eagerly via the catalog document, which handles the OpenAPI `#/components/schemas/...`
- * convention (langchain4j only knows `#/$defs/` and `#/definitions/`).
+ * convention (langchain4j only knows `#/$defs/` and `#/definitions/`). A schema is written in full at each place it is
+ * used, so what a tool can hold is counted (`Budget`): the objects that do not fit are left open, any value is accepted.
  */
 object OpenApiSchema {
 
-  // permissive object for unconstrained bodies / unknown schemas
-  def permissiveObject: JsonObjectSchema = JsonObjectSchema.builder().additionalProperties(java.lang.Boolean.TRUE).build()
+  // the schemas of one tool, and how deep they go
+  val maxNodes: Int = 5000
+  val maxDepth: Int = 32
+  // tried one after the other, until the schemas of the tool fit
+  private val depths: List[Int] = List(maxDepth, 8, 5, 3, 2, 1)
+  // the characters (names, descriptions, values) that weigh as much as one more schema
+  private val charsPerNode: Int = 500
 
-  def toJsonSchemaElement(schema: JsValue, doc: Catalog.Document, seen: Set[String] = Set.empty): JsonSchemaElement = {
+  // what is left to write in a tool
+  final class Budget(val maxNodes: Int = OpenApiSchema.maxNodes, val maxDepth: Int = OpenApiSchema.maxDepth) {
+    private var spent: Int = 0
+    private var shortened: Boolean = false
+    def used: Int = spent
+    def exceeded: Boolean = spent > maxNodes
+    def cut: Boolean = shortened || exceeded
+    def spend(nodes: Int, texts: Iterable[String]): Unit = {
+      val chars = texts.foldLeft(0L)((acc, text) => acc + text.length + 8L)
+      spent = math.min(Int.MaxValue / 2L, spent + nodes + chars / charsPerNode).toInt
+    }
+    // whether the children of an object at that depth can be written
+    def goesUnder(depth: Int): Boolean = {
+      if (depth >= maxDepth) shortened = true
+      depth < maxDepth
+    }
+  }
+
+  // the parameters of a tool, the schemas in them and the ones read to write them
+  case class Bounded(parameters: JsonObjectSchema, kept: Int, visited: Int, cut: Boolean)
+
+  // the deepest version of the parameters that fits
+  def bounded(max: Int = maxNodes)(make: Budget => JsonObjectSchema): Bounded = {
+    @scala.annotation.tailrec
+    def attempt(depths: List[Int], visited: Int, cut: Boolean): Bounded = {
+      val budget = new Budget(max, depths.head)
+      val parameters = make(budget)
+      val total = visited + budget.used
+      if (budget.exceeded && depths.tail.nonEmpty) attempt(depths.tail, total, cut = true)
+      else Bounded(parameters, budget.used, total, cut || budget.cut)
+    }
+    attempt(depths, 0, cut = false)
+  }
+
+  // permissive object for unconstrained bodies / unknown schemas
+  val permissiveObject: JsonObjectSchema = JsonObjectSchema.builder().additionalProperties(java.lang.Boolean.TRUE).build()
+
+  private def described(description: String): JsonObjectSchema =
+    if (description == null) permissiveObject
+    else JsonObjectSchema.builder().description(description).additionalProperties(java.lang.Boolean.TRUE).build()
+
+  private def refOf(schema: JsValue): Option[String] = schema.asOpt[JsObject].flatMap(_.value.get("$ref")).flatMap(_.asOpt[String])
+
+  def toJsonSchemaElement(schema: JsValue, doc: Catalog.Document, seen: Set[String] = Set.empty, budget: Budget = new Budget(), depth: Int = 0): JsonSchemaElement = {
+    def open: JsonSchemaElement = { budget.spend(1, Seq.empty); permissiveObject }
     schema match {
+      case _ if budget.exceeded => permissiveObject
       case obj: JsObject =>
-        obj.value.get("$ref").flatMap(_.asOpt[String]) match {
+        refOf(obj) match {
           case Some(ref) =>
-            if (seen.contains(ref)) permissiveObject
-            else doc.resolveRef(ref).map(r => toJsonSchemaElement(r, doc, seen + ref)).getOrElse(permissiveObject)
-          case None => fromObject(obj, doc, seen)
+            if (seen.contains(ref) || depth > budget.maxDepth) open
+            else doc.resolveRef(ref)
+              // a name for another name is one more level
+              .map(r => toJsonSchemaElement(r, doc, seen + ref, budget, if (refOf(r).isDefined) depth + 1 else depth))
+              .getOrElse(open)
+          case None => fromObject(obj, doc, seen, budget, depth)
         }
-      case _ => permissiveObject
+      case _ => open
     }
   }
 
@@ -60,13 +116,16 @@ object OpenApiSchema {
     case _ => JsonStringSchema.builder().build()
   }
 
-  private def fromObject(obj: JsObject, doc: Catalog.Document, seen: Set[String]): JsonSchemaElement = {
+  private def fromObject(obj: JsObject, doc: Catalog.Document, seen: Set[String], budget: Budget, depth: Int): JsonSchemaElement = {
     val description = obj.select("description").asOpt[String].orNull
+    budget.spend(1, Option(description))
 
     // enum → JsonEnumSchema (langchain4j enums are string-valued)
     obj.value.get("enum").flatMap(_.asOpt[Seq[JsValue]]) match {
       case Some(values) if values.nonEmpty =>
         val rendered = values.map { case JsString(s) => s; case other => Json.stringify(other) }
+        budget.spend(0, rendered)
+        if (budget.exceeded) return primitiveForType("string", description)
         val b = JsonEnumSchema.builder().enumValues(rendered.asJava)
         if (description != null) b.description(description)
         return b.build()
@@ -76,7 +135,11 @@ object OpenApiSchema {
     // anyOf / oneOf → JsonAnyOfSchema (langchain4j has no oneOf)
     obj.value.get("anyOf").orElse(obj.value.get("oneOf")).flatMap(_.asOpt[Seq[JsValue]]) match {
       case Some(variants) if variants.nonEmpty =>
-        val b = JsonAnyOfSchema.builder().anyOf(variants.map(v => toJsonSchemaElement(v, doc, seen)).asJava)
+        if (!budget.goesUnder(depth)) return described(description)
+        val written = variants.iterator.takeWhile(_ => !budget.exceeded).map(v => toJsonSchemaElement(v, doc, seen, budget, depth + 1)).toList
+        // a part of the variants would refuse the others
+        if (written.size < variants.size) return described(description)
+        val b = JsonAnyOfSchema.builder().anyOf(written.asJava)
         if (description != null) b.description(description)
         return b.build()
       case _ => ()
@@ -85,30 +148,29 @@ object OpenApiSchema {
     // allOf → best-effort merge of object members
     obj.value.get("allOf").flatMap(_.asOpt[Seq[JsValue]]) match {
       case Some(parts) if parts.nonEmpty =>
-        val merged = parts.foldLeft(Json.obj("type" -> "object")) { (acc, part) =>
+        val properties = scala.collection.mutable.LinkedHashMap.empty[String, JsValue]
+        val required = scala.collection.mutable.LinkedHashSet.empty[String]
+        parts.iterator.takeWhile(_ => !budget.exceeded).foreach { part =>
           val resolved: JsObject = part match {
-            case p: JsObject =>
-              p.value.get("$ref").flatMap(_.asOpt[String])
-                .flatMap(r => doc.resolveRef(r)).flatMap(_.asOpt[JsObject]).getOrElse(p)
+            case p: JsObject => refOf(p).flatMap(r => doc.resolveRef(r)).flatMap(_.asOpt[JsObject]).getOrElse(p)
             case _ => Json.obj()
           }
-          val accProps = (acc \ "properties").asOpt[JsObject].getOrElse(Json.obj())
-          val partProps = (resolved \ "properties").asOpt[JsObject].getOrElse(Json.obj())
-          val accReq = (acc \ "required").asOpt[Seq[String]].getOrElse(Seq.empty)
-          val partReq = (resolved \ "required").asOpt[Seq[String]].getOrElse(Seq.empty)
-          acc ++ Json.obj("properties" -> (accProps ++ partProps), "required" -> (accReq ++ partReq).distinct)
+          val partProps = resolved.select("properties").asOpt[JsObject].getOrElse(Json.obj())
+          budget.spend(1, partProps.keys)
+          properties ++= partProps.value
+          required ++= resolved.select("required").asOpt[Seq[String]].getOrElse(Seq.empty)
         }
-        return fromTypedObject(merged, doc, seen, description)
+        return fromTypedObject(Json.obj("type" -> "object", "properties" -> JsObject(properties), "required" -> required.toSeq), doc, seen, description, budget, depth)
       case _ => ()
     }
 
     obj.value.get("type") match {
-      case Some(JsString("object")) => fromTypedObject(obj, doc, seen, description)
-      case Some(JsString("array")) => fromArray(obj, doc, seen, description)
+      case Some(JsString("object")) => fromTypedObject(obj, doc, seen, description, budget, depth)
+      case Some(JsString("array")) => fromArray(obj, doc, seen, description, budget, depth)
       case Some(JsString(prim)) => primitiveForType(prim, description)
       case Some(arr: JsArray) =>
         // type: ["string", "null"] → anyOf of each declared type
-        val variants = arr.value.collect { case JsString(t) => primitiveForType(t, description) }.toSeq
+        val variants = arr.value.collect { case JsString(t) => t }.distinct.map(t => primitiveForType(t, description)).toSeq
         if (variants.isEmpty) permissiveObject
         else if (variants.size == 1) variants.head
         else {
@@ -118,31 +180,41 @@ object OpenApiSchema {
         }
       case _ =>
         // no explicit type: treat as object when it has properties, otherwise permissive
-        if (obj.value.contains("properties")) fromTypedObject(obj, doc, seen, description)
+        if (obj.value.contains("properties")) fromTypedObject(obj, doc, seen, description, budget, depth)
         else permissiveObject
     }
   }
 
-  private def fromTypedObject(obj: JsObject, doc: Catalog.Document, seen: Set[String], description: String): JsonObjectSchema = {
+  private def fromTypedObject(obj: JsObject, doc: Catalog.Document, seen: Set[String], description: String, budget: Budget, depth: Int): JsonObjectSchema = {
+    val properties = obj.select("properties").asOpt[JsObject].map(_.value).getOrElse(Map.empty[String, JsValue])
+    if (properties.nonEmpty && !budget.goesUnder(depth)) return described(description)
+    val required = obj.select("required").asOpt[Seq[String]].getOrElse(Seq.empty)
+    budget.spend(0, required)
     val b = JsonObjectSchema.builder()
     if (description != null) b.description(description)
-    obj.select("properties").asOpt[JsObject].map(_.value).getOrElse(Map.empty[String, JsValue]).foreach {
-      case (k, v) => b.addProperty(k, toJsonSchemaElement(v, doc, seen))
+    val written = scala.collection.mutable.Set.empty[String]
+    properties.iterator.takeWhile(_ => !budget.exceeded).foreach { case (k, v) =>
+      budget.spend(0, Seq(k))
+      b.addProperty(k, toJsonSchemaElement(v, doc, seen, budget, depth + 1))
+      written += k
     }
-    val required = obj.select("required").asOpt[Seq[String]].getOrElse(Seq.empty)
-    if (required.nonEmpty) b.required(required.asJava)
+    val whole = written.size == properties.size
+    val kept = if (whole && !budget.exceeded) required else required.filter(written.contains)
+    if (kept.nonEmpty) b.required(kept.asJava)
     obj.value.get("additionalProperties") match {
+      case _ if !whole => b.additionalProperties(java.lang.Boolean.TRUE)
       case Some(JsBoolean(bb)) => b.additionalProperties(java.lang.Boolean.valueOf(bb))
       case _ => ()
     }
     b.build()
   }
 
-  private def fromArray(obj: JsObject, doc: Catalog.Document, seen: Set[String], description: String): JsonArraySchema = {
+  private def fromArray(obj: JsObject, doc: Catalog.Document, seen: Set[String], description: String, budget: Budget, depth: Int): JsonArraySchema = {
     val b = JsonArraySchema.builder()
     if (description != null) b.description(description)
     obj.value.get("items") match {
-      case Some(items) => b.items(toJsonSchemaElement(items, doc, seen))
+      case Some(_) if !budget.goesUnder(depth) => b.items(permissiveObject)
+      case Some(items) => b.items(toJsonSchemaElement(items, doc, seen, budget, depth + 1))
       case None => b.items(JsonStringSchema.builder().build())
     }
     b.build()
@@ -151,8 +223,38 @@ object OpenApiSchema {
 
 object OpenApiMcpClient {
 
-  // connectorId -> (timestamp, fingerprint, parsed document)
-  private val specCache: TrieMap[String, (Long, String, Catalog.Document)] = new TrieMap()
+  // the size of a document, in bytes when it is fetched
+  val maxSpecSize: Int = 10 * 1024 * 1024
+
+  // the schemas in the tools of one document, all together, and the ones read to write them
+  val maxNodesPerDocument: Int = 200000
+  private val maxVisitedPerDocument: Int = 5000000
+
+  // Past what a document can have, a tool only has the top of its schemas, then none of them
+  private def maxNodesOfTool(kept: Long, visited: Long): Int = {
+    val used = math.max(kept.toDouble / maxNodesPerDocument, visited.toDouble / maxVisitedPerDocument)
+    if (used < 1.0) OpenApiSchema.maxNodes else if (used < 1.5) 50 else 0
+  }
+
+  // which operations of a document are tools
+  private type Filters = (Seq[String], Seq[String], Seq[String], Seq[String])
+
+  // a parsed document, with the tools made from it
+  private final class LoadedSpec(val at: Long, val fingerprint: String, val doc: Catalog.Document) {
+    private var tools: Option[(Filters, ju.List[ToolSpecification])] = None
+    def toolsFor(filters: Filters)(make: => ju.List[ToolSpecification]): ju.List[ToolSpecification] = synchronized {
+      tools match {
+        case Some((f, made)) if f == filters => made
+        case _ =>
+          val made = make
+          tools = Some((filters, made))
+          made
+      }
+    }
+  }
+
+  // connectorId -> its document
+  private val specCache: TrieMap[String, LoadedSpec] = new TrieMap()
 
   private lazy val yamlMapper: ObjectMapper = new ObjectMapper(new YAMLFactory())
 
@@ -252,16 +354,8 @@ class OpenApiMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) 
       if (opts.exposeAsMeta) {
         OpenApiMcpClient.metaToolSpecs.asJava
       } else {
-        val doc = loadDocument()
-        val ops = filteredOperations(doc)
-        val nameMap = toolNameMap(ops)
-        ops.map { op =>
-          ToolSpecification.builder()
-            .name(nameMap(op.operationId))
-            .description(buildToolDescription(op))
-            .parameters(buildToolParameters(op, doc))
-            .build()
-        }.asJava
+        val spec = loadSpec()
+        spec.toolsFor((opts.includeOperationIds, opts.excludeOperationIds, opts.includeTags, opts.excludeTags))(buildTools(spec.doc))
       }
     } catch {
       case t: Throwable =>
@@ -293,26 +387,42 @@ class OpenApiMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) 
 
   // ---------- spec loading & caching ----------
 
-  private def loadDocument(): Catalog.Document = {
+  private def loadDocument(): Catalog.Document = loadSpec().doc
+
+  private def loadSpec(): OpenApiMcpClient.LoadedSpec = {
     val now = System.currentTimeMillis()
-    val fingerprint = (opts.specUrl.getOrElse("") + "|" + opts.spec.map(Json.stringify).getOrElse("")).sha256
+    val inline = opts.spec.map(Json.stringify).getOrElse("")
+    val fingerprint = (opts.specUrl.getOrElse("") + "|" + inline).sha256
     OpenApiMcpClient.specCache.get(connector.id) match {
-      case Some((t, fp, doc)) if fp == fingerprint && (opts.spec.isDefined || (now - t) < opts.cacheTtl.toMillis) => doc
+      case Some(spec) if spec.fingerprint == fingerprint && (opts.spec.isDefined || (now - spec.at) < opts.cacheTtl.toMillis) => spec
       case _ =>
         val specJson: JsObject = opts.spec match {
+          case Some(_) if inline.length > OpenApiMcpClient.maxSpecSize => throw tooLarge
           case Some(js) => toSpecObject(js)
           case None => opts.specUrl match {
             case Some(url) =>
-              val resp = Await.result(env.Ws.url(url).withFollowRedirects(true).withRequestTimeout(opts.timeout).get(), opts.timeout)
-              parseSpecText(resp.body, resp.contentType, url)
+              val (text, contentType) = Await.result(fetchSpec(url), opts.timeout)
+              parseSpecText(text, contentType, url)
             case None => throw new RuntimeException("openapi connector requires either an inline 'spec' or a 'spec_url'")
           }
         }
-        val doc = Catalog.parse(specJson, dropBulk = false)
-        OpenApiMcpClient.specCache.put(connector.id, (now, fingerprint, doc))
-        doc
+        val spec = new OpenApiMcpClient.LoadedSpec(now, fingerprint, Catalog.parse(specJson, dropBulk = false))
+        OpenApiMcpClient.specCache.put(connector.id, spec)
+        spec
     }
   }
+
+  private def tooLarge = new RuntimeException(s"the OpenAPI spec is larger than ${OpenApiMcpClient.maxSpecSize / (1024 * 1024)} MB")
+
+  // not read further than the size of a document
+  private def fetchSpec(url: String): Future[(String, String)] =
+    env.Ws.url(url).withFollowRedirects(true).withRequestTimeout(opts.timeout).withMethod("GET").stream().flatMap { resp =>
+      resp.bodyAsSource
+        .limitWeighted(OpenApiMcpClient.maxSpecSize.toLong)(_.size.toLong)
+        .runFold(ByteString.empty)(_ ++ _)(using env.otoroshiMaterializer)
+        .map(bytes => (bytes.utf8String, resp.contentType))
+        .recoverWith { case _: StreamLimitReachedException => Future.failed(tooLarge) }
+    }
 
   private def toSpecObject(js: JsValue): JsObject = js match {
     case o: JsObject => o
@@ -367,24 +477,56 @@ class OpenApiMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) 
     sb.toString()
   }
 
-  private def buildToolParameters(op: Catalog.Operation, doc: Catalog.Document): JsonObjectSchema = {
+  private def buildTools(doc: Catalog.Document): ju.List[ToolSpecification] = {
+    val ops = filteredOperations(doc)
+    val nameMap = toolNameMap(ops)
+    var kept = 0L
+    var visited = 0L
+    val cut = scala.collection.mutable.ListBuffer.empty[String]
+    val tools = ops.map { op =>
+      val name = nameMap(op.operationId)
+      val bounded = buildToolParameters(op, doc, OpenApiMcpClient.maxNodesOfTool(kept, visited))
+      kept += bounded.kept
+      visited += bounded.visited
+      if (bounded.cut) cut += name
+      ToolSpecification.builder()
+        .name(name)
+        .description(buildToolDescription(op))
+        .parameters(bounded.parameters)
+        .build()
+    }
+    if (cut.nonEmpty) {
+      AiExtension.logger.warn(s"the schemas of ${cut.size} of the ${tools.size} tools of the mcp connector '${connector.name}' (${connector.id}) are too large to be complete, " +
+        s"what is below accepts any value: ${cut.take(5).mkString(", ")}${if (cut.size > 5) ", ..." else ""}. With 'expose_as_meta', the schemas are only written for one operation at a time")
+    }
+    tools.asJava
+  }
+
+  private def buildToolParameters(op: Catalog.Operation, doc: Catalog.Document, max: Int = OpenApiSchema.maxNodes): OpenApiSchema.Bounded =
+    OpenApiSchema.bounded(max)(budget => writeToolParameters(op, doc, budget))
+
+  private def writeToolParameters(op: Catalog.Operation, doc: Catalog.Document, budget: OpenApiSchema.Budget): JsonObjectSchema = {
     val b = JsonObjectSchema.builder()
     val required = scala.collection.mutable.ListBuffer.empty[String]
-    op.parameters.filter(p => Set("path", "query", "header").contains(p.in.toLowerCase)).foreach { p =>
+    val parameters = op.parameters.filter(p => Set("path", "query", "header").contains(p.in.toLowerCase))
+    // the ones that do not fit are still accepted
+    val kept = parameters.iterator.takeWhile(_ => !budget.exceeded).map { p => budget.spend(0, Seq(p.name)); p }
+    kept.foreach { p =>
       val schemaJson: JsValue = p.schema match {
         case Some(o: JsObject) if !o.value.contains("description") && p.description.exists(_.nonEmpty) => o ++ Json.obj("description" -> p.description.get)
         case Some(other) => other
         case None => Json.obj("type" -> "string") ++ p.description.filter(_.nonEmpty).map(d => Json.obj("description" -> d)).getOrElse(Json.obj())
       }
-      b.addProperty(p.name, OpenApiSchema.toJsonSchemaElement(schemaJson, doc))
+      b.addProperty(p.name, OpenApiSchema.toJsonSchemaElement(schemaJson, doc, budget = budget))
       if (p.required || p.in.equalsIgnoreCase("path")) required += p.name
     }
     op.requestBody.foreach { rb =>
-      val el = rb.schema.map(s => OpenApiSchema.toJsonSchemaElement(s, doc)).getOrElse(OpenApiSchema.permissiveObject)
+      val el = rb.schema.map(s => OpenApiSchema.toJsonSchemaElement(s, doc, budget = budget)).getOrElse(OpenApiSchema.permissiveObject)
       b.addProperty("body", el)
       if (rb.required) required += "body"
     }
     if (required.nonEmpty) b.required(required.distinct.asJava)
+    if (budget.exceeded) b.additionalProperties(java.lang.Boolean.TRUE)
     b.build()
   }
 
@@ -433,7 +575,7 @@ class OpenApiMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) 
               "method" -> op.method.toUpperCase,
               "path" -> op.path,
               "description" -> op.summary.orElse(op.description),
-              "parameters" -> McpSupport.schemaToJson(params),
+              "parameters" -> McpSupport.schemaToJson(params.parameters),
             )
             Future.successful((false, Json.stringify(obj)))
         }

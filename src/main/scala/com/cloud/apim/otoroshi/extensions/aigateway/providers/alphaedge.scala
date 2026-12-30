@@ -104,6 +104,10 @@ class AlphaEdgeAudioModelClient(val api: AlphaEdgeApi, val sttOptions: AlphaEdge
 
   override def speechToText(opts: AudioModelClientSpeechToTextInputOptions, rawBody: JsObject, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, AudioTranscriptionResponse]] = {
     val model = opts.model.orElse(sttOptions.model).getOrElse(AlphaEdgeApi.defaultAudioModel)
+    val segment = UrlNames.segment("model", model) match {
+      case Left(err) => return err.leftf
+      case Right(value) => value
+    }
     val diarization = rawBody.select("enable_diarization").asOptBoolean.orElse(sttOptions.enableDiarization)
     val postcorrect = rawBody.select("enable_postcorrect").asOptBoolean.orElse(sttOptions.enablePostcorrect)
     val parts = List(
@@ -124,7 +128,7 @@ class AlphaEdgeAudioModelClient(val api: AlphaEdgeApi, val sttOptions: AlphaEdge
       )
     }
     val form = Multipart.FormData(parts*)
-    api.rawCallForm("POST", s"/models/${model}/transcript", form).map { response =>
+    api.rawCallForm("POST", s"/models/${segment}/transcript", form).map { response =>
       if (response.status == 200) {
         AudioTranscriptionResponse(response.json.select("text").asString, AudioTranscriptionResponseMetadata.empty).right
       } else {
@@ -188,6 +192,10 @@ class AlphaEdgeChatClient(api: AlphaEdgeApi, options: AlphaEdgeChatClientOptions
   override def call(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     val obody = originalBody.asObject
     val finalModel = computeModel(originalBody).getOrElse(options.model)
+    val segment = UrlNames.segment("model", finalModel) match {
+      case Left(err) => return err.leftf
+      case Right(value) => value
+    }
     val pdfPassword = (if (options.allowConfigOverride) obody.select("pdf_password").asOptString else None).orElse(options.pdfPassword)
     val startTime = System.currentTimeMillis()
     resolveOcrFile(prompt).flatMap {
@@ -204,7 +212,7 @@ class AlphaEdgeChatClient(api: AlphaEdgeApi, options: AlphaEdgeChatClientOptions
           case (list, pwd) => list :+ Multipart.FormData.BodyPart("pdf_password", HttpEntity(pwd.byteString))
         }
         val form = Multipart.FormData(parts*)
-        api.rawCallForm("POST", s"/models/${finalModel}/ocr", form).map { resp =>
+        api.rawCallForm("POST", s"/models/${segment}/ocr", form).map { resp =>
           if (resp.status == 200) {
             val body = resp.json
             val text = body.select("text").asString
@@ -281,6 +289,10 @@ class AlphaEdgeOcrModelClient(val api: AlphaEdgeApi, val options: AlphaEdgeOcrMo
 
   override def ocr(opts: OcrModelClientInputOptions, rawBody: JsObject, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, OcrModelClientResponse]] = {
     val model = opts.model.getOrElse(options.model)
+    val segment = UrlNames.segment("model", model) match {
+      case Left(err) => return err.leftf
+      case Right(value) => value
+    }
     val pdfPassword = rawBody.select("pdf_password").asOptString.orElse(options.pdfPassword)
     resolveBytes(opts).flatMap {
       case None => Left(Json.obj("error" -> "bad_request", "error_details" -> "a document (image or pdf) is required")).vfuture
@@ -292,7 +304,7 @@ class AlphaEdgeOcrModelClient(val api: AlphaEdgeApi, val options: AlphaEdgeOcrMo
           case (list, pwd) => list :+ Multipart.FormData.BodyPart("pdf_password", HttpEntity(pwd.byteString))
         }
         val form = Multipart.FormData(parts*)
-        api.rawCallForm("POST", s"/models/${model}/ocr", form).map { resp =>
+        api.rawCallForm("POST", s"/models/${segment}/ocr", form).map { resp =>
           if (resp.status == 200) {
             val text = resp.json.select("text").asString
             OcrModelClientResponse(model, text, Seq(OcrModelClientResultPage(0, text)), OcrModelClientResultUsage(1, None)).right

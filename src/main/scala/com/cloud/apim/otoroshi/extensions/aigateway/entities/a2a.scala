@@ -131,6 +131,7 @@ case class A2AServer(
   agentCard: A2AServerCard = A2AServerCard(),
   backend: A2AServerBackend = A2AServerBackend(),
   tenant: Option[String] = None,   // multi-tenant: declared on the generated AgentInterface
+  pushAllowedHosts: Seq[String] = Seq.empty, // the hosts of the push notifications that can be private, or in http
 ) extends EntityLocationSupport {
   override def internalId: String = id
   override def theName: String = name
@@ -167,6 +168,7 @@ object A2AServer {
       "agent_card" -> o.agentCard.json,
       "backend" -> o.backend.json,
       "tenant" -> o.tenant,
+      "push_allowed_hosts" -> o.pushAllowedHosts,
     )
     override def reads(json: JsValue): JsResult[A2AServer] = Try {
       A2AServer(
@@ -180,6 +182,7 @@ object A2AServer {
         agentCard = json.select("agent_card").asOpt[JsValue].map(A2AServerCard.from).getOrElse(A2AServerCard()),
         backend = json.select("backend").asOpt[JsValue].map(A2AServerBackend.from).getOrElse(A2AServerBackend()),
         tenant = json.select("tenant").asOpt[String],
+        pushAllowedHosts = json.select("push_allowed_hosts").asOpt[Seq[String]].getOrElse(Seq.empty),
       )
     } match {
       case Failure(ex)    => JsError(ex.getMessage)

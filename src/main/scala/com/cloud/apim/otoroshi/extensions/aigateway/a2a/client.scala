@@ -166,16 +166,6 @@ object A2AClient {
       .getOrElse(Json.stringify(result))
   }
 
-  // fire-and-forget push notification webhook (Phase 4). Payload is a StreamResponse object ({ "task": … }).
-  def push(config: A2APushConfig, payload: JsValue, timeout: FiniteDuration = 10.seconds)(using env: Env, ec: ExecutionContext): Future[Unit] = {
-    val authHeader = config.authentication.flatMap(_.header).toSeq
-    val tokenHeader = config.token.map(t => "X-A2A-Notification-Token" -> t).toSeq
-    val hdrs = Seq("Content-Type" -> A2A.mediaType) ++ authHeader ++ tokenHeader
-    env.MtlsWs.url(config.url, NgTlsConfig().legacy).withMethod("POST")
-      .withHttpHeaders(hdrs*).withRequestTimeout(timeout).withBody(Json.stringify(payload)).execute()
-      .map(_ => ()).recover { case _ => () }
-  }
-
   private def legacyMessageJson(message: A2AMessage): JsValue = Json.obj(
     "messageId" -> message.messageId,
     "role" -> (if (message.role == A2ARole.User) "user" else "agent"),

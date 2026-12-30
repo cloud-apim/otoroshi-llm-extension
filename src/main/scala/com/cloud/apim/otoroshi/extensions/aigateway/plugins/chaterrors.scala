@@ -1,6 +1,7 @@
 package otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins
 
 import com.cloud.apim.otoroshi.extensions.aigateway.ChatErrors
+import com.cloud.apim.otoroshi.extensions.aigateway.providers.UrlNames
 import otoroshi.next.proxy.NgProxyEngineError
 import otoroshi.utils.syntax.implicits.*
 import play.api.libs.json.{JsString, JsValue, Json}
@@ -49,10 +50,11 @@ object ChatErrorResults {
 
 /**
  * The answer of the plugins of the other models (embeddings, images, audio...) to a call that failed: a 500 with the
- * error in it, but for a call refused by a rate limit of the route, a 429 its caller knows how to wait for.
+ * error in it, but for a call refused by a rate limit of the route, a 429 its caller knows how to wait for, and for a
+ * name that can not be the one of a model or of a voice, a 400.
  */
 object ModelErrorResults {
   def of(err: JsValue): NgProxyEngineError =
-    if (LlmTokensRateLimits.isRefusal(err)) ChatErrorResults.openai(err)
+    if (LlmTokensRateLimits.isRefusal(err) || UrlNames.isRefusal(err)) ChatErrorResults.openai(err)
     else NgProxyEngineError.NgResultProxyEngineError(Results.InternalServerError(Json.obj("error" -> "internal_error", "error_details" -> err)))
 }

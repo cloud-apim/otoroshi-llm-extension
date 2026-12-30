@@ -234,8 +234,12 @@ class CloudflareDecisionModelClient(
       // Workers AI does not fetch a picture
       case Some(_) if DecisionImages.hasLinks(rawBody) => SystemOneResponses.noLinks("Cloudflare").leftf
       case Some(model) =>
-        val body = (rawBody - "provider") ++ Json.obj("model" -> model.split("/").last)
-        api.call(s"${baseUrl}/accounts/${accountId}/ai/run/${model}", body).map(resp => SystemOneResponses.read("Cloudflare", resp, model, env))
+        UrlNames.path("model", model) match {
+          case Left(err) => DecisionErrors.gateway(400, "invalid_request_error", UrlNames.messageOf(err)).leftf
+          case Right(path) =>
+            val body = (rawBody - "provider") ++ Json.obj("model" -> model.split("/").last)
+            api.call(s"${baseUrl}/accounts/${accountId}/ai/run/${path}", body).map(resp => SystemOneResponses.read("Cloudflare", resp, model, env))
+        }
     }
   }
 }

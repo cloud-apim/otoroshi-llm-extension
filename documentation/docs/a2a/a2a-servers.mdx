@@ -171,6 +171,17 @@ Pass a `contextId` on your messages and Otoroshi keeps the related exchanges tog
 
 When push notifications are enabled on the Agent Card, a client can hand you a webhook — either inline on a message, or via the push-config methods — and Otoroshi delivers the task result to that URL with the authentication you specified. Perfect for long-running, fire-and-forget interactions.
 
+The client chooses the URL, so Otoroshi is picky about it: it has to be in `https`, on a host with a public address, and redirects are not followed. To notify servers of your own network, or in plain `http`, name their hosts on the A2A Server (`*` is accepted):
+
+```js
+{
+  "id": "a2a-server_math",
+  "push_allowed_hosts": ["hooks.example.internal", "*.jobs.example.internal"]
+}
+```
+
+A URL that is neither in `https` nor on one of those hosts is refused with an `Invalid params` error (`-32602`). A host that has no public address when the notification is sent is not notified, and the reason is in the logs.
+
 ## Security is the route's job 🔐
 
 You don't bolt security onto A2A — you inherit it. Protect the route with anything Otoroshi offers:
