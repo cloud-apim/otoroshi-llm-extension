@@ -1,11 +1,12 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.guardrails
 
-import ai.djl.huggingface.tokenizers.HuggingFaceTokenizer
+import ai.djl.huggingface.tokenizers.{Encoding, HuggingFaceTokenizer}
 import ai.djl.huggingface.tokenizers.jni.CharSpan
 import ai.onnxruntime.{OnnxTensor, OrtEnvironment, OrtSession}
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{Guardrail, GuardrailResult}
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
 import com.cloud.apim.otoroshi.extensions.aigateway.{ChatClient, ChatMessage, InputChatMessage, OutputChatMessage}
+import io.netty.util.NetUtil
 import otoroshi.env.Env
 import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
@@ -71,7 +72,7 @@ class RampartEngine(onnxModelBytes: Array[Byte], tokenizerJsonPath: java.nio.fil
     else {
       val det = deterministicDetect(text).filter(s => enabled.contains(s.entity))
       val mdl = modelDetect(text, minScore, enabled)
-      resolveOverlaps(det.map(s => (s, 2)) ++ mdl.map(s => (s, 1)))
+      RampartEngine.resolveOverlaps(text, det, mdl)
     }
   }
 
@@ -80,7 +81,7 @@ class RampartEngine(onnxModelBytes: Array[Byte], tokenizerJsonPath: java.nio.fil
     * event is not affordable. */
   def detectDeterministic(text: String, enabled: Set[String]): Seq[PiiSpan] = {
     if (text == null || text.isEmpty) Seq.empty
-    else resolveOverlaps(deterministicDetect(text).filter(s => enabled.contains(s.entity)).map(s => (s, 2)))
+    else RampartEngine.resolveOverlaps(text, deterministicDetect(text).filter(s => enabled.contains(s.entity)), Seq.empty)
   }
 
   private def deterministicDetect(text: String): Seq[PiiSpan] = {
@@ -89,29 +90,41 @@ class RampartEngine(onnxModelBytes: Array[Byte], tokenizerJsonPath: java.nio.fil
       val m = rx.matcher(text)
       while (m.find()) out += PiiSpan(entity, m.start(), m.end(), 1f)
     }
-    val m = RampartEngine.ccCandidate.matcher(text)
-    while (m.find()) {
-      if (RampartEngine.luhnValid(m.group())) out += PiiSpan("CREDIT_CARD", m.start(), m.end(), 1f)
-    }
+    RampartEngine.ipv6Addresses(text).foreach { case (start, end) => out += PiiSpan("IP_ADDRESS", start, end, 1f) }
+    RampartEngine.cardNumbers(text).foreach { case (start, end) => out += PiiSpan("CREDIT_CARD", start, end, 1f) }
     out.toList
   }
 
   private def modelDetect(text: String, minScore: Float, enabled: Set[String]): Seq[PiiSpan] = {
-    RampartEngine.chunk(text, RampartEngine.MaxChars).flatMap { case (offset, chunkText) =>
+    RampartEngine.chunk(text, RampartEngine.MaxChars, RampartEngine.OverlapChars).flatMap { case (offset, chunkText) =>
       detectChunk(chunkText, minScore, enabled).map(s => s.copy(start = s.start + offset, end = s.end + offset))
     }
   }
 
+  // a chunk that holds more tokens than the model reads (json, tables, punctuation: up to one token per character) is
+  // read in smaller ones
   private def detectChunk(text: String, minScore: Float, enabled: Set[String]): Seq[PiiSpan] = {
     val enc = tokenizer.encode(text)
-    var ids = enc.getIds
-    var mask = enc.getAttentionMask
-    var types = enc.getTypeIds
-    val spans = enc.getCharTokenSpans
-    var seq = ids.length
-    if (seq > 512) { // safety net: chunking keeps us well under 512, but never feed the model more than it supports
-      ids = ids.take(512); mask = mask.take(512); types = types.take(512); seq = 512
+    // the tokenizer cuts what it gives at its own limit: a full encoding may be one that was cut
+    if (enc.getIds.length >= RampartEngine.MaxTokens && text.length > RampartEngine.MinChunkChars) {
+      val overlap = math.min(RampartEngine.OverlapChars, text.length / 8)
+      RampartEngine.chunk(text, text.length / 2 + overlap, overlap).flatMap { case (offset, part) =>
+        detectChunk(part, minScore, enabled).map(s => s.copy(start = s.start + offset, end = s.end + offset))
+      }
+    } else {
+      // the tokenizer counts characters, a java string counts an emoji as two
+      val size = text.codePointCount(0, text.length)
+      def charOffset(offset: Int): Int = if (size == text.length) offset else text.offsetByCodePoints(0, math.min(offset, size))
+      detectTokens(enc, minScore, enabled).map(s => s.copy(start = charOffset(s.start), end = charOffset(s.end)))
     }
+  }
+
+  private def detectTokens(enc: Encoding, minScore: Float, enabled: Set[String]): Seq[PiiSpan] = {
+    val ids = enc.getIds.take(RampartEngine.MaxTokens)
+    val mask = enc.getAttentionMask.take(RampartEngine.MaxTokens)
+    val types = enc.getTypeIds.take(RampartEngine.MaxTokens)
+    val spans = enc.getCharTokenSpans
+    val seq = ids.length
     val shape = Array(1L, seq.toLong)
     val inputs = new java.util.HashMap[String, OnnxTensor]()
     val t1 = OnnxTensor.createTensor(ortEnv, LongBuffer.wrap(ids), shape)
@@ -167,17 +180,6 @@ class RampartEngine(onnxModelBytes: Array[Byte], tokenizerJsonPath: java.nio.fil
     out.toList
   }
 
-  // keeps non-overlapping spans, preferring higher priority (deterministic > model), then longer, then earlier
-  private def resolveOverlaps(spans: Seq[(PiiSpan, Int)]): Seq[PiiSpan] = {
-    val sorted = spans.sortBy { case (s, prio) => (s.start, -prio, -(s.end - s.start)) }
-    val kept = mutable.ListBuffer.empty[PiiSpan]
-    var lastEnd = -1
-    sorted.foreach { case (s, _) =>
-      if (s.start >= lastEnd && s.start < s.end) { kept += s; lastEnd = s.end }
-    }
-    kept.toList
-  }
-
   // ---- redaction -----------------------------------------------------------
 
   // rewrites `text`, replacing each detected span with its stable placeholder (left-to-right, reading offsets
@@ -203,7 +205,10 @@ class RampartEngine(onnxModelBytes: Array[Byte], tokenizerJsonPath: java.nio.fil
 
 object RampartEngine {
 
-  val MaxChars: Int = 800 // ~< 512 tokens for Latin scripts, with a per-chunk safety truncation in detectChunk
+  val MaxTokens: Int = 512   // what the model reads at once
+  val MaxChars: Int = 800    // ~< 512 tokens for Latin scripts, detectChunk cuts the denser ones again
+  val OverlapChars: Int = 64 // two chunks share their limit, so that a value is seen whole by one of them
+  private val MinChunkChars: Int = 32
 
   // deterministic, high-precision recognizers for structured identifiers the model does not label by itself
   private val simplePatterns: Seq[(String, Pattern)] = Seq(
@@ -213,6 +218,142 @@ object RampartEngine {
     "SSN" -> Pattern.compile("""\b\d{3}-\d{2}-\d{4}\b""")
   )
   private val ccCandidate: Pattern = Pattern.compile("""\b(?:\d[ -]?){13,19}\b""")
+  private val ipv6Candidate: Pattern = Pattern.compile("""[0-9A-Fa-f:.]{3,}""")
+
+  // the lengths of the numbers of the card networks, by prefix
+  private def knownCard(digits: String): Boolean = {
+    def prefix(size: Int): Int = digits.take(size).toInt
+    val (two, three, four) = (prefix(2), prefix(3), prefix(4))
+    val size = digits.length
+    if (digits.charAt(0) == '4') size == 13 || size == 16 || size == 19                                     // Visa
+    else if ((two >= 51 && two <= 55) || (four >= 2221 && four <= 2720)) size == 16                         // Mastercard
+    else if (two == 34 || two == 37) size == 15                                                             // American Express
+    else if (two == 36 || two == 38 || two == 39 || (three >= 300 && three <= 305)) size >= 14              // Diners Club
+    else if (two == 35 || two == 60 || two == 62 || two == 64 || two == 65 || two == 81 || two == 82) size >= 16 // JCB, Discover, UnionPay, RuPay
+    else if (two == 50 || (two >= 56 && two <= 69)) size >= 13                                              // Maestro
+    else false
+  }
+
+  /** The card numbers of a text, as (start, end). A number is written in one piece or in groups separated by a space or a
+    * dash, and other numbers (an expiry date, a security code, an amount) can be written the same way next to it: when
+    * the whole run of digits is not a card number, the ones that begin and end with a group of the run are looked for. */
+  def cardNumbers(text: String): Seq[(Int, Int)] = {
+    val out = mutable.ListBuffer.empty[(Int, Int)]
+    val m = ccCandidate.matcher(text)
+    while (m.find()) {
+      if (luhnValid(m.group())) out += ((m.start(), text.lastIndexWhere(isDigit, m.end() - 1) + 1))
+    }
+    digitRuns(text).foreach { groups =>
+      var first = 0
+      while (first < groups.size) {
+        var last = first
+        var size = groups(first)._2 - groups(first)._1
+        val ends = mutable.ListBuffer.empty[Int]
+        // only the last group of a card number can be a short one
+        var more = size >= 4
+        while (more) {
+          if (size >= 13 && size <= 19) ends += last
+          more = last + 1 < groups.size && size < 19 && groups(last)._2 - groups(last)._1 >= 4
+          if (more) { last += 1; size += groups(last)._2 - groups(last)._1 }
+        }
+        ends.reverseIterator.find { end =>
+          val digits = text.substring(groups(first)._1, groups(end)._2).filter(isDigit)
+          luhnValid(digits) && knownCard(digits)
+        } match {
+          case Some(end) => out += ((groups(first)._1, groups(end)._2)); first = end + 1
+          case None      => first += 1
+        }
+      }
+    }
+    out.toList
+  }
+
+  // the runs of digits of a text, each one as the (start, end) of its groups, separated by one space or one dash
+  private def digitRuns(text: String): Seq[IndexedSeq[(Int, Int)]] = {
+    val runs = mutable.ListBuffer.empty[IndexedSeq[(Int, Int)]]
+    var run = Vector.empty[(Int, Int)]
+    def close(): Unit = { if (run.nonEmpty) runs += run; run = Vector.empty }
+    var i = 0
+    while (i < text.length) {
+      if (isDigit(text.charAt(i))) {
+        val start = i
+        while (i < text.length && isDigit(text.charAt(i))) i += 1
+        // digits stuck to letters are a part of an identifier
+        val stuck = (start > 0 && isWord(text.charAt(start - 1))) || (i < text.length && isWord(text.charAt(i)))
+        if (stuck) close()
+        else {
+          val follows = run.nonEmpty && run.last._2 == start - 1 && (text.charAt(start - 1) == ' ' || text.charAt(start - 1) == '-')
+          if (!follows) close()
+          run = run :+ ((start, i))
+        }
+      } else i += 1
+    }
+    close()
+    runs.toList
+  }
+
+  private def isDigit(c: Char): Boolean = c >= '0' && c <= '9'
+  private def isWord(c: Char): Boolean = c == '_' || Character.isLetterOrDigit(c)
+
+  /** The IPv6 addresses of a text, as (start, end): everything made of hexadecimal digits and colons that reads as one. */
+  def ipv6Addresses(text: String): Seq[(Int, Int)] = {
+    val out = mutable.ListBuffer.empty[(Int, Int)]
+    val m = ipv6Candidate.matcher(text)
+    while (m.find()) {
+      var start = m.start()
+      var end = m.end()
+      // the punctuation around the address: `ip:2001:db8::1`, `... is 2001:db8::1.`, `2001:db8::1: down`
+      while (start < end && (text.charAt(start) == '.' || (text.charAt(start) == ':' && !text.startsWith("::", start)))) start += 1
+      while (end > start && (text.charAt(end - 1) == '.' || (text.charAt(end - 1) == ':' && !text.startsWith("::", end - 2)))) end -= 1
+      val alone = (start == 0 || !isWord(text.charAt(start - 1))) && (end == text.length || !isWord(text.charAt(end)))
+      // `a::b` is a valid address and also how some languages write a name: an address has a digit
+      if (alone && end - start <= 45) {
+        val candidate = text.substring(start, end)
+        if (candidate.count(_ == ':') >= 2 && candidate.exists(isDigit) && NetUtil.isValidIpV6Address(candidate)) out += ((start, end))
+      }
+    }
+    out.toList
+  }
+
+  /** The spans to act on, without overlap and without losing anything of what was found. The recognizers win over the
+    * model: what the model marked around one of their findings is kept as a span of its own. */
+  def resolveOverlaps(text: String, deterministic: Seq[PiiSpan], model: Seq[PiiSpan]): Seq[PiiSpan] = {
+    // spans that overlap become one, named after the longest
+    def merged(spans: Seq[PiiSpan]): Seq[PiiSpan] = {
+      val kept = mutable.ListBuffer.empty[PiiSpan]
+      var longest = 0
+      spans.filter(s => s.start < s.end).sortBy(s => (s.start, -(s.end - s.start))).foreach { s =>
+        kept.lastOption match {
+          case Some(last) if s.start < last.end =>
+            val length = s.end - s.start
+            val entity = if (length > longest) s.entity else last.entity
+            longest = math.max(longest, length)
+            kept(kept.size - 1) = PiiSpan(entity, last.start, math.max(last.end, s.end), math.min(last.score, s.score))
+          case _ =>
+            longest = s.end - s.start
+            kept += s
+        }
+      }
+      kept.toList
+    }
+    val first = merged(deterministic)
+    // the parts of a span that no recognizer covers, without the spaces and the punctuation left at the cuts
+    def uncovered(s: PiiSpan): Seq[PiiSpan] = {
+      val over = first.filter(d => d.start < s.end && s.start < d.end)
+      if (over.isEmpty) Seq(s)
+      else {
+        val starts = s.start +: over.map(_.end)
+        val ends = over.map(_.start) :+ s.end
+        starts.zip(ends).flatMap { case (from, to) =>
+          var (start, end) = (from, to)
+          while (start < end && !Character.isLetterOrDigit(text.charAt(start))) start += 1
+          while (end > start && !Character.isLetterOrDigit(text.charAt(end - 1))) end -= 1
+          if (start < end) Some(s.copy(start = start, end = end)) else None
+        }
+      }
+    }
+    (first ++ merged(model).flatMap(uncovered)).sortBy(_.start)
+  }
 
   def luhnValid(s: String): Boolean = {
     val d = s.filter(_.isDigit)
@@ -244,20 +385,29 @@ object RampartEngine {
     (arg, (1.0 / sum).toFloat)
   }
 
-  // splits text into windows of at most `maxChars`, breaking on whitespace to avoid splitting a token
-  def chunk(text: String, maxChars: Int): Seq[(Int, String)] = {
+  // splits text into windows of at most `maxChars`, breaking on whitespace to avoid splitting a token. A window begins up
+  // to `overlap` characters before the end of the previous one
+  def chunk(text: String, maxChars: Int, overlap: Int = 0): Seq[(Int, String)] = {
     if (text.length <= maxChars) Seq((0, text))
     else {
+      // never between the two halves of an emoji
+      def whole(i: Int): Int = if (i > 0 && i < text.length && Character.isLowSurrogate(text.charAt(i)) && Character.isHighSurrogate(text.charAt(i - 1))) i - 1 else i
       val buf = mutable.ListBuffer.empty[(Int, String)]
       var start = 0
       while (start < text.length) {
         var end = math.min(start + maxChars, text.length)
         if (end < text.length) {
-          val lastWs = text.lastIndexWhere(_.isWhitespace, end - 1)
-          if (lastWs > start) end = lastWs + 1
+          var ws = end
+          while (ws > start + 1 && !text.charAt(ws - 1).isWhitespace) ws -= 1
+          end = if (ws > start + 1) ws else math.max(whole(end), start + 1)
         }
         buf += ((start, text.substring(start, end)))
-        start = end
+        start = if (end == text.length || overlap <= 0) end else {
+          val back = math.max(end - overlap, start + 1)
+          var ws = back
+          while (ws < end && !text.charAt(ws).isWhitespace) ws += 1
+          if (ws + 1 < end) ws + 1 else math.max(whole(back), start + 1)
+        }
       }
       buf.toList
     }

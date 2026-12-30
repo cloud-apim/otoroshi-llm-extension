@@ -20,13 +20,15 @@ guardrail, which calls a separate LLM (slower, costlier, and it ships your data 
 The guardrail runs three layers, in order:
 
 1. **Deterministic recognizers** — high-precision regexes (with checksums) for structured
-   identifiers: `EMAIL`, `URL`, `IP_ADDRESS`, `SSN`, and `CREDIT_CARD` (validated with the
-   Luhn algorithm). These run first.
+   identifiers: `EMAIL`, `URL`, `IP_ADDRESS` (IPv4 and IPv6), `SSN`, and `CREDIT_CARD` (validated
+   with the Luhn algorithm, also when an expiry date or a security code is written next to it).
+   These run first.
 2. **The Rampart model** — a `BertForTokenClassification` head (35-label BIO scheme) that
    labels the remaining PII tokens (names, addresses, phone, government IDs, bank info, …).
    A single recall-biased confidence floor (`min_score`, default `0.4`) is applied uniformly.
 3. **Post-processing** — overlapping spans are de-duplicated (deterministic wins over the
-   model), then the configured `action` is applied.
+   model, and what the model found around it keeps a placeholder of its own), then the
+   configured `action` is applied.
 
 Depending on `action`, the guardrail either **rewrites** the messages (redaction, using the
 extension's `GuardrailTransform` mechanism so the redacted prompt flows downstream to the
