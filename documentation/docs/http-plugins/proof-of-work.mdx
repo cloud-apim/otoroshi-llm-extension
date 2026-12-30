@@ -25,7 +25,7 @@ The plugin implements a challenge-response protocol based on SHA-256 hash comput
 
 ### 1. Challenge phase
 
-When a visitor arrives without a valid PoW cookie, the plugin intercepts the request and returns an HTML page containing a JavaScript worker. The worker receives a random challenge string and a difficulty level.
+When a visitor arrives without a valid PoW cookie, the plugin intercepts the request and returns an HTML page containing a JavaScript worker. The worker receives a random challenge string, signed for this route, and a difficulty level. Nothing is stored at this point, so visitors that never answer cost next to nothing.
 
 ### 2. Solving phase
 
@@ -34,7 +34,8 @@ The JavaScript worker iterates through nonce values, computing `SHA-256(challeng
 ### 3. Verification phase
 
 The browser sends the solution (challenge, nonce, hash) back to the server via a POST request with the `Oto-LLm-Pow` header. The server verifies:
-- The challenge exists and has not expired
+- The challenge was signed for this route and has not expired
+- The challenge has not been used yet
 - The hash matches `SHA-256(challenge + ":" + nonce)`
 - The hash has enough leading zero bits
 
@@ -78,7 +79,7 @@ Upon successful verification, the server issues a signed HMAC-SHA256 cookie. Sub
 | `cookie_same_site` | string | `Lax` | SameSite attribute for the cookie (`Lax`, `Strict`, or `None`) |
 | `bind_ip` | boolean | `true` | Bind the token to the client's IP address. Prevents cookie theft across IPs |
 | `bind_ua` | boolean | `true` | Bind the token to the client's User-Agent. Prevents cookie reuse from different browsers |
-| `secret` | string | `null` | Secret key for HMAC signing the cookie. If null, uses the Otoroshi secret |
+| `secret` | string | `null` | Secret key for HMAC signing the challenges and the cookie. If null, uses the Otoroshi secret |
 
 ### Difficulty tuning
 
@@ -202,7 +203,7 @@ Add the plugin to your route configuration:
 
 ## Cluster support
 
-The plugin fully supports Otoroshi cluster mode. Challenges are stored in the Otoroshi datastore and synchronized between leader and worker nodes. When running in worker mode, challenge operations (create, read, delete) are forwarded to the leader node to ensure consistency across the cluster.
+The plugin fully supports Otoroshi cluster mode. A challenge is signed, so any node can check the answer to a challenge given by another one. Once solved, its id is kept in the Otoroshi datastore for the time it could still be answered, and shared through the leader node, so that a challenge can only be used once across the cluster.
 
 ## How it differs from CAPTCHAs
 
