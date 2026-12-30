@@ -95,18 +95,22 @@ class WeaviateEmbeddingStoreClient(val config: JsObject, _storeId: String) exten
   }
 
   override def remove(options: EmbeddingRemoveOptions, raw: JsObject)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Unit]] = {
-    env.Ws
-      .url(s"$baseUrl/v1/objects/$className/${options.id}")
-      .withHttpHeaders(headers*)
-      .withRequestTimeout(timeout)
-      .delete()
-      .map { resp =>
-        if (resp.status == 204 || resp.status == 404) {
-          Right(())
-        } else {
-          Left(Json.obj("error" -> s"Weaviate delete error: ${resp.status}", "body" -> (resp.body: String)))
-        }
-      }
+    DocumentIds.uuidSegment(options.id) match {
+      case Left(err) => Left(err).vfuture
+      case Right(id) =>
+        env.Ws
+          .url(s"$baseUrl/v1/objects/$className/$id")
+          .withHttpHeaders(headers*)
+          .withRequestTimeout(timeout)
+          .delete()
+          .map { resp =>
+            if (resp.status == 204 || resp.status == 404) {
+              Right(())
+            } else {
+              Left(Json.obj("error" -> s"Weaviate delete error: ${resp.status}", "body" -> (resp.body: String)))
+            }
+          }
+    }
   }
 
   override def search(options: EmbeddingSearchOptions, raw: JsObject)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, EmbeddingSearchResponse]] = {

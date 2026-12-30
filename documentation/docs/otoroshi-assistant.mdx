@@ -82,7 +82,7 @@ Examples of prompts that work well:
 - The `execute` tool only calls the Otoroshi admin API of the **same instance** (origin-locked). Absolute URLs and cross-origin paths are rejected.
 - The `execute` tool always uses the configured admin api key — the model cannot override `Authorization`, `Cookie`, `Host`, or `Proxy-Authorization` headers.
 - Sensitive response headers (`set-cookie`, `www-authenticate`, …) are stripped from results before being surfaced to the model.
-- The `doc` tool only fetches from an exact-match host allowlist over `https`, with redirects disabled and the response size capped before HTML→text conversion (SSRF / ReDoS mitigation).
+- The `doc` tool only fetches from an exact-match host allowlist over `https`, following a redirect only when it leads to a page of the same allowlist (three times at most), and reading no more than the first megabyte of a page before the HTML→text conversion (SSRF / ReDoS mitigation).
 - Tool outputs are truncated to 24 KB before being fed back to the model.
 - The assistant's system prompt forbids it from echoing back secrets and recommends rotation if a user pastes one.
 - Disable `Allow admin. api write` / `Allow admin. api delete` on production tenants to limit the assistant to read-only operations.

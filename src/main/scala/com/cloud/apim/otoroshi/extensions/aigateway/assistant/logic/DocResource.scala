@@ -1,11 +1,16 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.assistant.logic
 
+import org.apache.pekko.stream.Materializer
+import org.apache.pekko.stream.scaladsl.Sink
+import org.apache.pekko.util.ByteString
 import otoroshi.env.Env
-import otoroshi.utils.syntax.implicits.*
+import play.api.libs.ws.WSResponse
 
 import java.net.URI
+import java.nio.charset.{Charset, StandardCharsets}
 import scala.concurrent.duration.*
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.Try
 
 object DocResource {
 
@@ -14,6 +19,7 @@ object DocResource {
   val allowlist: Set[String] = Set("www.otoroshi.io", "cloud-apim.github.io", "maif.github.io")
   val fetchTimeout: FiniteDuration = 10.seconds
   val maxHtmlBytes: Int = 1000000
+  val maxRedirects: Int = 3
 
   val startingPoints: Seq[StartingPoint] = Seq(
     StartingPoint("overview", "Otoroshi documentation", "https://www.otoroshi.io/docs/index.html",
@@ -55,35 +61,59 @@ object DocResource {
   }
 
   def fetch(url: String)(using ec: ExecutionContext, env: Env): Future[FetchResult] = {
-    val parsed = scala.util.Try(new URI(url)).toOption
-    parsed match {
-      case None => FetchResult.InvalidUrl(s"Invalid URL: $url").vfuture.asInstanceOf[Future[FetchResult]]
-      case Some(uri) =>
-        if (uri.getScheme != "https") Future.successful(FetchResult.InvalidUrl(s"Only https:// URLs are allowed (got ${uri.getScheme})"))
-        else {
-          val host = Option(uri.getHost).map(_.toLowerCase).getOrElse("")
-          if (!allowlist.contains(host)) Future.successful(FetchResult.NotAllowed(host))
-          else {
-            env.Ws.url(url)
-              .withHttpHeaders("Accept" -> "text/markdown, text/html;q=0.9, */*;q=0.1")
-              .withFollowRedirects(true)
-              .withRequestTimeout(fetchTimeout)
-              .get()
-              .map { resp =>
-                if (resp.status >= 300 && resp.status < 400) FetchResult.Failed(s"Unexpected redirect (HTTP ${resp.status}) fetching $url")
-                else if (resp.status < 200 || resp.status >= 400) FetchResult.Failed(s"HTTP ${resp.status} fetching $url")
-                else {
-                  val raw = resp.body
-                  val capped = if (raw.length > maxHtmlBytes) raw.substring(0, maxHtmlBytes) else raw
-                  val ct = resp.contentType
-                  FetchResult.Ok(if (ct.contains("text/html")) htmlToText(capped) else capped)
-                }
-              }
-              .recover { case t: Throwable => FetchResult.Failed(s"fetch failed: ${t.getMessage}") }
-          }
-        }
+    given Materializer = env.otoroshiMaterializer
+    fetchWith(url) { checked =>
+      env.Ws.url(checked)
+        .withHttpHeaders("Accept" -> "text/markdown, text/html;q=0.9, */*;q=0.1")
+        .withFollowRedirects(false)
+        .withRequestTimeout(fetchTimeout)
+        .withMethod("GET")
+        .stream()
     }
   }
+
+  // a url of one of the documentation sites, or why it is not one
+  private def checked(url: String): Either[FetchResult, URI] = Try(new URI(url)).toOption match {
+    case None => Left(FetchResult.InvalidUrl(s"Invalid URL: $url"))
+    case Some(uri) if uri.getScheme != "https" => Left(FetchResult.InvalidUrl(s"Only https:// URLs are allowed (got ${uri.getScheme})"))
+    case Some(uri) =>
+      val host = Option(uri.getHost).map(_.toLowerCase).getOrElse("")
+      if (allowlist.contains(host)) Right(uri) else Left(FetchResult.NotAllowed(host))
+  }
+
+  // `get` is only given urls of the documentation sites: the one asked for, then the ones they redirect to
+  private[aigateway] def fetchWith(url: String, redirects: Int = maxRedirects)(get: String => Future[WSResponse])(using ec: ExecutionContext, mat: Materializer): Future[FetchResult] =
+    checked(url) match {
+      case Left(refused) => Future.successful(refused)
+      case Right(uri) => get(uri.toString).flatMap { resp =>
+        def dropped(result: => Future[FetchResult]): Future[FetchResult] = { resp.bodyAsSource.runWith(Sink.cancelled); result }
+        if (resp.status >= 300 && resp.status < 400) dropped {
+          resp.header("Location").flatMap(l => Try(uri.resolve(l.trim).toString).toOption) match {
+            case None => Future.successful(FetchResult.Failed(s"Unexpected redirect (HTTP ${resp.status}) fetching $url"))
+            case Some(_) if redirects <= 0 => Future.successful(FetchResult.Failed(s"Too many redirects fetching $url"))
+            case Some(next) => fetchWith(next, redirects - 1)(get)
+          }
+        }
+        else if (resp.status < 200 || resp.status >= 400) dropped(Future.successful(FetchResult.Failed(s"HTTP ${resp.status} fetching $url")))
+        else {
+          val ct = resp.contentType
+          // not read further than what is kept
+          resp.bodyAsSource
+            .scan(ByteString.empty)(_ ++ _)
+            .takeWhile(_.size < maxHtmlBytes, inclusive = true)
+            .runWith(Sink.last)
+            .map { bytes =>
+              val raw = bytes.take(maxHtmlBytes).decodeString(charsetOf(ct))
+              FetchResult.Ok(if (ct.contains("text/html")) htmlToText(raw) else raw)
+            }
+        }
+      }.recover { case t: Throwable => FetchResult.Failed(s"fetch failed: ${t.getMessage}") }
+    }
+
+  private def charsetOf(contentType: String): Charset =
+    contentType.split(";").map(_.trim).find(_.toLowerCase.startsWith("charset="))
+      .flatMap(c => Try(Charset.forName(c.drop("charset=".length).replace("\"", "").trim)).toOption)
+      .getOrElse(StandardCharsets.UTF_8)
 
   def htmlToText(html: String): String = {
     html

@@ -118,10 +118,11 @@ object A2AClient {
     }.recover { case e: Throwable => Left(Json.obj("error" -> s"a2a stream failed: ${e.getMessage}")) }
   }
 
-  // OAuth2 client credentials token fetch + cache (Phase 4)
+  // OAuth2 client credentials token fetch + cache (Phase 4). A token is the one of a connector, with the credentials and
+  // the tls settings it was asked with
   private val tokenCache = new TrieMap[String, (String, Long)]()
-  def fetchOAuthToken(tokenUrl: String, clientId: String, clientSecret: String, scope: Option[String], tls: NgTlsConfig, timeout: FiniteDuration)(using env: Env, ec: ExecutionContext): Future[Either[JsValue, String]] = {
-    val cacheKey = s"$tokenUrl|$clientId|${scope.getOrElse("")}"
+  def fetchOAuthToken(connectorId: String, tokenUrl: String, clientId: String, clientSecret: String, scope: Option[String], tls: NgTlsConfig, timeout: FiniteDuration)(using env: Env, ec: ExecutionContext): Future[Either[JsValue, String]] = {
+    val cacheKey = Json.stringify(Json.arr(connectorId, tokenUrl, clientId, clientSecret, scope, tls.json)).sha256
     val now = System.currentTimeMillis()
     tokenCache.get(cacheKey) match {
       case Some((tok, exp)) if exp - 30000 > now => Right(tok).vfuture
