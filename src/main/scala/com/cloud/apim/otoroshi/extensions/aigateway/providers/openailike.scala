@@ -23,6 +23,9 @@ case class OpenAiLikeProviderDef(
                                   supportsSpeechToText: Boolean = false,
                                   supportsTextToSpeech: Boolean = false,
                                   supportsModeration: Boolean = false,
+                                  // the provider answers without an api key, and refuses one it does not know: none is sent
+                                  // when the connection has none
+                                  keyOptional: Boolean = false,
                                 ) {
   def json: JsObject = Json.obj(
     "id"                     -> id,
@@ -37,7 +40,7 @@ case class OpenAiLikeProviderDef(
     "supports_speech_to_text" -> supportsSpeechToText,
     "supports_text_to_speech" -> supportsTextToSpeech,
     "supports_moderation"    -> supportsModeration,
-  )
+  ) ++ (if (keyOptional) Json.obj("key_optional" -> true) else Json.obj())
 }
 
 object OpenAiLikeProviders {
@@ -75,6 +78,8 @@ object OpenAiLikeProviders {
     // documents `max_tokens` only and ignores the fields it does not know; its prices are in euros (`price-currencies`)
     OpenAiLikeProviderDef("hetzner",       "Hetzner",          "https://inference.hetzner.com/v1",      mct,                apiKeyEnv = Some("HETZNER_INFERENCE_TOKEN"), supportsEmbeddings = true),
     OpenAiLikeProviderDef("hyperbolic",    "Hyperbolic",       "https://api.hyperbolic.xyz/v1",                             apiKeyEnv = Some("HYPERBOLIC_API_KEY")),
+    // its free models answer without an account, the others need a key
+    OpenAiLikeProviderDef("kilo",          "Kilo Gateway",     "https://ai-gateway.kilo.ai/api/v1",                         apiKeyEnv = Some("KILO_API_KEY"), keyOptional = true),
     OpenAiLikeProviderDef("lambda-ai",     "Lambda AI",        "https://api.lambda.ai/v1",                                  apiKeyEnv = Some("LAMBDA_API_KEY")),
     OpenAiLikeProviderDef("meta-llama",    "Meta Llama API",   "https://api.llama.com/compat/v1",                           apiKeyEnv = Some("LLAMA_API_KEY")),
     OpenAiLikeProviderDef("nebius",        "Nebius Token Factory", "https://api.tokenfactory.nebius.com/v1", mct,          apiKeyEnv = Some("NEBIUS_API_KEY"),        supportsEmbeddings = true),
@@ -82,8 +87,11 @@ object OpenAiLikeProviders {
     OpenAiLikeProviderDef("nscale",        "Nscale",           "https://inference.api.nscale.com/v1",                       apiKeyEnv = Some("NSCALE_API_KEY"), supportsEmbeddings = true, supportsImages = true),
     OpenAiLikeProviderDef("nvidia-nim",    "Nvidia NIM",       "https://integrate.api.nvidia.com/v1",   mct,                apiKeyEnv = Some("NVIDIA_NIM_API_KEY"), supportsEmbeddings = true),
     OpenAiLikeProviderDef("perplexity",    "Perplexity",       "https://api.perplexity.ai",                                 apiKeyEnv = Some("PERPLEXITYAI_API_KEY")),
+    OpenAiLikeProviderDef("requesty",      "Requesty",         "https://router.requesty.ai/v1",                             apiKeyEnv = Some("REQUESTY_API_KEY")),
     OpenAiLikeProviderDef("sambanova",     "SambaNova",        "https://api.sambanova.ai/v1",           mct,                apiKeyEnv = Some("SAMBANOVA_API_KEY")),
+    OpenAiLikeProviderDef("sea-lion",      "SEA-LION",         "https://api.sea-lion.ai/v1",                                apiKeyEnv = Some("SEA_LION_API_KEY")),
     OpenAiLikeProviderDef("together-ai",   "Together AI",      "https://api.together.ai/v1",                               apiKeyEnv = Some("TOGETHERAI_API_KEY"), supportsEmbeddings = true, supportsImages = true, supportsSpeechToText = true, supportsTextToSpeech = true),
+    OpenAiLikeProviderDef("vercel-ai-gateway", "Vercel AI Gateway", "https://ai-gateway.vercel.sh/v1",                      apiKeyEnv = Some("AI_GATEWAY_API_KEY")),
     OpenAiLikeProviderDef("zai",           "Z.AI",             "https://api.z.ai/api/paas/v4",                              apiKeyEnv = Some("ZAI_API_KEY"), supportsImages = true, supportsSpeechToText = true),
     // the inference server of ZML, hosted where you run it (`--listen`, 0.0.0.0:8000 by default): no api key of its
     // own, `max_completion_tokens` read as it is, the reasoning answered in `reasoning_content`. It also serves

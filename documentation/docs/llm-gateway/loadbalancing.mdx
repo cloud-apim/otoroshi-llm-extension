@@ -27,8 +27,8 @@ accounts.
 :::
 
 A provider that is known to be unable to take a call is left out of the rotation: its circuit is open, its
-[pushed state](/docs/llm-gateway/provider-targets#pushed-state) says it is not available, or none of its targets
-can take the call. When every provider is left out, they are all tried anyway.
+[pushed state](/docs/llm-gateway/provider-targets#pushed-state) says it is not available, its quota is used up
+([quota memory](/docs/llm-gateway/resilience#quota-memory)), or none of its targets can take the call. When every provider is left out, they are all tried anyway.
 
 ## Creating a load balancer provider
 

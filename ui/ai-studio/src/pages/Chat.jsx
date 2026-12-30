@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { useWorkspace } from '../App';
+import { useCan, useWorkspace } from '../App';
+import { freeOffersOn } from '../components/freeoffers';
 import { Badge, CopyButton, Field, MenuButton, Modal, NumberInput, Select, Toggle, useAsync, useConfirm, useToast } from '../components/ui';
 import { Icon } from '../components/icons';
 import { Markdown } from '../components/Markdown';
@@ -8,11 +9,11 @@ import { generateImage } from '../lib/images';
 import { randomId } from '../lib/ids';
 import { backend } from '../lib/backend';
 import { listAttachedTools, TOOL_LABELS } from '../lib/tools';
-import { fmtCost, fmtInt, fmtMs, fmtNumber } from '../lib/format';
+import { fmtCost, fmtInt, fmtMs, fmtNumber, fmtUntil } from '../lib/format';
 import { budgetsListOp, budgetsOfConsumer, extendOwnOp, extensionLabel, extensionsLeft, isByConsumer, usedUp } from '../lib/budgets';
 import { deleteConversation, getConversation, listConversations, listWorkspaceModels, saveConversation } from '../lib/models';
 import { bootstrap } from '../lib/bootstrap';
-import { useRouter } from '../lib/router';
+import { Link, useRouter } from '../lib/router';
 import { capabilitiesOf, chatUsable, contextOf, fmtPrice, fmtTokens, imageGenerator, imageOutput, labelOfModelId, modelLabel, promptPrice } from '../lib/modelmeta';
 import {
   answerSlot,
@@ -229,6 +230,27 @@ function BudgetExtensionOffer() {
   );
 }
 
+// a model of a free offer (or the router over them), see lib/freeoffers.js
+const isFree = (model) => !!(model && model.free_offer) && freeOffersOn();
+
+// A free model that does not answer, most of the time because its limit is reached: another account is what goes past it
+function FreeLimitOffer({ retryAt }) {
+  const { workspace } = useWorkspace();
+  const write = useCan()('config:write');
+  return (
+    <div className="row wrap small" style={{ marginTop: 8, gap: 8 }}>
+      <span className="muted">
+        {retryAt > Date.now() ? `The free limits of this workspace are reached, the first one starts again at ${fmtUntil(retryAt)}.` : 'Free models have limits.'} The free account of another provider adds to them.
+      </span>
+      {write && (
+        <Link className="btn sm" to={`/workspaces/${workspace.id}/free-providers`}>
+          Add a free account
+        </Link>
+      )}
+    </div>
+  );
+}
+
 function Answer({ answer, busy, compact, onRegenerate, onRegenerateWith, onVersion, onContinue, onOpenImage }) {
   return (
     <>
@@ -243,6 +265,7 @@ function Answer({ answer, busy, compact, onRegenerate, onRegenerateWith, onVersi
         )}
         {answer.error ? answer.content : <Markdown text={answer.content || (answer.pending && !answer.reasoning ? '…' : '')} />}
         {answer.error && answer.budgetExceeded && <BudgetExtensionOffer />}
+        {answer.error && answer.freeLimit && <FreeLimitOffer retryAt={answer.retryAt} />}
         {(answer.images || []).length > 0 && (
           <div className="answer-images">
             {answer.images.map((src, i) => (
@@ -376,6 +399,7 @@ function RegenerateModal({ models, initial, onClose, onPick }) {
 
 export function ChatPage() {
   const { workspace } = useWorkspace();
+  const can = useCan();
   const toast = useToast();
   const confirm = useConfirm();
   const { query } = useRouter();
@@ -670,7 +694,7 @@ export function ChatPage() {
           ttft: res.ttft,
         };
       } catch (e) {
-        complete = e.name === 'AbortError' ? { ...partial, stopped: true } : { content: e.message, error: true, budgetExceeded: !!e.budgetExceeded, model: requested, requested, at: Date.now() };
+        complete = e.name === 'AbortError' ? { ...partial, stopped: true } : { content: e.message, error: true, budgetExceeded: !!e.budgetExceeded, freeLimit: isFree(target) && !e.budgetExceeded && [402, 429, 503].includes(e.status), retryAt: e.retryAt || null, model: requested, requested, at: Date.now() };
       }
       place(index, column, answerSlot(previous, complete));
     };
@@ -1044,7 +1068,23 @@ export function ChatPage() {
                   )}
                 </div>
               </div>
-              <div className="disclaimer">Responses are AI-generated and can be inaccurate.</div>
+              <div className="disclaimer">
+                {targeted.some(isFree) ? (
+                  <>
+                    This is a free model: its provider may log what you send. Do not send personal or confidential data.
+                    {can('config:read') && (
+                      <>
+                        {' '}
+                        <Link className="link" to={`/workspaces/${workspace.id}/free-providers`}>
+                          Conditions
+                        </Link>
+                      </>
+                    )}
+                  </>
+                ) : (
+                  'Responses are AI-generated and can be inaccurate.'
+                )}
+              </div>
             </div>
           </div>
           {prefs.showSettings && (

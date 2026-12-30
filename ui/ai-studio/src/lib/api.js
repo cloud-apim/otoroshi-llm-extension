@@ -75,9 +75,12 @@ export function gatewayError(text, status, statusText) {
   let message = text;
   // a call a budget blocks says so, whatever the message of the budget
   let budgetExceeded = false;
+  // when a quota that is used up starts again
+  let retryAt = null;
   try {
     const json = JSON.parse(text);
     budgetExceeded = json.budget_exceeded === true;
+    retryAt = (json.error && json.error.retry_at) || null;
     const detail = json.error_details || json.error_description || json.message || detailMessage(json.detail);
     const error = json.error && (json.error.message || json.error);
     const both = typeof error === 'string' && typeof detail === 'string' && detail ? `${error}: ${detail}` : null;
@@ -86,6 +89,8 @@ export function gatewayError(text, status, statusText) {
   } catch (e) {}
   const error = new Error(`${status} - ${message || statusText}`);
   error.budgetExceeded = budgetExceeded;
+  error.status = status;
+  error.retryAt = retryAt;
   return error;
 }
 

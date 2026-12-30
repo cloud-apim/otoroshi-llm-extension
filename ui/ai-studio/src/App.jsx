@@ -11,6 +11,7 @@ import { OverviewPage } from './pages/Overview';
 import { ApiPage } from './pages/Api';
 import { KeysPage } from './pages/Keys';
 import { ProvidersPage } from './pages/Providers';
+import { FreeProvidersPage } from './pages/FreeProviders';
 import { ModelsPage } from './pages/Models';
 import { ChatPage } from './pages/Chat';
 import { SettingsPage } from './pages/Settings';
@@ -57,6 +58,7 @@ const PAGES = {
   users: UsersPage,
   guardrails: GuardrailsPage,
   providers: ProvidersPage,
+  'free-providers': FreeProvidersPage,
   routing: RoutingPage,
   presets: PresetsPage,
   tools: ToolsPage,
@@ -103,13 +105,15 @@ function WorkspaceShell({ wsId, page, sub }) {
 
   // the pages of the edition, then the ones of the studio, each with the permission it needs
   const extra = platform.pages.find((p) => p.id === page);
-  const own = WORKSPACE_PAGES.find((p) => p.id === page);
+  // the free providers are a part of the providers: same entry of the menu, same permission
+  const menuPage = page === 'free-providers' ? 'providers' : page;
+  const own = WORKSPACE_PAGES.find((p) => p.id === menuPage);
   const permission = extra ? extra.permission : page === 'chat' ? 'chat:use' : page === 'models' || page === 'home' ? 'workspace:read' : own && own.permission;
   // a user can always open their own usage
   const ownProfile = page === 'users' && sub === bootstrap.user.email;
   const allowed = !permission || platform.can(ownProfile ? ['activity:read', 'usage:own'] : permission, ws.data);
   const Page = (extra && extra.component) || PAGES[page] || OverviewPage;
-  const sidebarPage = page === 'home' ? 'overview' : page;
+  const sidebarPage = page === 'home' ? 'overview' : menuPage;
   return (
     <WorkspaceContext.Provider value={value}>
       <div className="shell">

@@ -131,10 +131,13 @@ object AiStudioCatalog {
     "audio_stt" -> d.supportsSpeechToText, "audio_tts" -> d.supportsTextToSpeech,
   ).collect { case (kind, true) => kind -> "" }.toMap, tokenRequired = false)
 
+  // the model suggested for the text of an OpenAI-like provider, when one is worth it
+  private val likeTextModels: Map[String, String] = Map("kilo" -> "kilo-auto/free")
+
   private def blueprintFor(id: String): Blueprint = blueprints.get(id).orElse {
     OpenAiLikeProviders.find(id).filter(d => OpenAiLikeProviders.selfHosted.contains(d.id)).map(selfHostedBlueprint)
   }.orElse {
-    OpenAiLikeProviders.find(id).map(d => Blueprint(d.baseUrl.some, Map("text" -> "") ++ likeModels.getOrElse(id, Map.empty)))
+    OpenAiLikeProviders.find(id).map(d => Blueprint(d.baseUrl.some, Map("text" -> likeTextModels.getOrElse(id, "")) ++ likeModels.getOrElse(id, Map.empty), tokenRequired = !d.keyOptional))
   }.orElse {
     // the providers of decision models, which serve nothing else
     SystemOneProviders.find(id).map(d => Blueprint(d.baseUrl.some, Map("decision" -> d.defaultModel)))

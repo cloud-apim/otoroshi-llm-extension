@@ -4,6 +4,7 @@ import org.apache.pekko.stream.scaladsl.Source
 import com.cloud.apim.otoroshi.extensions.aigateway.catalog.CodingIndex
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, DecisionModel}
 import com.cloud.apim.otoroshi.extensions.aigateway.{ChatCallKind, ChatClient, ChatMessage, ChatPrompt, ChatResponse, ChatResponseChunk, DecisionModelClientInputOptions, DecisionRequests, KindBasedChatClient}
+import com.cloud.apim.otoroshi.extensions.aigateway.providers.QuotaMemory
 import otoroshi.env.Env
 import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
@@ -118,7 +119,11 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
   // resolve a refs list (ids, or objects { ref, model }) into candidates, skipping self-references. A candidate
   // with a model is its provider serving that model instead of its default one, so a provider can be a candidate
   // several times with different models, each one scored and priced on its own model
-  private def resolveCandidates(refsKey: String, refKey: String)(using env: Env): Seq[RouterCandidate] = {
+  // Those whose quota is known to be used up are left out: neither chosen, nor proposed to the model that chooses
+  private def resolveCandidates(refsKey: String, refKey: String)(using env: Env): Seq[RouterCandidate] =
+    allCandidates(refsKey, refKey).filter(c => QuotaMemory.exhausted(c.provider).isEmpty)
+
+  private def allCandidates(refsKey: String, refKey: String)(using env: Env): Seq[RouterCandidate] = {
     val ext = env.adminExtensions.extension[AiExtension].get
     // an entry may also carry its own `score` and `cost`, for models the quality index or the price catalog do not
     // know, or that whoever configures the router ranks differently. They are compared with the others of the list:
@@ -348,7 +353,9 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
   }
 
   // the candidates of the intent-router, in the order they were given: `{ ref, model, description, name }`
-  private def intentCandidates()(using env: Env): Seq[IntentCandidate] = {
+  private def intentCandidates()(using env: Env): Seq[IntentCandidate] = allIntentCandidates().filter(c => QuotaMemory.exhausted(c.provider).isEmpty)
+
+  private def allIntentCandidates()(using env: Env): Seq[IntentCandidate] = {
     val ext = env.adminExtensions.extension[AiExtension].get
     val described = provider.options.select("intent_router_refs").asOpt[Seq[JsValue]].getOrElse(Seq.empty).flatMap {
       case JsString(id) => Some((id, Json.obj()))
@@ -415,7 +422,10 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
   // synthesizer client + the synthesis prompt + the body to call it with.
   private def prepareFusion(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, (AiProvider, ChatClient, ChatPrompt, JsObject)]] = {
     val panel = resolveCandidates("fusion_router_refs", "fusion_router_ref").take(8)
-    if (panel.isEmpty) {
+    val exhausted = if (panel.isEmpty) exhaustedOf(allCandidates("fusion_router_refs", "fusion_router_ref").map(_.provider)) else None
+    if (exhausted.isDefined) {
+      exhausted.get.leftf
+    } else if (panel.isEmpty) {
       Json.obj("error" -> "no panel provider configured for the otoroshi fusion-router (set options.fusion_router_refs)").leftf
     } else {
       val cleanBody = fusionBody(originalBody)
@@ -504,6 +514,12 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
     HandOver.mark(attrs, provider)
   }
 
+  // nobody is left to answer because every quota is used up: when to come back, instead of a router without candidates
+  private def exhaustedOf(candidates: Seq[AiProvider]): Option[JsValue] = {
+    val now = System.currentTimeMillis()
+    Some(candidates.flatMap(c => QuotaMemory.exhausted(c, None, now))).filter(_.nonEmpty).map(QuotaMemory.refusal(_, now))
+  }
+
   private def isFusion(originalBody: JsValue): Boolean =
     routerModelOf(originalBody).contains("fusion")
 
@@ -521,13 +537,18 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
       case _ => Future.successful(codeOrderedCandidates(originalBody))
     }
     orderedF.flatMap { ordered =>
-      if (ordered.isEmpty) {
+      val exhausted = if (ordered.isEmpty) exhaustedOf(if (routerModel == "intent-router") allIntentCandidates().map(_.provider) else allCandidates(refsField, refsField.stripSuffix("s")).map(_.provider)) else None
+      if (exhausted.isDefined) {
+        exhausted.get.leftf
+      } else if (ordered.isEmpty) {
         Json.obj("error" -> s"no candidate provider configured for the otoroshi $routerModel (set options.$refsField)").leftf
       } else {
         // strip router-only knobs and the router model so each candidate uses its own configured model
         val cleanBody = originalBody.asObject - "model" - "min_coding_score" - "cost_quality_tradeoff" - "allowed_models"
         def attempt(remaining: Seq[AiProvider], lastErr: JsValue): Future[Either[JsValue, T]] = remaining match {
           case Seq() => lastErr.leftf
+          // the account of a candidate that just refused the call may be the one of the next candidate too
+          case p +: tail if QuotaMemory.exhausted(p).isDefined => attempt(tail, exhaustedOf(Seq(p)).getOrElse(lastErr))
           case p +: tail => p.getChatClient() match {
             case None => attempt(tail, Json.obj("error" -> s"no chat client for provider ${p.id}"))
             case Some(client) =>

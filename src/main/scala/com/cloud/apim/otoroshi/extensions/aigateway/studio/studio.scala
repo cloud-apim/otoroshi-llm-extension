@@ -3,7 +3,7 @@ package com.cloud.apim.otoroshi.extensions.aigateway.studio
 import org.apache.pekko.stream.Materializer
 import org.apache.pekko.stream.scaladsl.{Source, StreamConverters}
 import org.apache.pekko.util.ByteString
-import com.cloud.apim.otoroshi.extensions.aigateway.catalog.{ModelEndpoints, ModelsMetadata}
+import com.cloud.apim.otoroshi.extensions.aigateway.catalog.{FreeOffers, ModelEndpoints, ModelsMetadata}
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, AudioModel, ImageModel}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.SystemOneProviders
 import otoroshi.env.Env
@@ -42,6 +42,8 @@ case class AiStudioConfig(raw: JsObject) {
   def conversationsPgUri: Option[String] = raw.select("conversations_postgresql_uri").asOptString.map(_.trim).filter(_.nonEmpty)
   def conversationsPgSchema: String = raw.select("conversations_postgresql_schema").asOptString.map(_.trim).filter(_.matches("^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")).getOrElse("public")
   def conversationsPgPoolSize: Int = raw.select("conversations_postgresql_pool_size").asOpt[Int].filter(_ > 0).getOrElse(5)
+  // whether the studio proposes the free offers of the providers
+  def freeOffers: Boolean = raw.select("free_offers").asOptBoolean.getOrElse(true)
   def quota(name: String): Long = raw.select(name).asOpt[Long].getOrElse(10000000L)
 
   def frontendJson(env: Env): JsObject = Json.obj(
@@ -55,6 +57,7 @@ case class AiStudioConfig(raw: JsObject) {
     "default_daily_quota" -> quota("default_daily_quota"),
     "default_monthly_quota" -> quota("default_monthly_quota"),
     "conversations_store" -> conversationsStore,
+    "free_offers" -> freeOffers,
   )
 }
 
@@ -482,7 +485,9 @@ class AiStudio(env: Env, ext: AiExtension) {
     // entity can be asked for are added
     val catalog = metadata.select("endpoints").asOpt[Seq[String]].getOrElse(Seq.empty).filter(servable.contains)
     val known = if (endpoints.isEmpty) metadata else metadata ++ Json.obj("endpoints" -> JsArray((endpoints ++ catalog).distinct.map(JsString.apply)))
-    model ++ Json.obj("metadata" -> known)
+    // a model of a free offer, or the router over them: the chat reminds what that means for what is written there
+    val free = Seq(FreeOffers.offerKey, FreeOffers.routerKey).exists(provider.metadata.contains)
+    model ++ Json.obj("metadata" -> known) ++ (if (free) Json.obj("free_offer" -> true) else Json.obj())
   }
 
   private def listWorkspaceModels(config: JsValue, force: Boolean): Future[JsObject] = {

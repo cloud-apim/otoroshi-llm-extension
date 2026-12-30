@@ -1098,3 +1098,17 @@ fieldset.bare {
 [hidden] {
   display: none !important;
 }
+
+/* free offers */
+.conditions { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
+.offer-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; align-items: start; }
+.offer { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.offer-text { color: var(--muted); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.offer-more { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); padding-top: 10px; overflow-wrap: anywhere; }
+.offer-actions { gap: 6px; }
+.offer-account { display: flex; flex-direction: column; gap: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px 14px; }
+.offer-account.single { border: 0; padding: 0; }
+.offer-results { display: flex; flex-direction: column; gap: 8px; }
+@media (max-width: 640px) { .offer-grid { grid-template-columns: minmax(0, 1fr); } }
+.quota-limit { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
+.offer .quota-limit { flex-flow: row wrap; align-items: center; gap: 8px; }

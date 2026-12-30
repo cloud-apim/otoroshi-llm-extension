@@ -83,6 +83,67 @@ case class QuotaEpisode(
   }
 }
 
+/**
+ * What the refusals of some providers say, where the general rules read them wrong. Only the providers named here are
+ * read this way.
+ */
+object QuotaDialects {
+
+  private def is(providerKind: String, name: String): Boolean = providerKind.toLowerCase == name
+
+  def classify(providerKind: String, status: Int, body: => Option[String]): Option[QuotaIncident] = {
+    def throttled(when: String => Boolean): Option[QuotaIncident] =
+      body.filter(b => when(b.toLowerCase)).map(_ => QuotaIncident(QuotaIncidentKind.Throttled, status, "rate limit exceeded"))
+    // a rate limit of Groq ends with a link to its billing page
+    if (is(providerKind, "groq")) throttled(b => b.contains("rate limit reached") || b.contains("rate_limit_exceeded"))
+    // Google tells every quota, the ones of a minute included, to check the plan and the billing details: the quota it
+    // names, or the wait it gives, is a limit that starts again
+    else if (is(providerKind, "gemini")) throttled(b => b.contains("quotaid") || b.contains("retrydelay"))
+    else None
+  }
+
+  /** the headers of a refusal, with the date of OpenRouter: in ms since the epoch, in a header of its own */
+  def headers(providerKind: String, header: String => Option[String]): String => Option[String] =
+    if (!is(providerKind, "openrouter")) header
+    else name => header(name).orElse {
+      if (name != "Retry-After") None
+      else header("X-RateLimit-Reset").flatMap(_.trim.toLongOption).map(at => at - System.currentTimeMillis()).filter(_ > 0L).map(ms => ((ms + 999L) / 1000L).toString)
+    }
+
+  // the end of the errors of Google is where their quota and their wait are
+  def bodySize(providerKind: String): Int = if (is(providerKind, "gemini")) 16 * 1024 else 2048
+
+  // ---- what the memory of the quotas reads in a body (`QuotaMemory`)
+
+  private val dayWords = java.util.regex.Pattern.compile("(?i)per[ _-]?day|\\bdaily\\b|\\b(rpd|tpd)\\b|\\bneurons\\b|for today")
+  private val monthWords = java.util.regex.Pattern.compile("(?i)per[ _-]?month|\\bmonthly\\b|this month")
+  def periodOf(body: String): Option[String] =
+    if (dayWords.matcher(body).find()) Some("day") else if (monthWords.matcher(body).find()) Some("month") else None
+
+  private val waits = Seq(
+    """(?i)"?retry_?-?delay"?\s*:\s*"?([0-9.]+(?:ms|s|m|h)?(?:[0-9.]+(?:ms|s|m))*)""".r,
+    """(?i)(?:try again|retry) (?:in|after) ([0-9.]+ ?(?:milliseconds|ms|seconds?|s|minutes?|m|hours?|h)\b(?: ?[0-9.]+ ?(?:ms|s|m)\b)*|(?:[0-9.]+(?:ms|h|m|s))+)""".r,
+  )
+  /** the wait written in a body: `"retryDelay": "17s"`, `try again in 1m26.4s` */
+  def waitOf(body: String): Option[Long] = waits.view.flatMap(_.findFirstMatchIn(body)).map(_.group(1)).flatMap { raw =>
+    ProviderQuotas.parseDuration(raw.toLowerCase.replace(" ", "").replaceAll("milliseconds?", "ms").replaceAll("seconds?", "s").replaceAll("minutes?", "m").replaceAll("hours?", "h"))
+  }.headOption.filter(_ > 0L)
+
+  // the quota of a day of Google comes with the wait of the one of a minute
+  def misleadingWait(body: String): Boolean = body.toLowerCase.contains("retrydelay") && periodOf(body).isDefined
+
+  private val busyWords = """(?i)"code"\s*:\s*3040\b|capacity temporarily exceeded""".r
+  /** the servers of Cloudflare are full for a moment: the quota of the account has nothing to do with it */
+  def busy(body: String): Boolean = busyWords.findFirstIn(body).isDefined
+
+  private val upstreamWords = """(?i)"provider_name"\s*:|rate-limited upstream""".r
+  /** a provider behind OpenRouter refused the call: the other models of the account are fine */
+  def upstream(body: String): Boolean = upstreamWords.findFirstIn(body).isDefined
+
+  /** whether a refusal says nothing of when to come back */
+  def silent(err: JsValue, body: String): Boolean = err.select("retry_after").asOptString.isEmpty && waitOf(body).isEmpty && periodOf(body).isEmpty
+}
+
 object ProviderQuotas {
 
   val throttledAlert = "LLMProviderQuotaExceededAlert"
@@ -151,6 +212,9 @@ object ProviderQuotas {
    * the credit is gone. 403 is only a quota problem when the body says so, otherwise it is a plain credentials
    * failure and must not raise anything. A 429 without a body, the one of a streamed call, is presumed to be throttling.
    */
+  def classify(providerKind: String, status: Int, body: => Option[String]): Option[QuotaIncident] =
+    (if (status == 429) QuotaDialects.classify(providerKind, status, body) else None).orElse(classify(status, body))
+
   def classify(status: Int, body: => Option[String]): Option[QuotaIncident] = status match {
     case 402 => QuotaIncident(QuotaIncidentKind.CreditExhausted, status, "out of credits").some
     case 429 if body.exists(mentions(_, creditWords)) =>
@@ -218,8 +282,8 @@ object ProviderQuotas {
     credential: String = "",
   )(using env: Env): Unit = {
     val account = Account.of(providerKind, url, credential)
-    classify(status, body) match {
-      case Some(incident) => open(account, incident, header, providerId)
+    classify(providerKind, status, body) match {
+      case Some(incident) => open(account, incident, QuotaDialects.headers(providerKind, header), providerId)
       // only a call that actually bills proves the account is healthy again: a models listing answers 200 on
       // an account with no credit left, and letting it close the episode would clear a real incident and
       // announce a recovery that did not happen
@@ -348,7 +412,7 @@ extension (f: Future[WSResponse]) {
   /** for materialized responses: the body can be read, so the incident can be qualified precisely */
   def observeQuotas(providerKind: String, url: String, credential: String, providerId: Option[String])(using ec: ExecutionContext, env: Env): Future[WSResponse] = {
     f.andThen {
-      case Success(resp) => ProviderQuotas.record(providerKind, url, resp.status, Option(resp.body).map(_.take(2048)), name => resp.header(name), providerId, credential)
+      case Success(resp) => ProviderQuotas.record(providerKind, url, resp.status, Option(resp.body).map(_.take(QuotaDialects.bodySize(providerKind))), name => resp.header(name), providerId, credential)
     }
   }
 

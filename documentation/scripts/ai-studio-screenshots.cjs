@@ -316,6 +316,9 @@ const editKey = async (page) => {
 // height, for an overlay taller than the default one
 const SHOTS = [
   { name: 'workspaces', url: studio('/'), viewport: true },
+  // the conditions only: nothing is accepted
+  { name: 'free-start', url: studio('/'), viewport: true, element: 'dialog.modal', before: clickFirst('button:has-text("Try free models")') },
+  { name: 'free-providers', url: ws('/free-providers'), viewport: true },
   { name: 'overview', url: ws('/overview') },
   { name: 'providers', url: ws('/providers') },
   // a workspace easily reaches a hundred models: the first screen says it all

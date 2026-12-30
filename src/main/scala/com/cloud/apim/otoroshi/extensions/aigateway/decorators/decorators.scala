@@ -24,6 +24,7 @@ object ChatClientDecorators {
 
   val possibleDecorators: Seq[Function[(AiProvider, ChatClient, Env), ChatClient]] = Seq(
     ChatClientWithMockResponse.applyIfPossible, // first: innermost decorator, stands in for the real provider call
+    ChatClientWithQuotaMemory.applyIfPossible, // next to the provider: a refusal for a quota is the one of its account
     ChatClientWithModelConstraints.applyIfPossible,
     ChatClientWithFirstTokenTimeout.applyIfPossible, // just under the fallback, which takes over when the first token is late
     ChatClientWithProviderFallback.applyIfPossible,

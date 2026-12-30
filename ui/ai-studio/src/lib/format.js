@@ -40,6 +40,14 @@ export function fmtDate(v) {
   return d.toLocaleString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
+// a time to come: the hour today, the day with it later
+export function fmtUntil(v, now = Date.now()) {
+  const date = new Date(v);
+  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (date.toDateString() === new Date(now).toDateString()) return time;
+  return `${date.toLocaleDateString([], { day: 'numeric', month: 'short' })}, ${time}`;
+}
+
 export function fmtDay(v) {
   if (!v) return '—';
   const d = new Date(v);

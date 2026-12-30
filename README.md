@@ -6,6 +6,7 @@
 
   - **Unified interface**: Simplify interactions and minimize integration hassles
   - **Use multiple providers**: 50+ LLM providers supported right now, a lot more coming
+  - **Free models to start with**: try free models in two clicks, without an account, then put the free accounts of 50+ providers behind one endpoint
   - **Load balancing**: Ensure optimal performance by distributing workloads across multiple providers
   - **Fallbacks**: Automatically switch LLMs during failures to deliver uninterrupted & accurate performance
   - **Automatic retries**: LLM APIs often have inexplicable failures. You can rescue a substantial number of your requests with our in-built automatic retries feature.

@@ -174,6 +174,8 @@ class OpenAiApi(
   // the provider entity this api serves, when known: lets the quota state be tied to an entity so the
   // routing can ask about one provider rather than about a shared endpoint
   providerId: Option[String] = None,
+  // the headers carrying the api key are left out: for a provider called without one (see `keyOptional`)
+  anonymous: Boolean = false,
 ) extends ApiClient[OpenAiApiResponse, OpenAiChatResponseChunk] {
 
   lazy val baseUrl: String = {
@@ -186,7 +188,8 @@ class OpenAiApi(
 
   private def resolvedHeaders: Seq[(String, String)] = {
     val hdrs = if (headers.isEmpty) Map("Authorization" -> s"Bearer {api_key}") else headers
-    hdrs.map { case (k, v) => k -> v.replace("{api_key}", token).replace("{token}", token) }.toSeq
+    val sent = if (anonymous) hdrs.filterNot { case (_, v) => v.contains("{api_key}") || v.contains("{token}") } else hdrs
+    sent.map { case (k, v) => k -> v.replace("{api_key}", token).replace("{token}", token) }.toSeq
   }
 
   private lazy val quotaCredential: String = ProviderQuotas.credentialOf(token, headers)

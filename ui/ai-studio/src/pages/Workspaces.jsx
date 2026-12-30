@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useStudio } from '../App';
 import { Badge, Empty, ErrorAlert, Field, Loading, Modal, PageHeader, Select, TextInput, useToast } from '../components/ui';
+import { freeOffersOn, TryFreeButton } from '../components/freeoffers';
 import { slugify } from '../lib/ids';
 import { useRouter } from '../lib/router';
 import { exposureFor } from '../lib/workspaces';
@@ -110,9 +111,12 @@ export function WorkspacesPage({ loading, error }) {
     <div className="content">
       <PageHeader title="Workspaces" description="Each workspace has its own OpenAI-compatible base URL, API keys, providers and policies.">
         {hasPermission('workspaces:create') && (
-          <button className="btn primary" onClick={() => setCreating(true)}>
-            New Workspace
-          </button>
+          <>
+            {workspaces.length > 0 && <TryFreeButton />}
+            <button className="btn primary" onClick={() => setCreating(true)}>
+              New Workspace
+            </button>
+          </>
         )}
       </PageHeader>
       <ErrorAlert error={error} />
@@ -123,9 +127,12 @@ export function WorkspacesPage({ loading, error }) {
             title="No workspace yet"
             action={
               hasPermission('workspaces:create') ? (
-                <button className="btn primary" onClick={() => setCreating(true)}>
-                  Create your first workspace
-                </button>
+                <div className="row" style={{ justifyContent: 'center', gap: 10 }}>
+                  <TryFreeButton className="btn primary" />
+                  <button className={`btn ${freeOffersOn() ? '' : 'primary'}`} onClick={() => setCreating(true)}>
+                    Create your first workspace
+                  </button>
+                </div>
               ) : null
             }
           >

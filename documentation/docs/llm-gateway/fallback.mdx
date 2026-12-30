@@ -61,6 +61,7 @@ unable to take the call:
 
 - its circuit is open, after a streak of failures or a quota refusal
 - its [pushed state](/docs/llm-gateway/provider-targets#pushed-state) says it is not available
+- its quota is used up, and its [quota memory](/docs/llm-gateway/resilience#quota-memory) says until when
 - none of its [targets](/docs/llm-gateway/provider-targets) can take the call: it fails with `no_target_available`
   without waiting for a full server
 

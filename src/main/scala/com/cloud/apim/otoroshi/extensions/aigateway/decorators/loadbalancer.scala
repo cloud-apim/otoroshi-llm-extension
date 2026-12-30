@@ -203,7 +203,7 @@ class LoadBalancerChatClient(provider: AiProvider, clientEnv: Env) extends KindB
       // the providers whose circuit is open, and those that take no more calls (pushed state, no usable target), are
       // left out. When that leaves none, every one is tried anyway rather than failing
       val healthy = (if (settings.enabled) allTargets.filterNot(p => ProviderCircuitBreaker.isOpen(p.id, now)) else allTargets)
-        .filter(p => ProviderStates.selectable(p, now))
+        .filter(p => ProviderStates.selectable(p, now, body.select("model").asOptString.filterNot(_ => withModel.exists(_ eq p))))
       val candidates = if (healthy.nonEmpty) healthy else allTargets
       val selectedProvider = loadBalancing.select(LoadBalancerChatClient.counter.incrementAndGet().toString, candidates)
       selectedProvider.getChatClient() match {

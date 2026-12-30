@@ -22,6 +22,8 @@ import {
   useConfirm,
   useToast,
 } from '../components/ui';
+import { freeOffersOn } from '../components/freeoffers';
+import { QuotaLimit } from '../components/quota';
 import { Icon } from '../components/icons';
 import { Link } from '../lib/router';
 import { backend } from '../lib/backend';
@@ -494,6 +496,12 @@ export function ProvidersPage() {
   return (
     <div className="content">
       <PageHeader title="Providers" description="Bring your own provider keys. Each connected provider exposes its models on this workspace's base URL.">
+        {freeOffersOn() && (
+          <Link className="btn" to={`/workspaces/${workspace.id}/free-providers`}>
+            <Icon name="sparkles" />
+            Free providers
+          </Link>
+        )}
         {write && (
           <button className="btn primary" disabled={!cat.length} onClick={() => openNew(cat.find((c) => c.id === 'openai') || cat[0])}>
             Add provider
@@ -564,6 +572,7 @@ export function ProvidersPage() {
                             Known costs only
                           </Badge>
                         )}
+                        <QuotaLimit connection={conn} onRetry={connections.reload} />
                       </div>
                     </td>
                     <td className="actions">
