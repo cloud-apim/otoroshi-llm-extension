@@ -333,10 +333,14 @@ class OutgoingCallsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     }
     assertEquals(asks.get(), 0L)
     assertEquals(rpc(closed, "CreateTaskPushNotificationConfig", Json.obj("taskId" -> "t", "url" -> url)).at("error.code").asOpt[Int], A2AErrors.InvalidParams.some)
-    assertEquals(rpc(closed, "SendMessage", message(None)).at("result.task.status.state").asOpt[String], "TASK_STATE_COMPLETED".some)
-    assertEquals(rpc(closed, "CreateTaskPushNotificationConfig", Json.obj("taskId" -> "t", "url" -> "https://hooks.example.com/")).at("result.url").asOpt[String], "https://hooks.example.com/".some)
+    def task(server: A2AServer) = {
+      val answer = rpc(server, "SendMessage", message(None))
+      assertEquals(answer.at("result.task.status.state").asOpt[String], "TASK_STATE_COMPLETED".some)
+      answer.at("result.task.id").asString
+    }
+    assertEquals(rpc(closed, "CreateTaskPushNotificationConfig", Json.obj("taskId" -> task(closed), "url" -> "https://hooks.example.com/")).at("result.url").asOpt[String], "https://hooks.example.com/".some)
 
-    assertEquals(rpc(open, "CreateTaskPushNotificationConfig", Json.obj("taskId" -> "t", "url" -> url)).at("result.url").asOpt[String], url.some)
+    assertEquals(rpc(open, "CreateTaskPushNotificationConfig", Json.obj("taskId" -> task(open), "url" -> url)).at("result.url").asOpt[String], url.some)
     val sent = notifications(assertEquals(rpc(open, "SendMessage", message(url.some)).at("result.task.status.state").asOpt[String], "TASK_STATE_COMPLETED".some))
     assertEquals(sent.map(_.uri), Seq("/done"))
     assert(sent.head.body.contains("forty two"), sent.head.body)

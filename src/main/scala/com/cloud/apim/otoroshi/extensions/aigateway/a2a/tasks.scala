@@ -13,7 +13,20 @@ import scala.util.Try
 // result of A2ATaskStore.listTasks: a page of tasks + cursor + total (decision Q2 / ListTasks pagination)
 case class A2ATaskPage(tasks: Seq[A2ATask], nextPageToken: String, pageSize: Int, totalSize: Int)
 
-// Ephemeral A2A Task store (decision Q2=B). Tasks are NOT standard Otoroshi entities (not in state sync): they are
+/**
+ * Whose tasks they are: the ones of a server and, for this server, of one of its callers.
+ *
+ * @param caller None when the route does not know its callers, their tasks are only found by their id
+ * @param shared the callers of the server see the tasks of each other
+ */
+case class A2ATaskOwner(server: String, caller: Option[JsValue] = None, shared: Boolean = false) {
+  def canList: Boolean = shared || caller.isDefined
+  // names of any shape are never mixed up in the keys of the datastore
+  lazy val id: String = Json.stringify(if (shared) Json.arr(server, "shared") else Json.arr(server, "caller", caller)).sha256
+}
+
+// Ephemeral A2A Task store (decision Q2=B). Everything it holds is under the owner of the tasks: what belongs to another
+// one is not found. Tasks are NOT standard Otoroshi entities (not in state sync): they are
 // stored directly in Redis with a differentiated TTL via the otoroshi RedisLike datastore. A `contextId` secondary
 // index (Redis set) groups tasks for multi-turn coherence (decision Q5=A).
 //
@@ -21,7 +34,7 @@ case class A2ATaskPage(tasks: Seq[A2ATask], nextPageToken: String, pageSize: Int
 // to node lifecycle; `env.datastores.redis` is the idiomatic RedisLike already used by every entity datastore and
 // natively supports TTL, so we build on it here. A dedicated stateful client (separate Redis) can be swapped in later
 // by providing an alternative RedisLike.
-class A2ATaskStore(env: Env, redisOpt: Option[RedisLike] = None) {
+class A2ATaskStore(env: Env, val owner: A2ATaskOwner, redisOpt: Option[RedisLike] = None) {
 
   private given ec: ExecutionContext = env.otoroshiExecutionContext
 
@@ -33,22 +46,20 @@ class A2ATaskStore(env: Env, redisOpt: Option[RedisLike] = None) {
   val terminalTtlSeconds: Long = 3600L          // 1h
   val activeTtlSeconds: Long   = 24L * 3600L     // 24h
 
-  private def taskKey(id: String): String        = s"${env.storageRoot}:extensions:${extId}:a2a-tasks:${id}"
-  private def contextKey(ctxId: String): String  = s"${env.storageRoot}:extensions:${extId}:a2a-contexts:${ctxId}"
-  private def indexKey: String                   = s"${env.storageRoot}:extensions:${extId}:a2a-task-index"
-  private def pushKey(taskId: String, cfgId: String): String = s"${env.storageRoot}:extensions:${extId}:a2a-push:${taskId}:${cfgId}"
-  private def pushIndexKey(taskId: String): String          = s"${env.storageRoot}:extensions:${extId}:a2a-push-idx:${taskId}"
+  private def ownerKey(kind: String): String     = s"${env.storageRoot}:extensions:${extId}:${kind}:${owner.id}"
+  private def taskKey(id: String): String        = s"${ownerKey("a2a-tasks")}:${id}"
+  private def contextKey(ctxId: String): String  = s"${ownerKey("a2a-contexts")}:${ctxId}"
+  private def indexKey: String                   = ownerKey("a2a-task-index")
+  private def pushKey(taskId: String, cfgId: String): String = s"${ownerKey("a2a-push")}:${taskId}:${cfgId}"
+  private def pushIndexKey(taskId: String): String          = s"${ownerKey("a2a-push-idx")}:${taskId}"
 
   private def ttlFor(state: TaskState): Long = if (state.isTerminal) terminalTtlSeconds else activeTtlSeconds
 
   def put(task: A2ATask): Future[A2ATask] = {
     val ttl = ttlFor(task.status.state)
+    val indexes = if (owner.canList) Seq(indexKey, contextKey(task.contextId)) else Seq.empty
     redis.set(taskKey(task.id), task.json.stringify, exSeconds = Some(ttl)).flatMap { _ =>
-      redis.sadd(indexKey, task.id).flatMap { _ =>
-        redis.sadd(contextKey(task.contextId), task.id).flatMap { _ =>
-          redis.expire(contextKey(task.contextId), activeTtlSeconds.toInt).map(_ => task)
-        }
-      }
+      Future.sequence(indexes.map(key => redis.sadd(key, task.id).flatMap(_ => redis.expire(key, activeTtlSeconds.toInt)))).map(_ => task)
     }
   }
 

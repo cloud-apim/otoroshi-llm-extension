@@ -522,6 +522,8 @@ case class A2APushConfig(
     tenant.foreach(t => o = o ++ Json.obj("tenant" -> t))
     o
   }
+  // what a client reads: the token and the credentials it gave are only for the notifications
+  def publicJson: JsValue = copy(token = None, authentication = authentication.map(_.copy(credentials = None))).json
 }
 object A2APushConfig {
   def from(json: JsValue): A2APushConfig = A2APushConfig(

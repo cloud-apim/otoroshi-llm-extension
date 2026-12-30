@@ -132,6 +132,7 @@ case class A2AServer(
   backend: A2AServerBackend = A2AServerBackend(),
   tenant: Option[String] = None,   // multi-tenant: declared on the generated AgentInterface
   pushAllowedHosts: Seq[String] = Seq.empty, // the hosts of the push notifications that can be private, or in http
+  sharedTasks: Boolean = false,    // the callers of the server see the tasks of each other
 ) extends EntityLocationSupport {
   override def internalId: String = id
   override def theName: String = name
@@ -169,6 +170,7 @@ object A2AServer {
       "backend" -> o.backend.json,
       "tenant" -> o.tenant,
       "push_allowed_hosts" -> o.pushAllowedHosts,
+      "shared_tasks" -> o.sharedTasks,
     )
     override def reads(json: JsValue): JsResult[A2AServer] = Try {
       A2AServer(
@@ -183,6 +185,7 @@ object A2AServer {
         backend = json.select("backend").asOpt[JsValue].map(A2AServerBackend.from).getOrElse(A2AServerBackend()),
         tenant = json.select("tenant").asOpt[String],
         pushAllowedHosts = json.select("push_allowed_hosts").asOpt[Seq[String]].getOrElse(Seq.empty),
+        sharedTasks = json.select("shared_tasks").asOpt[Boolean].getOrElse(false),
       )
     } match {
       case Failure(ex)    => JsError(ex.getMessage)
