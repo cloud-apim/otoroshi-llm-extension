@@ -26,6 +26,10 @@ Instead, the gateway keeps an **episode** in memory per provider account:
 An episode that starts as throttling and turns out to be an empty account is re-qualified on the spot, and the
 louder alert is raised then — you are not left with a "just throttling" diagnosis on a problem that needs you.
 
+The other way around takes proof. The body of a refused streamed call is not read, so its `429` alone cannot tell a
+rate limit from an empty account: an account known to be out of credit stays so until a call is served, or until a
+refusal whose body was read only speaks of a rate limit.
+
 Errors that say nothing about quotas — a `500`, a timeout, a bad API key — never open or close an episode, so a
 provider that is throttled and briefly errors out stays correctly marked as throttled.
 
@@ -176,6 +180,11 @@ provider should be skipped.
 
 A provider with several tokens uses them in turn, and each of them is an account of its own. The provider can be used
 again as soon as one of its tokens is served, while the incident of the refused one goes on until it serves too.
+
+Changing the token, the url or the kind of a provider moves it to another account: the first call served there takes
+it out of the incident of the account it left, which is over once none of your providers is left in it. A provider
+spread over several [targets](/docs/llm-gateway/provider-targets) has an account per server: a target that serves says
+nothing about the one that is out of credit.
 
 The credential itself is never part of an alert.
 

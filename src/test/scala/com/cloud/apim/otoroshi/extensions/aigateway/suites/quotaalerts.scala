@@ -122,6 +122,7 @@ class QuotaAlertsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
       filtering = DataExporterConfigFiltering(
         include = Seq(
           Json.obj("@type" -> "AlertEvent", "alert" -> ProviderQuotas.throttledAlert),
+          Json.obj("@type" -> "AlertEvent", "alert" -> ProviderQuotas.creditExhaustedAlert),
           Json.obj("@type" -> "AlertEvent", "alert" -> ProviderQuotas.recoveredAlert),
         )
       ),
@@ -242,6 +243,24 @@ class QuotaAlertsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assertEquals(recovered.select("refused_calls").asOpt[Long], 4L.some, s"the recovery alert should report the refused calls: ${recovered}")
     assertEquals(recovered.select("endpoint").asOptString, endpoint.some)
     assert(recovered.select("duration_ms").asOpt[Long].exists(_ >= 0L), "the recovery alert should report how long it lasted")
+  }
+
+  test("an empty account raises one alert, whatever the refusals whose body was not read in between") {
+    given env: Env = otoroshi.env
+    setup
+    ProviderQuotas.reset()
+    alerts = Seq.empty
+    val url = "https://api.empty-account.com/v1/chat"
+    val outOfCredit = """{"error":{"code":"insufficient_quota"}}""".some
+
+    ProviderQuotas.record("Example", url, 429, outOfCredit)
+    ProviderQuotas.record("Example", url, 429, None)
+    assertEquals(ProviderQuotas.all.map(_.kind), Seq(QuotaIncidentKind.CreditExhausted))
+    ProviderQuotas.record("Example", url, 429, outOfCredit)
+    await(8.seconds)
+    assertEquals(alertsNamed(ProviderQuotas.creditExhaustedAlert).size, 1, s"got ${alerts.map(_.select("alert").asOptString)}")
+    assertEquals(alertsNamed(ProviderQuotas.throttledAlert).size, 0)
+    ProviderQuotas.reset()
   }
 
   test("a provider served on another account of the same endpoint announces no recovery") {

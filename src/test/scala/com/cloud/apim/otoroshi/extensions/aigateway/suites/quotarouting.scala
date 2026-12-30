@@ -12,6 +12,8 @@ import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.OpenAiCompatProxy
 import play.api.libs.json.Json
 import reactor.core.publisher.Mono
+import reactor.netty.NettyOutbound
+import reactor.netty.http.server.{HttpServerRequest, HttpServerResponse}
 
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
@@ -82,20 +84,29 @@ class QuotaRoutingSuite extends LlmExtensionOneOtoroshiServerPerSuite {
   val outOfCredit = """{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"""
   val rateLimited = """{"error":"rate limit reached"}"""
 
+  def openAiOk(content: String): String =
+    s"""{"id":"1","object":"chat.completion","created":1,"model":"llama2","choices":[{"index":0,"message":{"role":"assistant","content":"${content}"},"finish_reason":"stop"}]}"""
+
+  // the ollama api and the openai one, on the same accounts
+  def answerAccount(answer: String => String)(req: HttpServerRequest, response: HttpServerResponse): NettyOutbound = {
+    val token = Option(req.requestHeaders().get("Authorization")).map(_.stripPrefix("Bearer ")).getOrElse("")
+    lastToken.set(token)
+    req.receiveContent().ignoreElements().subscribe()
+    refusedTokens.get(token) match {
+      case None => response.status(200).addHeader("Content-Type", "application/json").sendString(Mono.just(answer(token)))
+      case Some(body) =>
+        val refusal = response.status(429).addHeader("Content-Type", "application/json")
+        (if (body == rateLimited) refusal.addHeader("Retry-After", "60") else refusal).sendString(Mono.just(body))
+    }
+  }
+
   val (sharedPort, _) = createTestServerWithRoutes("shared", routes => routes
     .get("/api/tags", (req, response) => response.status(200).addHeader("Content-Type", "application/json")
       .sendString(Mono.just("""{"models":[{"name":"llama2"}]}""")))
-    .post("/api/chat", (req, response) => {
-      val token = Option(req.requestHeaders().get("Authorization")).map(_.stripPrefix("Bearer ")).getOrElse("")
-      lastToken.set(token)
-      req.receiveContent().ignoreElements().subscribe()
-      refusedTokens.get(token) match {
-        case None => response.status(200).addHeader("Content-Type", "application/json").sendString(Mono.just(ollamaOk(token)))
-        case Some(body) =>
-          val refusal = response.status(429).addHeader("Content-Type", "application/json")
-          (if (body == rateLimited) refusal.addHeader("Retry-After", "60") else refusal).sendString(Mono.just(body))
-      }
-    })
+    .get("/v1/models", (req, response) => response.status(200).addHeader("Content-Type", "application/json")
+      .sendString(Mono.just("""{"object":"list","data":[{"id":"llama2","object":"model"}]}""")))
+    .post("/api/chat", (req, response) => answerAccount(ollamaOk)(req, response))
+    .post("/v1/chat/completions", (req, response) => answerAccount(openAiOk)(req, response))
   )
 
   def ext = otoroshi.env.adminExtensions.extension[AiExtensionAlias].get
@@ -260,6 +271,11 @@ class QuotaRoutingSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     provider.copy(connection = provider.connection ++ Json.obj("token" -> token))
   }
 
+  def openAiAccountProvider(name: String, token: String): AiProvider = {
+    val provider = accountProvider(name, token)
+    provider.copy(provider = "ollama-openai", connection = provider.connection ++ Json.obj("base_url" -> s"http://localhost:${sharedPort}/v1"))
+  }
+
   def probe(provider: AiProvider): Unit = ProviderHealthchecks.probe(provider)(using ec, otoroshi.env).awaitf(30.seconds)
 
   def heldBy(provider: AiProvider): Option[QuotaIncidentKind] = ProviderQuotas.episodeForProvider(provider.id).map(_.kind)
@@ -382,6 +398,113 @@ class QuotaRoutingSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     probe(provider.copy(connection = provider.connection ++ Json.obj("token" -> "sk-new")))
     assertEquals(heldBy(provider), None)
     assertEquals(ProviderQuotas.all.size, 0, "no provider uses the old account any more, its incident is over")
+  }
+
+  test("a streamed refusal, whose body is not read, does not turn an empty account into a throttled one") {
+    given env: Env = otoroshi.env
+    resetAccounts()
+    val provider = openAiAccountProvider("streamed", "sk-streamed")
+    def stream(): Unit = {
+      val answer = provider.getChatClient().get.stream(ChatPrompt(Seq(ChatMessage.input("user", "hey", None, Json.obj()))), TypedMap.empty, Json.obj())(using ec, env).awaitf(30.seconds)
+      assert(answer.isLeft, "the call should have been refused")
+    }
+
+    refusedTokens.put("sk-streamed", outOfCredit)
+    probe(provider)
+    val before = ProviderQuotas.all.head
+    assertEquals(before.kind, QuotaIncidentKind.CreditExhausted)
+    // the server says when to come back, as for a rate limit: it is not what the account waits for
+    refusedTokens.put("sk-streamed", rateLimited)
+    stream()
+    val after = ProviderQuotas.all.head
+    assertEquals((after.kind, after.reason, after.retryAt), (before.kind, before.reason, before.retryAt))
+    assertEquals(after.hits.get(), 2L, "the streamed refusal is counted all the same")
+    assertEquals(listModels(provider), List.empty[String])
+
+    // a refusal that was read and only speaks of a rate limit does
+    probe(provider)
+    assertEquals(heldBy(provider), QuotaIncidentKind.Throttled.some)
+
+    // alone, a streamed refusal is still throttling
+    resetAccounts()
+    refusedTokens.put("sk-streamed", rateLimited)
+    stream()
+    assertEquals(heldBy(provider), QuotaIncidentKind.Throttled.some)
+    assert(ProviderQuotas.all.head.retryAt.isDefined, "Retry-After should have been read")
+  }
+
+  // writes a provider and waits for the extension to know this version of it
+  def save(provider: AiProvider): AiProvider = {
+    client.forEntity("ai-gateway.extensions.cloud-apim.com", "v1", "providers").upsertEntity(provider).awaitf(10.seconds)
+    eventually("the provider should be in the state of the extension")(
+      ext.states.provider(provider.id).exists(p => p.connection == provider.connection && p.provider == provider.provider))
+    provider
+  }
+
+  test("changing the url or the kind of a provider ends the incident of the server it left") {
+    resetAccounts()
+    refusedTokens.put("sk-moved", outOfCredit)
+    val elsewhere = s"http://localhost:${fallbackPort}"
+
+    val moved = save(accountProvider("moved", "sk-moved"))
+    probe(moved)
+    assertEquals(heldBy(moved), QuotaIncidentKind.CreditExhausted.some)
+    probe(save(moved.copy(connection = moved.connection ++ Json.obj("base_url" -> elsewhere))))
+    assertEquals(heldBy(moved), None, "the provider is served by its new server")
+    assertEquals(ProviderQuotas.all.size, 0, "no provider uses the old one any more, its incident is over")
+
+    // the same server, asked another way
+    val converted = save(accountProvider("converted", "sk-moved"))
+    probe(converted)
+    assertEquals(heldBy(converted), QuotaIncidentKind.CreditExhausted.some)
+    refusedTokens.clear()
+    probe(save(openAiAccountProvider("converted", "sk-moved").copy(id = converted.id)))
+    assertEquals(heldBy(converted), None)
+    assertEquals(ProviderQuotas.all.size, 0)
+  }
+
+  test("a target that is served does not end the incident of another target") {
+    resetAccounts()
+    refusedTokens.put("sk-targets", outOfCredit)
+    val shared = s"http://localhost:${sharedPort}"
+    val elsewhere = s"http://localhost:${fallbackPort}"
+    val base = accountProvider("targets", "sk-targets")
+    val provider = save(base.copy(connection = (base.connection - "base_url") ++ Json.obj("targets" -> Json.arr(
+      Json.obj("id" -> "refused", "base_url" -> shared),
+      Json.obj("id" -> "served", "base_url" -> elsewhere),
+    ))))
+
+    // one probe per target, twice: whichever answers last, the refusal of the first one stands
+    probe(provider)
+    probe(provider)
+    assertEquals(ProviderQuotas.all.map(e => (e.endpoint, e.kind)), Seq((shared, QuotaIncidentKind.CreditExhausted)))
+    assertEquals(ProviderQuotas.all.head.providerIds, Set(provider.id))
+    assert(ProviderQuotas.episodeForProvider(provider.id, shared).isDefined)
+    assertEquals(ProviderQuotas.episodeForProvider(provider.id, elsewhere), None)
+
+    // the refused target is taken out of the provider
+    probe(save(provider.copy(connection = provider.connection ++ Json.obj("targets" -> Json.arr(Json.obj("id" -> "served", "base_url" -> elsewhere))))))
+    assertEquals(ProviderQuotas.all.size, 0)
+  }
+
+  test("a model of a kind that has one server per model does not end the incident of another model") {
+    given env: Env = otoroshi.env
+    resetAccounts()
+    val provider = save(AiProvider(
+      id = UUID.randomUUID().toString,
+      name = "one server per model",
+      provider = "ovh-ai-endpoints",
+      connection = Json.obj("token" -> "sk-models", "unified" -> false),
+      options = Json.obj("model" -> "a"),
+    ))
+    def answered(model: String, status: Int): Unit =
+      ProviderQuotas.record("OVH", s"https://${model}.endpoints.example.com/api/openai_compat/v1/chat/completions", status, None, _ => None, provider.id.some, "sk-models")
+
+    answered("a", 402)
+    answered("b", 200)
+    assertEquals(heldBy(provider), QuotaIncidentKind.CreditExhausted.some)
+    answered("a", 200)
+    assertEquals(heldBy(provider), None)
   }
 
   test("a healthcheck can never be configured to hammer a provider") {

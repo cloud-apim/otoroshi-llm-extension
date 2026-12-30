@@ -46,7 +46,8 @@ object QuotaIncidentKind {
   def fromName(name: String): Option[QuotaIncidentKind] = all.find(_.name == name)
 }
 
-case class QuotaIncident(kind: QuotaIncidentKind, status: Int, reason: String)
+// `presumed` when the status alone leaves a doubt on the kind, and the body that would settle it was not read
+case class QuotaIncident(kind: QuotaIncidentKind, status: Int, reason: String, presumed: Boolean = false)
 
 case class QuotaEpisode(
   providerKind: String,
@@ -148,13 +149,13 @@ object ProviderQuotas {
   /**
    * 402 always means the account ran out of credit. 429 is the standard throttling answer, unless the body says
    * the credit is gone. 403 is only a quota problem when the body says so, otherwise it is a plain credentials
-   * failure and must not raise anything.
+   * failure and must not raise anything. A 429 without a body, the one of a streamed call, is presumed to be throttling.
    */
   def classify(status: Int, body: => Option[String]): Option[QuotaIncident] = status match {
     case 402 => QuotaIncident(QuotaIncidentKind.CreditExhausted, status, "out of credits").some
     case 429 if body.exists(mentions(_, creditWords)) =>
       QuotaIncident(QuotaIncidentKind.CreditExhausted, status, "quota exhausted for the account").some
-    case 429 => QuotaIncident(QuotaIncidentKind.Throttled, status, "rate limit exceeded").some
+    case 429 => QuotaIncident(QuotaIncidentKind.Throttled, status, "rate limit exceeded", presumed = body.isEmpty).some
     case 403 if body.exists(mentions(_, creditWords)) =>
       QuotaIncident(QuotaIncidentKind.CreditExhausted, status, "out of credits").some
     case 403 if body.exists(mentions(_, quotaWords)) =>
@@ -269,43 +270,64 @@ object ProviderQuotas {
         // a throttling episode that turns out to be a credit problem must be re-qualified: it stops being
         // something we can wait out, and deserves the louder alert
         val escalates = existing.kind == QuotaIncidentKind.Throttled && incident.kind == QuotaIncidentKind.CreditExhausted
-        val escalated = existing.copy(
+        // the other way around, only a refusal that says so tells that an empty account is now merely throttled: one
+        // more refusal that was not read is what an empty account answers too, it changes nothing of what is known
+        val unsure = existing.kind == QuotaIncidentKind.CreditExhausted && incident.presumed
+        val qualified = if (unsure) existing else existing.copy(
           kind = incident.kind,
           status = incident.status,
           reason = incident.reason,
           retryAt = retryAtFrom(header, now).orElse(existing.retryAt),
+        )
+        val refused = qualified.copy(
           providerIds = existing.providerIds ++ providerId.toSet,
           servedElsewhere = existing.servedElsewhere -- providerId.toSet,
           lastRefusalAt = now,
         )
-        episodes.update(account, escalated)
+        episodes.update(account, refused)
         if (escalates) {
           AiExtension.logger.warn(s"provider '${providerKind}' on ${endpoint} is not throttled but out of credits")
-          if (alertsEnabled) Alerts.send(AlertEvent.generic(creditExhaustedAlert, providerKind, endpoint)(escalated.json.asObject))
+          if (alertsEnabled) Alerts.send(AlertEvent.generic(creditExhaustedAlert, providerKind, endpoint)(refused.json.asObject))
         }
       }
     }
   }
 
   /**
-   * A provider was just served on an account, the incidents of its other ones on the same endpoint are no reason to
-   * leave it aside any more. They are not over for that: a provider with several tokens uses them in turn, the refused
-   * one will be again. With a single token, the refused one was replaced: the provider leaves the incident, which is
-   * over once no provider is left in it.
+   * A provider was just served on an account, its incidents on other ones may be no reason to leave it aside any more:
+   *
+   *  - on a server it does not call any more (its url or its kind was changed), it leaves the incident. A provider
+   *    that calls several servers keeps the incidents of the others: one target that serves says nothing about another.
+   *  - on the same server, with another token: a provider with several tokens uses them in turn, the refused one will be
+   *    used again, so the incident goes on without holding the provider. With a single token, the refused one was
+   *    replaced: the provider leaves the incident.
+   *
+   * An incident no provider is left in is over.
    */
   private def release(providerId: String, served: Account)(using env: Env): Unit = {
+    lazy val provider = env.adminExtensions.extension[AiExtension].flatMap(ext => ModelEntityTypes.find(ext, providerId))
     episodes.foreach {
-      case (account, episode) if account != served && account.providerKind == served.providerKind && account.endpoint == served.endpoint && episode.providerIds.contains(providerId) =>
-        if (!hasSingleToken(providerId)) episodes.updateWith(account)(_.map(e => e.copy(servedElsewhere = e.servedElsewhere + providerId)))
-        else if (episode.providerIds.size == 1) close(account)
-        else episodes.updateWith(account)(_.map(e => e.copy(providerIds = e.providerIds - providerId)))
+      case (account, episode) if account != served && episode.providerIds.contains(providerId) =>
+        val sameServer = account.providerKind == served.providerKind && account.endpoint == served.endpoint
+        if (sameServer && !provider.exists(hasSingleToken)) {
+          episodes.updateWith(account)(_.map(e => e.copy(servedElsewhere = e.servedElsewhere + providerId)))
+        } else if (sameServer || provider.exists(p => !calls(p, account, served))) {
+          if (episode.providerIds.size == 1) close(account)
+          else episodes.updateWith(account)(_.map(e => e.copy(providerIds = e.providerIds - providerId)))
+        }
       case _ => ()
     }
   }
 
-  private def hasSingleToken(providerId: String)(using env: Env): Boolean = {
-    env.adminExtensions.extension[AiExtension].flatMap(ext => ModelEntityTypes.find(ext, providerId))
-      .exists(entity => !entity.connection.select("token").asOpt[String].exists(_.contains(",")))
+  private def hasSingleToken(provider: ModelEntity): Boolean =
+    !provider.connection.select("token").asOpt[String].exists(_.contains(","))
+
+  /** whether a provider that was just served by a server also calls the one of another account */
+  private def calls(provider: ModelEntity, account: Account, served: Account): Boolean = {
+    // one server per model, under the same domain
+    def oneServerPerModel = provider.provider.toLowerCase == "ovh-ai-endpoints"
+    account.providerKind == served.providerKind &&
+      (oneServerPerModel || ProviderTargets.of(provider).exists(_.endpoint == account.endpoint))
   }
 
   private def close(account: Account)(using env: Env): Unit = {
