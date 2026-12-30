@@ -90,9 +90,13 @@ The [OAuth tutorial](/docs/mcp/mcp-tutorial-oauth) walks through a full setup; t
 | `enforce_oauth` | boolean | `false` | Require a valid OAuth 2.0 Bearer token on every MCP request. A missing/invalid token returns `401` with a `WWW-Authenticate: Bearer ... resource_metadata="..."` header ([RFC 9728](https://datatracker.ietf.org/doc/html/rfc9728) discovery). |
 | `auth_module_ref` | string | — | The OAuth2/OIDC auth module used to validate tokens. |
 | `auth_prm_url` | string | — | Override the `resource_metadata` URL advertised in the `401` (default: `<proto>://<host>/.well-known/oauth-protected-resource`). |
-| `validate_audience` | boolean | `false` | **Audience binding ([RFC 8707](https://datatracker.ietf.org/doc/html/rfc8707))**: require the token `aud` claim to match this MCP server's URL. Prevents token-passthrough / confused-deputy. The `aud` claim may be a single string **or** an array. |
+| `validate_audience` | boolean | `false` | **Audience binding ([RFC 8707](https://datatracker.ietf.org/doc/html/rfc8707))**: require the token `aud` claim to match this MCP server's URL. Prevents token-passthrough / confused-deputy. The `aud` claim may be a single string **or** an array. With `opaque_token`, the audience is the `aud` of the introspection answer: `use_introspection` is then required (see below). |
 | `opaque_token` | boolean | `false` | Accept **opaque (non-JWT) access tokens**, validated remotely (userinfo endpoint by default) instead of local JWT signature verification. |
 | `use_introspection` | boolean | `false` | For opaque tokens, validate via the auth module's **[RFC 7662](https://datatracker.ietf.org/doc/html/rfc7662) introspection endpoint** instead of userinfo. |
+
+:::info Audience of opaque tokens
+An opaque token carries nothing the gateway can read, and a userinfo endpoint does not tell who the token was made for. Checking its audience needs the introspection: a server with `enforce_oauth`, `opaque_token` and `validate_audience` but without `use_introspection` is refused when it is saved, and refuses its calls when these options come from the plugin. With the introspection, a token whose answer has no `aud`, or the one of another resource, gets a `401`: if your identity provider does not give `aud` there, turn `validate_audience` off.
+:::
 
 :::tip One-click setup
 The [**Protected MCP Streamable HTTP preset**](/docs/mcp/mcp-plugins#protected-mcp-streamable-http-preset) wires a protected MCP endpoint **and** the RFC 9728 discovery document from a single virtual server reference.
@@ -150,7 +154,7 @@ Both are enforced at the `tools/call` chokepoint and backed by the shared datast
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `tool_rate_limits` | object | Map of `tool name` (or `"*"`) → max calls **per minute per consumer** (fixed 60s window). The consumer is resolved as apikey > authenticated user > bearer token. `0`/absent = no limit. |
+| `tool_rate_limits` | object | Map of `tool name` (or `"*"`) → max calls **per minute per consumer** (fixed 60s window). The consumer is resolved as apikey > authenticated user > subject (or client) of an introspected token > bearer token > IP address of the caller. Each server has its own count, wherever it is served. `0`/absent = no limit. |
 | `tool_cache_ttls` | object | Map of `tool name` (or `"*"`) → cache **TTL in seconds** for the tool result. Opt-in, for idempotent tools only. Only successful results are cached, keyed by tool + arguments. `0`/absent = no cache. |
 
 ```js

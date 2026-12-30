@@ -1,6 +1,6 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.entities
 
-import otoroshi.api.{GenericResourceAccessApiWithState, Resource, ResourceVersion}
+import otoroshi.api.{GenericResourceAccessApiWithStateAndWriteValidation, Resource, ResourceVersion}
 import otoroshi.env.Env
 import otoroshi.models.{EntityLocation, EntityLocationSupport}
 import otoroshi.next.extensions.AdminExtensionId
@@ -117,7 +117,7 @@ object McpVirtualServer {
       "mcp-virtual-server",
       "ai-gateway.extensions.cloud-apim.com",
       ResourceVersion("v1", true, false, true),
-      GenericResourceAccessApiWithState[McpVirtualServer](
+      GenericResourceAccessApiWithStateAndWriteValidation[McpVirtualServer](
         format = McpVirtualServer.format,
         clazz = classOf[McpVirtualServer],
         keyf = id => datastores.mcpVirtualServersDataStore.key(id),
@@ -143,7 +143,12 @@ object McpVirtualServer {
         canBulk = true,
         stateAll = () => states.allMcpVirtualServers(),
         stateOne = id => states.mcpVirtualServer(id),
-        stateUpdate = values => states.updateMcpVirtualServers(values)
+        stateUpdate = values => states.updateMcpVirtualServers(values),
+        writeValidator = (entity, _, _, _, _, _, _) => {
+          // the admin api answers with this status instead of a 500
+          if (entity.config.audienceUnreadable) Json.obj("error" -> McpProxyEndpointConfig.UnreadableAudience, "http_status_code" -> 400).leftf
+          else entity.rightf
+        },
       )
     )
   }

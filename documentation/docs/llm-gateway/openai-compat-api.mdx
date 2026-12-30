@@ -861,6 +861,11 @@ configure the client with an `Authorization` header, or expose the same virtual 
 with `enforce_oauth` — see the [MCP exposition plugins](/docs/mcp/mcp-plugins).
 :::
 
+The options of the virtual server apply here as they do on a route of its own. A server with `enforce_oauth` asks
+for its OAuth 2.0 token on `/mcp` too, on top of what the route asks for: when the route needs an API key, the
+client sends the token as `Authorization: Bearer` and the key in its own headers (`Otoroshi-Client-Id` and
+`Otoroshi-Client-Secret`). To serve the same tools with API keys only, use a virtual server without `enforce_oauth`.
+
 ## Securing the API
 
 Since this plugin exposes a powerful multi-endpoint AI API, you will want to secure it properly. Otoroshi provides several authentication mechanisms that can be combined on the same route. The key idea is that all security plugins run **before** the backend call, so you can stack multiple authentication methods and let the first valid one through.

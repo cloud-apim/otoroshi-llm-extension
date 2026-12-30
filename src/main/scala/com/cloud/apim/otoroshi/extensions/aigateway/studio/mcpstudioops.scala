@@ -2,7 +2,7 @@ package com.cloud.apim.otoroshi.extensions.aigateway.studio
 
 import otoroshi.next.extensions.*
 import otoroshi.utils.syntax.implicits.*
-import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{McpStudioAlertMessages, McpStudioAlerts}
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{McpStudioAlertChannels, McpStudioAlertMessages, McpStudioAlerts}
 import play.api.libs.json.*
 import play.api.mvc.Results
 
@@ -150,7 +150,7 @@ trait McpStudioOps extends McpStudioObserve {
   // a url shown without its secrets: the host, then nothing (a webhook url is its own credential)
   private def masked(url: String): String = Option(java.net.URI.create(url)).map(u => s"${u.getScheme}://${u.getHost}/…").getOrElse("…")
 
-  protected def channelsOf(ws: Workspace): Seq[JsObject] = ws.settings.select("alert_channels").asOpt[Seq[JsObject]].getOrElse(Seq.empty)
+  protected def channelsOf(ws: Workspace): Future[Seq[JsObject]] = McpStudioAlertChannels.of(ws.id, ws.settings)
 
   protected def channelJson(c: JsObject): JsObject = Json.obj(
     "id" -> c.select("id").asOptString.getOrElse(""),
@@ -158,7 +158,8 @@ trait McpStudioOps extends McpStudioObserve {
     "format" -> c.select("format").asOptString.getOrElse("generic"),
     "enabled" -> c.select("enabled").asOptBoolean.getOrElse(true),
     "url" -> SecretSentinel,
-    "url_hint" -> c.select("url").asOptString.map(u => scala.util.Try(masked(u)).getOrElse("…")).getOrElse(""),
+    // a reference to a vault tells nothing of the url, it is shown as it is
+    "url_hint" -> c.select("url").asOptString.map(u => if (McpStudioAlertChannels.isVaultReference(u)) u else scala.util.Try(masked(u)).getOrElse("…")).getOrElse(""),
   )
 
   private val SecretSentinel = "__ai_studio_secret__"
@@ -166,7 +167,10 @@ trait McpStudioOps extends McpStudioObserve {
   /** the channels of a workspace, the whole list: an url left as the sentinel keeps the one stored */
   protected def saveChannels(ws: Workspace, form: JsObject)(using call: AiStudioApiRequest): Future[Seq[JsObject]] = {
     writable(ws)
-    val current = channelsOf(ws)
+    channelsOf(ws).flatMap(current => saveChannels(ws, form, current))
+  }
+
+  private def saveChannels(ws: Workspace, form: JsObject, current: Seq[JsObject])(using call: AiStudioApiRequest): Future[Seq[JsObject]] = {
     val channels = form.value.get("channels") match {
       case Some(JsArray(items)) => items.toSeq.map {
         case o: JsObject =>
@@ -175,7 +179,7 @@ trait McpStudioOps extends McpStudioObserve {
             case Some(SecretSentinel) | None => current.find(_.select("id").asOptString.contains(id)).flatMap(_.select("url").asOptString).getOrElse(throw badRequest("a new channel needs its 'url'"))
             case Some(u) => u
           }
-          if (!url.startsWith("https://") && !url.startsWith("http://")) throw badRequest("a channel url must be an http(s) url")
+          if (!McpStudioAlertChannels.isHttp(url) && !McpStudioAlertChannels.isVaultReference(url)) throw badRequest("a channel url must be an http(s) url, or a reference to a vault (${vault://...})")
           val format = string(o, "format").getOrElse("generic")
           if (!McpStudioAlertMessages.Formats.contains(format)) throw badRequest(s"'format' must be one of ${McpStudioAlertMessages.Formats.mkString(", ")}")
           Json.obj("id" -> id, "name" -> string(o, "name").getOrElse(format), "url" -> url, "format" -> format, "enabled" -> boolean(o, "enabled").getOrElse(true))
@@ -184,7 +188,9 @@ trait McpStudioOps extends McpStudioObserve {
       case _ => throw badRequest("'channels' is required")
     }
     for {
-      _ <- Workspaces.update(ws.entity ++ Json.obj("settings" -> (ws.settings ++ Json.obj("alert_channels" -> channels))))
+      // the urls first: a channel of the workspace always has one
+      _ <- McpStudioAlertChannels.saveUrls(ws.id, channels.map(c => c.select("id").asString -> c.select("url").asString).toMap)
+      _ <- Workspaces.update(ws.entity ++ Json.obj("settings" -> (ws.settings ++ Json.obj("alert_channels" -> channels.map(_ - "url")))))
       _ <- ensureExporter(ws, channels.nonEmpty)
     } yield channels.map(channelJson)
   }
@@ -219,7 +225,7 @@ trait McpStudioOps extends McpStudioObserve {
   override protected def workspaceKinds: Seq[Entities] = super.workspaceKinds ++ Seq(UserAlerts, DataExporters)
 
   override protected def beforeWorkspaceDeletion(ws: Workspace)(using call: AiStudioApiRequest): Future[Unit] =
-    super.beforeWorkspaceDeletion(ws).flatMap(_ => McpStudioAlerts.forget(ws.id))
+    super.beforeWorkspaceDeletion(ws).flatMap(_ => McpStudioAlerts.forget(ws.id)).flatMap(_ => McpStudioAlertChannels.forget(ws.id))
 
   /////////////////////////////////////////////////////////////////////////////////////////////////
   // routes
@@ -249,7 +255,7 @@ trait McpStudioOps extends McpStudioObserve {
       } yield Results.NoContent)
     },
     route("GET", "/workspaces/:id/alert-channels") {
-      withWorkspace(ws => ok(JsArray(channelsOf(ws).map(channelJson))).vfuture)
+      withWorkspace(ws => channelsOf(ws).map(list => ok(JsArray(list.map(channelJson)))))
     },
     route("PUT", "/workspaces/:id/alert-channels", wantsBody = true) {
       withWorkspace(ws => saveChannels(ws, call.form).map(list => ok(JsArray(list))))
@@ -257,7 +263,7 @@ trait McpStudioOps extends McpStudioObserve {
     route("POST", "/workspaces/:id/alert-channels/:cid/_test") {
       withWorkspace { ws =>
         writable(ws)
-        channelsOf(ws).find(_.select("id").asOptString.contains(call.param("cid"))) match {
+        channelsOf(ws).map(_.find(_.select("id").asOptString.contains(call.param("cid")))).flatMap {
           case None => Future.failed(notFound("channel not found"))
           case Some(c) =>
             val sample = Json.obj("alertName" -> "Test alert", "severity" -> "info", "message" -> "The channel is set up: the alerts of the workspace are posted here.", "conditions" -> Json.arr())

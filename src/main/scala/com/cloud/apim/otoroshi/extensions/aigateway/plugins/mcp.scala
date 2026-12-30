@@ -18,7 +18,7 @@ import otoroshi.models.{InHeader, InQueryParam, JWKSAlgoSettings, LocalJwtVerifi
 import otoroshi.next.plugins.{OIDCAuthToken, OIDCAuthTokenConfig}
 import otoroshi.next.models.{NgPluginInstance, NgPluginInstanceConfig}
 import otoroshi.next.plugins.api.*
-import otoroshi.next.proxy.NgProxyEngineError
+import otoroshi.next.proxy.{NgExecutionReport, NgProxyEngineError, NgReportPluginSequence}
 import otoroshi.security.IdGenerator
 import otoroshi.utils.TypedMap
 import otoroshi.utils.http.RequestImplicits.EnhancedRequestHeader
@@ -43,6 +43,8 @@ object McpOAuthFilterUtils {
 
   val McpUserAuthTokenKey = TypedKey[String]("cloud-apim.ai-gateway.mcp.McpUserAuthToken")
   val McpGrantedScopesKey = TypedKey[Set[String]]("cloud-apim.ai-gateway.mcp.McpGrantedScopes")
+  // who an introspected token was given to: its subject, else its client. No user is made of it
+  val McpTokenSubjectKey = TypedKey[String]("cloud-apim.ai-gateway.mcp.McpTokenSubject")
   val sources = Seq(InHeader("Authorization", "Bearer "), InQueryParam("access_token"))
 
   // Extract granted OAuth scopes from token/introspection claims: `scope` (space-delimited string) and/or
@@ -95,26 +97,62 @@ object McpOAuthFilterUtils {
   def audienceMatches(token: String, ctx: NgAccessContext)(using env: Env): Boolean = {
     Try {
       val parts = token.split("\\.")
-      if (parts.length < 2) {
-        false
-      } else {
-        val profile                = parts(1).decodeBase64.parseJson
-        val audiences: Seq[String] = profile
-          .select("aud")
-          .asOpt[String]
-          .map(a => Seq(a))
-          .orElse(profile.select("aud").asOpt[Seq[String]])
-          .getOrElse(Seq.empty)
-          .map(_.trim)
-          .filter(_.nonEmpty)
-        val currentUrl             = s"${ctx.request.theProtocol}://${ctx.request.theDomain}${ctx.request.thePath}"
-        audiences.exists(aud => currentUrl.startsWith(aud))
-      }
+      if (parts.length < 2) false else audienceOfClaimsMatches(parts(1).decodeBase64.parseJson, ctx)
     }.getOrElse(false)
   }
 
+  // the same check on claims already read: the ones of a JWT, or the answer of an introspection (RFC 7662)
+  def audienceOfClaimsMatches(claims: JsValue, ctx: NgAccessContext)(using env: Env): Boolean = {
+    val audiences: Seq[String] = claims
+      .select("aud")
+      .asOpt[String]
+      .map(a => Seq(a))
+      .orElse(claims.select("aud").asOpt[Seq[String]])
+      .getOrElse(Seq.empty)
+      .map(_.trim)
+      .filter(_.nonEmpty)
+    val currentUrl             = s"${ctx.request.theProtocol}://${ctx.request.theDomain}${ctx.request.thePath}"
+    audiences.exists(aud => currentUrl.startsWith(aud))
+  }
+
+  // the last time a route was said to ask for an audience that can not be read, to say it once a minute
+  private val unreadableAudiences = new TrieMap[String, Long]()
+
+  private def unreadableAudience(ctx: NgAccessContext)(using env: Env): NgAccess = {
+    val now = System.currentTimeMillis()
+    if (unreadableAudiences.get(ctx.route.id).forall(_ < now - 60000L)) {
+      unreadableAudiences.put(ctx.route.id, now)
+      env.adminExtensions.extension[AiExtension].foreach(_.logger.error(
+        s"the MCP server of the route '${ctx.route.name}' (${ctx.route.id}) refuses its calls: ${McpProxyEndpointConfig.UnreadableAudience}"
+      ))
+    }
+    NgAccess.NgDenied(Results.BadRequest(Json.obj("error" -> "the audience of the tokens can not be checked with the settings of this server")))
+  }
+
   def access(ctx: NgAccessContext, internalName: String)(using env: Env, ec: ExecutionContext): Future[NgAccess] = {
-    val config = ctx.cachedConfig(internalName)(McpProxyEndpointConfig.format).getOrElse(McpProxyEndpointConfig.default).resolve()
+    check(ctx, ctx.cachedConfig(internalName)(McpProxyEndpointConfig.format).getOrElse(McpProxyEndpointConfig.default).resolve())
+  }
+
+  // the check of a server served by a plugin without a step of access (the unified api)
+  def access(ctx: NgbBackendCallContext, config: McpProxyEndpointConfig)(using env: Env, ec: ExecutionContext): Future[NgAccess] = {
+    if (!config.enforceOAuth) NgAccess.NgAllowed.vfuture
+    else check(NgAccessContext(
+      snowflake = ctx.snowflake,
+      request = ctx.rawRequest,
+      route = ctx.route,
+      user = ctx.user,
+      apikey = ctx.apikey,
+      config = ctx.config,
+      attrs = ctx.attrs,
+      globalConfig = ctx.globalConfig,
+      report = NgExecutionReport(ctx.snowflake, reporting = false),
+      sequence = NgReportPluginSequence(0, "access", 0L, 0L, 0L, 0L, Seq.empty),
+      markPluginItem = (_, _, _, _) => (),
+    ), config)
+  }
+
+  // `config` is the one of the server, once resolved
+  private def check(ctx: NgAccessContext, config: McpProxyEndpointConfig)(using env: Env, ec: ExecutionContext): Future[NgAccess] = {
     config.authModuleRef match {
       case None if !config.enforceOAuth => NgAccess.NgAllowed.vfuture
       case None                            => NgAccess.NgDenied(Results.BadRequest(Json.obj("error" -> "no auth. module setup"))).vfuture
@@ -127,9 +165,11 @@ object McpOAuthFilterUtils {
           case None    => NgAccess.NgDenied(Results.BadRequest(Json.obj("error" -> "auth. module not found"))).vfuture
           case Some(m) =>
             m match {
+              // the userinfo endpoint does not say who a token was made for
+              case _: OAuth2ModuleConfig if config.audienceUnreadable => unreadableAudience(ctx).vfuture
               case oidcModule: OAuth2ModuleConfig if config.opaqueToken => {
                 // opaque (non-JWT) access token: validate remotely via the IdP (userinfo endpoint),
-                // no local JWT signature verification. JWT-based audience binding does not apply here.
+                // no local JWT signature verification. The audience is the one of the introspection.
                 val customResult = unauthorizedResult(ctx, config, oidcModule)
                 sources.iterator.map(s => s.token(ctx.request).map(t => (s, t))).collectFirst { case Some(tuple) =>
                   tuple
@@ -144,8 +184,12 @@ object McpOAuthFilterUtils {
                       //   to core — add `useIntrospection = true` to OIDCAuthTokenConfig in the userinfo
                       //   branch below and reuse it (getSession then routes to introspection).
                       introspectToken(oidcModule, token).map {
+                        case Some(resp) if config.validateAudience && !audienceOfClaimsMatches(resp, ctx) => NgAccess.NgDenied(customResult)
                         case Some(resp) =>
                           ctx.attrs.put(McpGrantedScopesKey -> scopesFromClaims(resp))
+                          resp.select("sub").asOpt[String].map(_.trim).filter(_.nonEmpty).map(s => s"sub:$s")
+                            .orElse(resp.select("client_id").asOpt[String].map(_.trim).filter(_.nonEmpty).map(c => s"client:$c"))
+                            .foreach(subject => ctx.attrs.put(McpTokenSubjectKey -> subject))
                           NgAccess.NgAllowed
                         case None       => NgAccess.NgDenied(customResult)
                       }
@@ -842,7 +886,8 @@ case class McpProxyEndpointConfig(
   validateAudience: Boolean = false,
   // Accept opaque (non-JWT) access tokens: validate them remotely (userinfo endpoint by default, or
   // RFC 7662 introspection when `useIntrospection` is set) instead of local JWT signature verification.
-  // When set, JWT-based audience binding is skipped (an opaque token carries no readable `aud` claim).
+  // The audience is then the `aud` of the introspection; userinfo has none, so `validateAudience` needs
+  // `useIntrospection` (see `audienceUnreadable`).
   opaqueToken: Boolean = false,
   // for opaque tokens, validate via the RFC 7662 introspection endpoint instead of userinfo.
   useIntrospection: Boolean = false,
@@ -912,6 +957,9 @@ case class McpProxyEndpointConfig(
   // on a server enforcing OAuth2, the tools (names or patterns) anyone can call without signing in: a call without a
   // token is let through and only gets these (ChatGPT: a "mixed" app). Empty: every call needs a token, as before.
   publicTools: Seq[String] = Seq.empty,
+  // the virtual server this config was read from, set by `resolve` and never written: what is counted per server is
+  // counted under it
+  resolvedFrom: Option[String] = None,
 ) extends NgPluginConfig {
   def json: JsValue = McpProxyEndpointConfig.format.writes(this)
   def exposedProtocolVersion: String = protocolVersion.filter(McpProtocol.ExposableVersions.contains).getOrElse(McpProtocol.DefaultExposedVersion)
@@ -973,6 +1021,9 @@ case class McpProxyEndpointConfig(
   )
 
   def hybrid: Boolean = enforceOAuth && publicTools.nonEmpty
+
+  // the audience of the tokens is asked for, and nothing says it: opaque tokens checked with the userinfo endpoint
+  def audienceUnreadable: Boolean = enforceOAuth && validateAudience && opaqueToken && !useIntrospection
   def isPublicTool(name: String): Boolean = publicTools.exists(p => p == name || Try(otoroshi.utils.RegexPool.regex(p).matches(name)).getOrElse(false))
   // a caller of a hybrid server that did not sign in
   def anonymous(attrs: TypedMap): Boolean = hybrid && attrs.get(McpOAuthFilterUtils.McpUserAuthTokenKey).isEmpty
@@ -1042,7 +1093,7 @@ case class McpProxyEndpointConfig(
   // overrides. Otherwise return this config unchanged (full backward compatibility for ref-less routes).
   def resolve()(using env: Env): McpProxyEndpointConfig = {
     serverRef.flatMap(r => env.adminExtensions.extension[AiExtension].get.states.mcpVirtualServer(r)) match {
-      case Some(server) => server.config.overriddenBy(this)
+      case Some(server) => server.config.overriddenBy(this).copy(resolvedFrom = server.id.some)
       case None => this
     }
   }
@@ -1134,6 +1185,9 @@ case class McpProxyEndpointConfig(
 }
 
 object McpProxyEndpointConfig {
+  // said by the logs and at the save of a server (see `audienceUnreadable`)
+  val UnreadableAudience = "'validate_audience' needs 'use_introspection' when 'opaque_token' is on: the userinfo endpoint does not tell the audience of a token"
+
   val configFlow: Seq[String] = Seq(
     "server_ref",
     "name", "version",
@@ -1202,7 +1256,7 @@ object McpProxyEndpointConfig {
     ),
     "validate_audience" -> Json.obj(
       "type" -> "bool",
-      "label" -> "Validate token audience (RFC 8707)"
+      "label" -> "Validate token audience (RFC 8707). With opaque tokens, needs the introspection"
     ),
     "opaque_token" -> Json.obj(
       "type" -> "bool",
@@ -2018,21 +2072,28 @@ object McpProxyLogic {
     }
   }
 
-  // Identity of the caller for per-tool rate limiting: apikey > user > bearer token > anonymous.
-  private def consumerKey(attrs: TypedMap): String = {
+  // Identity of the caller for per-tool rate limiting: apikey > user > subject (or client) of the token > bearer
+  // token > address of the caller.
+  private def consumerKey(attrs: TypedMap)(using env: Env): String = {
     attrs.get(otoroshi.plugins.Keys.ApiKeyKey).map(ak => s"apikey:${ak.clientId}")
       .orElse(attrs.get(otoroshi.plugins.Keys.UserKey).map(u => s"user:${u.email}"))
+      .orElse(attrs.get(McpOAuthFilterUtils.McpTokenSubjectKey).map(s => s"tok-$s"))
       .orElse(attrs.get(McpOAuthFilterUtils.McpUserAuthTokenKey).map(t => s"tok:${t.sha256.take(16)}"))
+      .orElse(attrs.get(otoroshi.plugins.Keys.RequestKey).map(r => s"ip:${r.theIpAddress}"))
       .getOrElse("anon")
   }
 
-  // Per-tool, per-consumer fixed-window (60s) rate limit, backed by the shared datastore (cluster-wide).
+  // The server a tool is counted for: the virtual server, else what tells the config of a plugin from another
+  private def rateLimitIdent(config: McpProxyEndpointConfig): String =
+    config.resolvedFrom.getOrElse(s"${ztIdent(config)}|${config.name.getOrElse("")}").sha256.take(16)
+
+  // Per-tool, per-consumer fixed-window (60s) rate limit of a server, backed by the shared datastore (cluster-wide).
   private def rateLimitAllows(config: McpProxyEndpointConfig, name: String, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Boolean] = {
     val limit = config.toolRateLimits.get(name).orElse(config.toolRateLimits.get("*")).getOrElse(0L)
     if (limit <= 0L) Future.successful(true)
     else {
       val window = System.currentTimeMillis() / 60000L
-      val key = s"${env.storageRoot}:llmext:mcp:rl:${consumerKey(attrs)}:$name:$window"
+      val key = s"${env.storageRoot}:llmext:mcp:rl:${rateLimitIdent(config)}:${consumerKey(attrs)}:$name:$window"
       env.datastores.rawDataStore.incrby(key, 1L).flatMap { count =>
         (if (count == 1L) env.datastores.rawDataStore.pexpire(key, 60000L) else Future.successful(true)).map(_ => count <= limit)
       }

@@ -185,7 +185,7 @@ function ChannelsCard({ canWrite }) {
           <Field label="Kind">
             <Select value={draft.format} onChange={(format) => setDraft({ ...draft, format })} options={FORMATS} />
           </Field>
-          <Field label="Webhook url">
+          <Field label="Webhook url" hint="Or a reference to a vault: ${vault://…}">
             <TextInput value={draft.url} onChange={(url) => setDraft({ ...draft, url })} placeholder="https://hooks.slack.com/services/…" />
           </Field>
           <div className="row">
