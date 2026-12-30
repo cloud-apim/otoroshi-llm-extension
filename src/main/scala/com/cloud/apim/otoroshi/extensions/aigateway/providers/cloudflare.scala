@@ -43,7 +43,7 @@ class CloudflareApi(val accountId: String, val modelName: String, token: String,
       }
       .withMethod(method)
       .withRequestTimeout(timeout)
-      .execute()
+      .execute().observeQuotas("Cloudflare", url, token, providerId)(using ec, env)
       .map(r => ProviderHelpers.wrapResponse("Cloudflare", r, env) { resp =>
         acc.updateOpenai(resp.json.select("usage").asOpt[JsObject])
         CloudflareApiResponse(resp.status, resp.headers.view.mapValues(_.last).toMap, resp.json)
