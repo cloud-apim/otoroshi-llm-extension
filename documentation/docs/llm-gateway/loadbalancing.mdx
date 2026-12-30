@@ -30,6 +30,11 @@ A provider that is known to be unable to take a call is left out of the rotation
 [pushed state](/docs/llm-gateway/provider-targets#pushed-state) says it is not available, its quota is used up
 ([quota memory](/docs/llm-gateway/resilience#quota-memory)), or none of its targets can take the call. When every provider is left out, they are all tried anyway.
 
+The targets of a load balancer can be other load balancers and [routers](/docs/llm-gateway/otoroshi-router). A call
+goes through each of them once: a target that only leads back to the ones the call already went through is not picked.
+When no target is left, or when no target matches the [selector](#request-based-routing-with-selector_expr), the
+call gets an error. Load balancers and routers can be nested up to 10 levels deep.
+
 ## Creating a load balancer provider
 
 Create a new LLM Provider entity with `provider` set to `loadbalancer`. The `connection` object is not used. All configuration goes into the `options` object.

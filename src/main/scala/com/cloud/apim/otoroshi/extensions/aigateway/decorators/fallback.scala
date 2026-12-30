@@ -32,6 +32,9 @@ object ChatClientWithProviderFallback {
     attrs.putIfAbsent(WaitingKey -> java.util.concurrent.ConcurrentHashMap.newKeySet[String]())
     attrs.get(WaitingKey).get
   }
+
+  // a call made on behalf of another one does not fall back again on a provider that is already waiting
+  def inherit(outer: TypedMap, child: TypedMap): Unit = outer.get(WaitingKey).filterNot(_.isEmpty).foreach(ids => waiting(child).addAll(ids))
 }
 
 class ChatClientWithProviderFallback(originalProvider: AiProvider, val chatClient: ChatClient) extends DecoratorChatClient {

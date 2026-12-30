@@ -116,14 +116,15 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
       .map(m => m.input_cost_per_token + (m.output_cost_per_token * 3))
   }
 
-  // resolve a refs list (ids, or objects { ref, model }) into candidates, skipping self-references. A candidate
+  // resolve a refs list (ids, or objects { ref, model }) into candidates, skipping the load balancers and the routers
+  // the call already goes through (this one is one of them, see `RoutingPath`). A candidate
   // with a model is its provider serving that model instead of its default one, so a provider can be a candidate
   // several times with different models, each one scored and priced on its own model
   // Those whose quota is known to be used up are left out: neither chosen, nor proposed to the model that chooses
-  private def resolveCandidates(refsKey: String, refKey: String)(using env: Env): Seq[RouterCandidate] =
-    allCandidates(refsKey, refKey).filter(c => QuotaMemory.exhausted(c.provider).isEmpty)
+  private def resolveCandidates(refsKey: String, refKey: String, path: RoutingPath.Path)(using env: Env): Seq[RouterCandidate] =
+    allCandidates(refsKey, refKey, path).filter(c => QuotaMemory.exhausted(c.provider).isEmpty)
 
-  private def allCandidates(refsKey: String, refKey: String)(using env: Env): Seq[RouterCandidate] = {
+  private def allCandidates(refsKey: String, refKey: String, path: RoutingPath.Path)(using env: Env): Seq[RouterCandidate] = {
     val ext = env.adminExtensions.extension[AiExtension].get
     // an entry may also carry its own `score` and `cost`, for models the quality index or the price catalog do not
     // know, or that whoever configures the router ranks differently. They are compared with the others of the list:
@@ -135,7 +136,7 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
       case _ => None
     }
     refs.flatMap { case (r, model, entry) => ext.states.provider(r).map(p => (p.withModel(model), entry)) }
-      .filterNot(_._1.id == provider.id) // avoid routing to ourselves (infinite loop)
+      .filterNot(c => path.contains(c._1))
       .map { case (p, entry) =>
         val model = candidateModel(p)
         RouterCandidate(
@@ -151,8 +152,8 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
   //  code-router : cheapest candidate above a quality floor, then cascade by quality/cost
   ////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-  private def codeOrderedCandidates(originalBody: JsValue)(using env: Env): Seq[AiProvider] = {
-    val resolved = resolveCandidates("code_router_refs", "code_router_ref")
+  private def codeOrderedCandidates(originalBody: JsValue, path: RoutingPath.Path)(using env: Env): Seq[AiProvider] = {
+    val resolved = resolveCandidates("code_router_refs", "code_router_ref", path)
     if (resolved.isEmpty) {
       Seq.empty
     } else {
@@ -197,15 +198,15 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
   }
 
   // a single provider reference of the router options (`<name>_ref`), with its optional model (`<name>_model`)
-  private def auxProvider(refKey: String)(using env: Env): Option[AiProvider] = {
+  private def auxProvider(refKey: String, path: RoutingPath.Path)(using env: Env): Option[AiProvider] = {
     val ext = env.adminExtensions.extension[AiExtension].get
     provider.options.select(refKey).asOptString
-      .flatMap(r => ext.states.provider(r)).filterNot(_.id == provider.id)
+      .flatMap(r => ext.states.provider(r)).filterNot(path.contains)
       .map(_.withModel(provider.options.select(refKey.stripSuffix("_ref") + "_model").asOptString))
   }
 
-  private def judgeClient(cands: Seq[RouterCandidate])(using env: Env): Option[(AiProvider, ChatClient)] = {
-    auxProvider("auto_router_classifier_ref").flatMap(p => p.getChatClient().map(c => (p, c)))
+  private def judgeClient(cands: Seq[RouterCandidate], path: RoutingPath.Path)(using env: Env): Option[(AiProvider, ChatClient)] = {
+    auxProvider("auto_router_classifier_ref", path).flatMap(p => p.getChatClient().map(c => (p, c)))
       .orElse {
         // fallback: use the cheapest candidate as the judge
         cands.filter(_.cost.isDefined).sortBy(_.cost.get).headOption.orElse(cands.headOption).flatMap(c => c.provider.getChatClient().map(cl => (c.provider, cl)))
@@ -214,9 +215,11 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
 
   // The classifier of the auto-router, the panel and the judge of the fusion-router are part of the router, as its
   // decision model is: a consumer allowed to call the router is allowed them. Their call is a child call of its own
-  private def childCall(attrs: TypedMap, requested: Option[String], aux: AiProvider, client: ChatClient, body: JsValue): TypedMap = {
+  private def childCall(attrs: TypedMap, path: RoutingPath.Path, requested: Option[String], aux: AiProvider, client: ChatClient, body: JsValue): TypedMap = {
     ModelConstraints.delegate(attrs, ModelTarget.of(provider), requested, aux, client, body)
-    ChildCall.attrs(attrs)
+    val child = ChildCall.attrs(attrs)
+    path.handOver(child, aux)
+    child
   }
 
   private def parseIndex(text: String, size: Int): Option[Int] = {
@@ -241,8 +244,8 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
     }
   }
 
-  private def pickWithJudge(prompt: ChatPrompt, attrs: TypedMap, requested: Option[String], cands: Seq[RouterCandidate], tradeoff: Double)(using ec: ExecutionContext, env: Env): Future[Option[RouterCandidate]] = {
-    judgeClient(cands) match {
+  private def pickWithJudge(prompt: ChatPrompt, attrs: TypedMap, path: RoutingPath.Path, requested: Option[String], cands: Seq[RouterCandidate], tradeoff: Double)(using ec: ExecutionContext, env: Env): Future[Option[RouterCandidate]] = {
+    judgeClient(cands, path) match {
       case None => Future.successful(None)
       case Some((judge, jclient)) =>
         val promptText = prompt.messages.map(m => s"${m.role}: ${m.wholeTextContent}").mkString("\n").take(4000)
@@ -263,15 +266,15 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
           ChatMessage.userStrInput("User prompt to route:\n" + promptText)
         ))
         val jbody = Json.obj("temperature" -> 0, "max_tokens" -> 16)
-        jclient.call(classifierPrompt, childCall(attrs, requested, judge, jclient, jbody), jbody).map {
+        jclient.call(classifierPrompt, childCall(attrs, path, requested, judge, jclient, jbody), jbody).map {
           case Right(resp) => parseIndex(resp.headGeneration.message.content, cands.size).map(cands.apply)
           case Left(_) => None
         }.recover { case _ => None }
     }
   }
 
-  private def autoOrderedCandidates(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Seq[AiProvider]] = {
-    val allCands = resolveCandidates("auto_router_refs", "auto_router_ref")
+  private def autoOrderedCandidates(prompt: ChatPrompt, attrs: TypedMap, path: RoutingPath.Path, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Seq[AiProvider]] = {
+    val allCands = resolveCandidates("auto_router_refs", "auto_router_ref", path)
     // optional allowed_models filter (wildcard patterns), from the request body or the provider config
     val allowed = originalBody.select("allowed_models").asOpt[Seq[String]]
       .orElse(provider.options.select("allowed_models").asOpt[Seq[String]])
@@ -285,7 +288,7 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
         .getOrElse(7.0)
       val tradeoff = math.max(0.0, math.min(10.0, rawTradeoff))
       val fallbackOrder = tradeoffOrdered(cands, tradeoff)
-      pickWithJudge(prompt, attrs, originalBody.select("model").asOptString, cands, tradeoff).map {
+      pickWithJudge(prompt, attrs, path, originalBody.select("model").asOptString, cands, tradeoff).map {
         case Some(chosen) => chosen.provider +: fallbackOrder.filterNot(c => c.provider.id == chosen.provider.id && c.model == chosen.model).map(_.provider)
         case None => fallbackOrder.map(_.provider)
       }
@@ -316,7 +319,7 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
   // The answer of the decision model to one question about the request, none when it could not be asked: the
   // routers then follow their fallback order. A call of its own, counted for the caller
   // The decision model is part of the router: a consumer allowed to call the router is allowed its decision
-  private def ask(prompt: ChatPrompt, attrs: TypedMap, requested: Option[String], name: String, question: JsObject)(using ec: ExecutionContext, env: Env): Future[Option[JsObject]] = {
+  private def ask(prompt: ChatPrompt, attrs: TypedMap, path: RoutingPath.Path, requested: Option[String], name: String, question: JsObject)(using ec: ExecutionContext, env: Env): Future[Option[JsObject]] = {
     decisionModel().flatMap(dm => dm.getDecisionModelClient().map(client => (dm, client))) match {
       case None => Future.successful(None)
       case Some((dm, client)) =>
@@ -325,7 +328,9 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
         // restrictions are checked for, its fallback still seeing the one it was asked
         val models = (opts.model +: (if (dm.allowConfigOverride) Seq.empty else Seq(dm.defaultModel))).distinct
         models.foreach(model => ModelConstraints.delegate(attrs, ModelTarget.of(provider), requested, dm.target, model))
-        client.decide(opts, opts.json.asObject, ChildCall.attrs(attrs)).map {
+        val child = ChildCall.attrs(attrs)
+        path.onBehalf(child)
+        client.decide(opts, opts.json.asObject, child).map {
           case Right(res) => res.answers.select(name).asOpt[JsObject]
           case Left(_) => None
         }.recover { case _ => None }
@@ -336,14 +341,14 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
 
   // smart-router: the more demanding the request, the higher the quality floor, from `smart_router_min_score` for
   // a trivial request to `smart_router_max_score` for the most demanding one. The rest is the code-router
-  private def smartOrderedCandidates(prompt: ChatPrompt, attrs: TypedMap, requested: Option[String])(using ec: ExecutionContext, env: Env): Future[Seq[AiProvider]] = {
+  private def smartOrderedCandidates(prompt: ChatPrompt, attrs: TypedMap, path: RoutingPath.Path, requested: Option[String])(using ec: ExecutionContext, env: Env): Future[Seq[AiProvider]] = {
     import OtoroshiRouterChatClient.*
-    val resolved = resolveCandidates("smart_router_refs", "smart_router_ref")
+    val resolved = resolveCandidates("smart_router_refs", "smart_router_ref", path)
     if (resolved.size < 2) {
       Future.successful(resolved.map(_.provider))
     } else {
       val question = Json.obj("type" -> DecisionRequests.Score, "instructions" -> difficultyInstructions, "criteria" -> difficultyLevels)
-      ask(prompt, attrs, requested, difficultyQuestion, question).map { answer =>
+      ask(prompt, attrs, path, requested, difficultyQuestion, question).map { answer =>
         val difficulty = answer.flatMap(difficultyOf).getOrElse(defaultDifficulty)
         val low = bounded(provider.options.select("smart_router_min_score").asOpt[Double], 0.0)
         val high = math.max(low, bounded(provider.options.select("smart_router_max_score").asOpt[Double], 1.0))
@@ -353,9 +358,9 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
   }
 
   // the candidates of the intent-router, in the order they were given: `{ ref, model, description, name }`
-  private def intentCandidates()(using env: Env): Seq[IntentCandidate] = allIntentCandidates().filter(c => QuotaMemory.exhausted(c.provider).isEmpty)
+  private def intentCandidates(path: RoutingPath.Path)(using env: Env): Seq[IntentCandidate] = allIntentCandidates(path).filter(c => QuotaMemory.exhausted(c.provider).isEmpty)
 
-  private def allIntentCandidates()(using env: Env): Seq[IntentCandidate] = {
+  private def allIntentCandidates(path: RoutingPath.Path)(using env: Env): Seq[IntentCandidate] = {
     val ext = env.adminExtensions.extension[AiExtension].get
     val described = provider.options.select("intent_router_refs").asOpt[Seq[JsValue]].getOrElse(Seq.empty).flatMap {
       case JsString(id) => Some((id, Json.obj()))
@@ -363,7 +368,7 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
       case _ => None
     }
     described.flatMap { case (ref, entry) =>
-      ext.states.provider(ref).filterNot(_.id == provider.id).map(_.withModel(entry.select("model").asOptString)).map(p => (p, entry))
+      ext.states.provider(ref).filterNot(path.contains).map(_.withModel(entry.select("model").asOptString)).map(p => (p, entry))
     }.zipWithIndex.foldLeft(Seq.empty[IntentCandidate]) { case (candidates, ((p, entry), idx)) =>
       // the name is an option of the question: each candidate has its own
       val wanted = entry.select("name").asOptString.map(_.trim).filter(_.nonEmpty).getOrElse(s"option_${idx + 1}")
@@ -377,9 +382,9 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
   // intent-router: the candidate the decision model picks, then the other ones from the most to the least probable.
   // Without an answer, or with one the model is not sure enough of (`intent_router_min_confidence`), the candidates
   // answer in the order they were given: the first one is the default
-  private def intentOrderedCandidates(prompt: ChatPrompt, attrs: TypedMap, requested: Option[String])(using ec: ExecutionContext, env: Env): Future[Seq[AiProvider]] = {
+  private def intentOrderedCandidates(prompt: ChatPrompt, attrs: TypedMap, path: RoutingPath.Path, requested: Option[String])(using ec: ExecutionContext, env: Env): Future[Seq[AiProvider]] = {
     import OtoroshiRouterChatClient.*
-    val candidates = intentCandidates()
+    val candidates = intentCandidates(path)
     if (candidates.size < 2) {
       Future.successful(candidates.map(_.provider))
     } else {
@@ -389,7 +394,7 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
         "instructions" -> instructions,
         "criteria" -> JsObject(candidates.map(c => c.name -> JsString(c.description))),
       )
-      ask(prompt, attrs, requested, intentQuestion, question).map { answer =>
+      ask(prompt, attrs, path, requested, intentQuestion, question).map { answer =>
         val confident = answer.exists { a =>
           provider.options.select("intent_router_min_confidence").asOpt[Double].forall(min => a.select("confidence").asOpt[Double].exists(_ >= min))
         }
@@ -413,16 +418,16 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
     prompt.messages.map(m => s"${m.role}: ${m.wholeTextContent}").mkString("\n").take(8000)
 
   // a configured aux provider (judge or synthesizer), falling back to the highest-quality panel member
-  private def fusionAuxClient(refKey: String, panel: Seq[RouterCandidate])(using env: Env): Option[(AiProvider, ChatClient)] = {
-    auxProvider(refKey).flatMap(p => p.getChatClient().map(c => (p, c)))
+  private def fusionAuxClient(refKey: String, panel: Seq[RouterCandidate], path: RoutingPath.Path)(using env: Env): Option[(AiProvider, ChatClient)] = {
+    auxProvider(refKey, path).flatMap(p => p.getChatClient().map(c => (p, c)))
       .orElse(panel.sortBy(c => -c.score.getOrElse(0.0)).headOption.flatMap(c => c.provider.getChatClient().map(cl => (c.provider, cl))))
   }
 
   // run the whole fusion pipeline up to (but excluding) the final synthesis call, returning the
   // synthesizer client + the synthesis prompt + the body to call it with.
-  private def prepareFusion(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, (AiProvider, ChatClient, ChatPrompt, JsObject)]] = {
-    val panel = resolveCandidates("fusion_router_refs", "fusion_router_ref").take(8)
-    val exhausted = if (panel.isEmpty) exhaustedOf(allCandidates("fusion_router_refs", "fusion_router_ref").map(_.provider)) else None
+  private def prepareFusion(prompt: ChatPrompt, attrs: TypedMap, path: RoutingPath.Path, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, (AiProvider, ChatClient, ChatPrompt, JsObject)]] = {
+    val panel = resolveCandidates("fusion_router_refs", "fusion_router_ref", path).take(8)
+    val exhausted = if (panel.isEmpty) exhaustedOf(allCandidates("fusion_router_refs", "fusion_router_ref", path).map(_.provider)) else None
     if (exhausted.isDefined) {
       exhausted.get.leftf
     } else if (panel.isEmpty) {
@@ -437,7 +442,7 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
       val panelF: Future[Seq[(String, String)]] = Future.sequence(panel.map { c =>
         c.provider.getChatClient() match {
           case None => Future.successful(Option.empty[(String, String)])
-          case Some(client) => client.call(prompt, childCall(attrs, requested, c.provider, client, askedBody), askedBody).map {
+          case Some(client) => client.call(prompt, childCall(attrs, path, requested, c.provider, client, askedBody), askedBody).map {
             case Right(resp) => Some((s"${c.provider.provider}/${c.model}", resp.headGeneration.message.content))
             case Left(_) => None
           }.recover { case _ => None }
@@ -451,7 +456,7 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
             s"### Panel response ${i + 1} (${label})\n${text.take(6000)}"
           }.mkString("\n\n")
           // 2. judge: structured comparison of the panel responses (best-effort, falls back to raw panel text)
-          val judgeAnalysisF: Future[String] = fusionAuxClient("fusion_router_judge_ref", panel) match {
+          val judgeAnalysisF: Future[String] = fusionAuxClient("fusion_router_judge_ref", panel, path) match {
             case None => Future.successful(panelText)
             case Some((judgeProvider, judge)) =>
               val jsys = "You are an impartial judge in a multi-model deliberation. Compare the panel responses below — do NOT merge or rewrite them. Identify: (1) consensus points all/most agree on (higher confidence), (2) disagreements, (3) unique insights from individual responses, (4) gaps or blind spots none addressed. Return a concise structured analysis."
@@ -461,14 +466,14 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
                 ChatMessage.userStrInput(juser)
               ))
               val judgeBody = askedBody ++ Json.obj("temperature" -> 0)
-              judge.call(jprompt, childCall(attrs, requested, judgeProvider, judge, judgeBody), judgeBody).map {
+              judge.call(jprompt, childCall(attrs, path, requested, judgeProvider, judge, judgeBody), judgeBody).map {
                 case Right(resp) => resp.headGeneration.message.content
                 case Left(_) => panelText
               }.recover { case _ => panelText }
           }
           // 3. synthesis: the outer model produces the final answer from the analysis, answering the original request
           judgeAnalysisF.map { analysis =>
-            val result: Either[JsValue, (AiProvider, ChatClient, ChatPrompt, JsObject)] = fusionAuxClient("fusion_router_synthesizer_ref", panel) match {
+            val result: Either[JsValue, (AiProvider, ChatClient, ChatPrompt, JsObject)] = fusionAuxClient("fusion_router_synthesizer_ref", panel, path) match {
               case None => Left(Json.obj("error" -> "no synthesizer available for the otoroshi fusion-router"))
               case Some((synthProvider, synth)) =>
                 val ssys =
@@ -486,20 +491,20 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
     }
   }
 
-  private def fusionCall(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
-    prepareFusion(prompt, attrs, originalBody).flatMap {
+  private def fusionCall(prompt: ChatPrompt, attrs: TypedMap, path: RoutingPath.Path, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
+    prepareFusion(prompt, attrs, path, originalBody).flatMap {
       case Left(err) => err.leftf
       case Right((synth, client, synthPrompt, body)) =>
-        delegate(attrs, originalBody, synth, client, body)
+        delegate(attrs, path, originalBody, synth, client, body)
         client.call(synthPrompt, attrs, body)
     }
   }
 
-  private def fusionStream(prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
-    prepareFusion(prompt, attrs, originalBody).flatMap {
+  private def fusionStream(prompt: ChatPrompt, attrs: TypedMap, path: RoutingPath.Path, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
+    prepareFusion(prompt, attrs, path, originalBody).flatMap {
       case Left(err) => err.leftf
       case Right((synth, client, synthPrompt, body)) =>
-        delegate(attrs, originalBody, synth, client, body)
+        delegate(attrs, path, originalBody, synth, client, body)
         client.tryStream(synthPrompt, attrs, body)
     }
   }
@@ -509,9 +514,10 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
   ////////////////////////////////////////////////////////////////////////////////////////////////////////
 
   // the candidate serves the call the consumers made to the router, if they were allowed to
-  private def delegate(attrs: TypedMap, originalBody: JsValue, candidate: AiProvider, client: ChatClient, body: JsValue): Unit = {
+  private def delegate(attrs: TypedMap, path: RoutingPath.Path, originalBody: JsValue, candidate: AiProvider, client: ChatClient, body: JsValue): Unit = {
     ModelConstraints.delegate(attrs, ModelTarget.of(provider), originalBody.select("model").asOptString, candidate, client, body)
     HandOver.mark(attrs, provider)
+    path.handOver(attrs, candidate)
   }
 
   // nobody is left to answer because every quota is used up: when to come back, instead of a router without candidates
@@ -523,7 +529,7 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
   private def isFusion(originalBody: JsValue): Boolean =
     routerModelOf(originalBody).contains("fusion")
 
-  private def execute[T](prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(f: (ChatClient, JsValue) => Future[Either[JsValue, T]])(using ec: ExecutionContext, env: Env): Future[Either[JsValue, T]] = {
+  private def execute[T](prompt: ChatPrompt, attrs: TypedMap, path: RoutingPath.Path, originalBody: JsValue)(f: (ChatClient, JsValue) => Future[Either[JsValue, T]])(using ec: ExecutionContext, env: Env): Future[Either[JsValue, T]] = {
     val requestedModel = routerModelOf(originalBody)
     val (routerModel, refsField) =
       if (requestedModel.contains("auto")) ("auto-router", "auto_router_refs")
@@ -531,13 +537,13 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
       else if (requestedModel.contains("intent")) ("intent-router", "intent_router_refs")
       else ("code-router", "code_router_refs")
     val orderedF: Future[Seq[AiProvider]] = routerModel match {
-      case "auto-router" => autoOrderedCandidates(prompt, attrs, originalBody)
-      case "smart-router" => smartOrderedCandidates(prompt, attrs, originalBody.select("model").asOptString)
-      case "intent-router" => intentOrderedCandidates(prompt, attrs, originalBody.select("model").asOptString)
-      case _ => Future.successful(codeOrderedCandidates(originalBody))
+      case "auto-router" => autoOrderedCandidates(prompt, attrs, path, originalBody)
+      case "smart-router" => smartOrderedCandidates(prompt, attrs, path, originalBody.select("model").asOptString)
+      case "intent-router" => intentOrderedCandidates(prompt, attrs, path, originalBody.select("model").asOptString)
+      case _ => Future.successful(codeOrderedCandidates(originalBody, path))
     }
     orderedF.flatMap { ordered =>
-      val exhausted = if (ordered.isEmpty) exhaustedOf(if (routerModel == "intent-router") allIntentCandidates().map(_.provider) else allCandidates(refsField, refsField.stripSuffix("s")).map(_.provider)) else None
+      val exhausted = if (ordered.isEmpty) exhaustedOf(if (routerModel == "intent-router") allIntentCandidates(path).map(_.provider) else allCandidates(refsField, refsField.stripSuffix("s"), path).map(_.provider)) else None
       if (exhausted.isDefined) {
         exhausted.get.leftf
       } else if (ordered.isEmpty) {
@@ -552,7 +558,7 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
           case p +: tail => p.getChatClient() match {
             case None => attempt(tail, Json.obj("error" -> s"no chat client for provider ${p.id}"))
             case Some(client) =>
-              delegate(attrs, originalBody, p, client, cleanBody)
+              delegate(attrs, path, originalBody, p, client, cleanBody)
               f(client, cleanBody).flatMap {
                 case Left(err) => attempt(tail, err)
                 case Right(resp) => resp.rightf
@@ -566,6 +572,12 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
     }
   }
 
+  // the router is given a call, that may come from another router or from a load balancer
+  private def routed[T](attrs: TypedMap)(f: RoutingPath.Path => Future[Either[JsValue, T]]): Future[Either[JsValue, T]] = {
+    val path = RoutingPath.enter(attrs, provider)
+    if (path.tooLong) RoutingPath.tooLongError.leftf else f(path)
+  }
+
   // a router with named endpoints serves those names only
   private def unknownEndpoint(originalBody: JsValue): JsValue =
     Json.obj("error" -> s"no endpoint '${originalBody.select("model").asOptString.getOrElse("")}' on this router (options.endpoints)")
@@ -574,8 +586,10 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
     endpointRouter(originalBody) match {
       case Some(router) => router.invoke(kind, prompt, attrs, originalBody)
       case None if endpoints.nonEmpty => unknownEndpoint(originalBody).leftf
-      case None if isFusion(originalBody) => fusionCall(prompt, attrs, originalBody)
-      case None => execute(prompt, attrs, originalBody)((client, body) => client.invoke(kind, prompt, attrs, body))
+      case None => routed(attrs) { path =>
+        if (isFusion(originalBody)) fusionCall(prompt, attrs, path, originalBody)
+        else execute(prompt, attrs, path, originalBody)((client, body) => client.invoke(kind, prompt, attrs, body))
+      }
     }
   }
 
@@ -583,8 +597,10 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
     endpointRouter(originalBody) match {
       case Some(router) => router.invokeStream(kind, prompt, attrs, originalBody)
       case None if endpoints.nonEmpty => unknownEndpoint(originalBody).leftf
-      case None if isFusion(originalBody) => fusionStream(prompt, attrs, originalBody)
-      case None => execute(prompt, attrs, originalBody)((client, body) => client.tryInvokeStream(kind, prompt, attrs, body))
+      case None => routed(attrs) { path =>
+        if (isFusion(originalBody)) fusionStream(prompt, attrs, path, originalBody)
+        else execute(prompt, attrs, path, originalBody)((client, body) => client.tryInvokeStream(kind, prompt, attrs, body))
+      }
     }
   }
 }
