@@ -453,6 +453,8 @@ Connect an agent to a persistent memory provider to maintain conversation histor
 }
 ```
 
+The number of messages, their size and how long a session is kept are [options of the persistent memory](/docs/workflows/memory-add-messages#what-a-memory-keeps).
+
 ## Guardrails
 
 Apply guardrails to validate agent inputs and outputs. They come in addition to the ones of the provider of the agent, which apply to the calls of the agent as to any other call. A guardrail is enabled unless it has `"enabled": false`:

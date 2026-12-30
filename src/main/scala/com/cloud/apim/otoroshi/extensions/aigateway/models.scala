@@ -1454,10 +1454,24 @@ case class PersistedChatMessage(raw: JsObject) {
   lazy val isUser: Boolean = role == "user"
   lazy val isAssistant: Boolean = role == "assistant"
   lazy val isTool: Boolean = role == "tool" || (isAssistant && raw.select("tool_calls").isDefined)
+  // in characters, once written
+  lazy val size: Long = raw.stringify.length.toLong
 }
 
 object PersistedChatMessage {
   def from(raw: JsObject): PersistedChatMessage = PersistedChatMessage(raw.select("message").asOpt[JsObject].getOrElse(raw))
+}
+
+object PersistentMemoryClient {
+
+  // in characters, for the messages of one session
+  val defaultMaxSize: Long = 10000000L
+
+  // the last messages, no more than `count` of them and than `size` characters in all
+  def mostRecent(messages: Seq[PersistedChatMessage], count: Int, size: Long): Seq[PersistedChatMessage] = {
+    val fitting = messages.reverseIterator.scanLeft(0L)(_ + _.size).drop(1).takeWhile(_ <= size).size
+    messages.takeRight(math.min(count, fitting))
+  }
 }
 
 trait PersistentMemoryClient {
@@ -1484,10 +1498,13 @@ trait PersistentMemoryClient {
     options.select("strategy").asOptString.getOrElse("message_window") match {
       case "message_window" => {
         val maxMessages = options.select("max_messages").asOpt[Int].getOrElse(100)
-        val (systemMessages, otherMessages) = messages.partition(_.isSystem)
-        val filteredMessages = otherMessages.filterNot(_.isTool)
-        val maxWithoutSystem = maxMessages - systemMessages.size
-        val finalMessages = filteredMessages.takeRight(maxWithoutSystem)
+        val maxSize = options.select("max_size").asOpt[Long].getOrElse(PersistentMemoryClient.defaultMaxSize)
+        val (allSystemMessages, otherMessages) = messages.filter(_.size <= maxSize).partition(_.isSystem)
+        // most clients send their system prompt with each call: it is kept once. The system messages are part of the
+        // window, and leave half of it to the conversation
+        val distinctSystemMessages = allSystemMessages.reverse.distinctBy(_.raw).reverse
+        val systemMessages = PersistentMemoryClient.mostRecent(distinctSystemMessages, (maxMessages + 1) / 2, maxSize / 2)
+        val finalMessages = PersistentMemoryClient.mostRecent(otherMessages.filterNot(_.isTool), maxMessages - systemMessages.size, maxSize - systemMessages.map(_.size).sum)
         (systemMessages ++ finalMessages).rightf
       }
       case strat =>

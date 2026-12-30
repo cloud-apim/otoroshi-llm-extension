@@ -21,6 +21,43 @@ The `memory_add_messages` function adds messages to a persistent memory store fo
 
 Provider-specific connection parameters are configured in the persistent memory entity's `config.connection` object (e.g., `url`, `index`, `uri`, `table`, `prefix`).
 
+## What a memory keeps
+
+These options go in `config.options` of the persistent memory entity:
+
+```json
+{
+  "provider": "local",
+  "config": {
+    "options": {
+      "session_id": "${consumer.id || apikey.id || user.email || token.sub || req.ip :: default}",
+      "strategy": "message_window",
+      "max_messages": 100,
+      "max_size": 10000000,
+      "max_sessions": 10000,
+      "max_total_size": 100000000,
+      "session_ttl": 86400000
+    }
+  }
+}
+```
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `session_id` | string | consumer, API key, user, token subject, then IP address | Expression giving the session a call belongs to |
+| `strategy` | string | `"message_window"` | Keeps the most recent messages of a session |
+| `max_messages` | number | `100` | Maximum number of messages of a session, system messages included |
+| `max_size` | number | `10000000` | Maximum size of the messages of a session, in characters. A message that is larger is not remembered |
+| `max_sessions` | number | `10000` | `local` provider only: maximum number of sessions |
+| `max_total_size` | number | `100000000` | `local` provider only: maximum size of all the sessions, in characters |
+| `session_ttl` | number (ms) | `86400000` (24h) | `local` provider only: a session that is not used for that long is forgotten |
+
+Identical system messages are kept once, and the system messages take at most half of the window: the most recent ones are kept.
+
+The `local` provider keeps the sessions in the memory of the Otoroshi instance: they are not shared between instances, are lost when it restarts, and the least used ones are forgotten when there are too many. Use another provider (`redis`, `postgresql`, `elasticsearch`, `opensearch`, `http`) to keep them longer.
+
+With the `elasticsearch`, `opensearch` and `http` providers, the session id is one encoded segment of the path of the requests: `team/jane` is asked as `team%2Fjane`. It can not be empty, `.` or `..`.
+
 ## Parameters
 
 | Parameter | Type | Required | Description |

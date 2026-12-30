@@ -35,11 +35,13 @@ class OpenSearchPersistentMemoryClient(val config: JsObject, _memoryId: String) 
     base ++ auth
   }
 
-  private def docId(sessionId: String): String = s"${_memoryId}_${sessionId}"
+  private def withDocument[T](sessionId: String)(f: String => Future[Either[JsValue, T]]): Future[Either[JsValue, T]] = {
+    DocumentIds.segment(sessionId).fold(_.leftf, id => f(s"$baseUrl/$index/_doc/${_memoryId}_$id"))
+  }
 
-  override def updateMessages(sessionId: String, messages: Seq[PersistedChatMessage])(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Unit]] = {
+  override def updateMessages(sessionId: String, messages: Seq[PersistedChatMessage])(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Unit]] = withDocument(sessionId) { url =>
     env.Ws
-      .url(s"$baseUrl/$index/_doc/${docId(sessionId)}")
+      .url(url)
       .withHttpHeaders(headers*)
       .withRequestTimeout(timeout)
       .put(Json.obj(
@@ -56,9 +58,9 @@ class OpenSearchPersistentMemoryClient(val config: JsObject, _memoryId: String) 
       }
   }
 
-  override def getMessages(sessionId: String)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Seq[PersistedChatMessage]]] = {
+  override def getMessages(sessionId: String)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Seq[PersistedChatMessage]]] = withDocument(sessionId) { url =>
     env.Ws
-      .url(s"$baseUrl/$index/_doc/${docId(sessionId)}")
+      .url(url)
       .withHttpHeaders(headers*)
       .withRequestTimeout(timeout)
       .get()
@@ -75,9 +77,9 @@ class OpenSearchPersistentMemoryClient(val config: JsObject, _memoryId: String) 
       }
   }
 
-  override def clearMemory(sessionId: String)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Unit]] = {
+  override def clearMemory(sessionId: String)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Unit]] = withDocument(sessionId) { url =>
     env.Ws
-      .url(s"$baseUrl/$index/_doc/${docId(sessionId)}")
+      .url(url)
       .withHttpHeaders(headers*)
       .withRequestTimeout(timeout)
       .delete()

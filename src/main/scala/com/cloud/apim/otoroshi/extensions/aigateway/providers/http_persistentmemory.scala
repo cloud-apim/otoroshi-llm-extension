@@ -37,11 +37,13 @@ class HttpPersistentMemoryClient(val config: JsObject, _memoryId: String) extend
     base ++ auth ++ extraHeaders.toSeq
   }
 
-  private def sessionUrl(sessionId: String): String = s"$baseUrl/${_memoryId}/$sessionId"
+  private def withSession[T](sessionId: String)(f: String => Future[Either[JsValue, T]]): Future[Either[JsValue, T]] = {
+    DocumentIds.segment(sessionId).fold(_.leftf, id => f(s"$baseUrl/${_memoryId}/$id"))
+  }
 
-  override def updateMessages(sessionId: String, messages: Seq[PersistedChatMessage])(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Unit]] = {
+  override def updateMessages(sessionId: String, messages: Seq[PersistedChatMessage])(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Unit]] = withSession(sessionId) { url =>
     env.Ws
-      .url(sessionUrl(sessionId))
+      .url(url)
       .withHttpHeaders(headers*)
       .withRequestTimeout(timeout)
       .put(Json.obj(
@@ -56,9 +58,9 @@ class HttpPersistentMemoryClient(val config: JsObject, _memoryId: String) extend
       }
   }
 
-  override def getMessages(sessionId: String)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Seq[PersistedChatMessage]]] = {
+  override def getMessages(sessionId: String)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Seq[PersistedChatMessage]]] = withSession(sessionId) { url =>
     env.Ws
-      .url(sessionUrl(sessionId))
+      .url(url)
       .withHttpHeaders(headers*)
       .withRequestTimeout(timeout)
       .get()
@@ -74,9 +76,9 @@ class HttpPersistentMemoryClient(val config: JsObject, _memoryId: String) extend
       }
   }
 
-  override def clearMemory(sessionId: String)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Unit]] = {
+  override def clearMemory(sessionId: String)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Unit]] = withSession(sessionId) { url =>
     env.Ws
-      .url(sessionUrl(sessionId))
+      .url(url)
       .withHttpHeaders(headers*)
       .withRequestTimeout(timeout)
       .delete()

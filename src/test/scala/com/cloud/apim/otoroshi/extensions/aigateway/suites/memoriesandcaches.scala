@@ -1,0 +1,336 @@
+package com.cloud.apim.otoroshi.extensions.aigateway.suites
+
+import com.cloud.apim.otoroshi.extensions.aigateway.*
+import com.cloud.apim.otoroshi.extensions.aigateway.decorators.ChatClientWithSemanticCache
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, CacheSettings}
+import com.cloud.apim.otoroshi.extensions.aigateway.providers.{ElasticsearchPersistentMemoryClient, HttpPersistentMemoryClient, LocalPersistentMemoryClient, OpenSearchPersistentMemoryClient}
+import org.apache.pekko.stream.scaladsl.{Sink, Source}
+import otoroshi.env.Env
+import otoroshi.utils.TypedMap
+import otoroshi.utils.syntax.implicits.*
+import play.api.libs.json.{JsObject, JsValue, Json}
+import reactor.core.publisher.Mono
+
+import java.io.{BufferedInputStream, BufferedOutputStream}
+import java.net.{InetAddress, ServerSocket, Socket}
+import java.nio.charset.StandardCharsets.{ISO_8859_1, UTF_8}
+import java.nio.{ByteBuffer, ByteOrder}
+import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
+import scala.collection.concurrent.TrieMap
+import scala.concurrent.duration.DurationInt
+import scala.concurrent.{ExecutionContext, Future}
+import scala.jdk.CollectionConverters.*
+import scala.util.Try
+
+// What a conversation leaves behind it: the messages of a persistent memory, the answers of a semantic cache.
+class MemoriesAndCachesSuite extends LlmExtensionOneOtoroshiServerPerSuite {
+
+  given env: Env = otoroshi.env
+
+  // ------------------------------------------------------------------------------------------------ the memories
+
+  private def message(role: String, content: String) = PersistedChatMessage(Json.obj("role" -> role, "content" -> content))
+  private def local(id: String, options: JsObject) = new LocalPersistentMemoryClient(Json.obj("options" -> options), id)
+  private def newId(name: String) = s"${name}_${UUID.randomUUID()}"
+
+  extension (memory: PersistentMemoryClient) {
+    private def add(session: String, messages: PersistedChatMessage*): Unit = assert(memory.addMessages(session, messages).awaitf(10.seconds).isRight)
+    private def contents(session: String): Seq[String] = memory.getMessages(session).awaitf(10.seconds).toOption.get.map(_.raw.select("content").asString)
+  }
+
+  // the entries of a local memory go away a little after they are too many
+  private def eventually(what: String)(check: => Boolean): Unit = {
+    val until = System.currentTimeMillis() + 10000
+    while (!check && System.currentTimeMillis() < until) Thread.sleep(50)
+    assert(check, what)
+  }
+
+  test("a system message sent with each call is remembered once") {
+    val memory = local(newId("same-system"), Json.obj("max_messages" -> 5))
+    (1 to 20).foreach(i => memory.add("s", message("system", "be nice"), message("user", s"question $i"), message("assistant", s"answer $i")))
+    assertEquals(memory.contents("s"), Seq("be nice", "question 19", "answer 19", "question 20", "answer 20"))
+  }
+
+  test("the system messages are part of the window, and leave room for the conversation") {
+    val memory = local(newId("other-systems"), Json.obj("max_messages" -> 6))
+    (1 to 20).foreach(i => memory.add("s", message("system", s"it is $i o'clock"), message("user", s"question $i"), message("assistant", s"answer $i")))
+    assertEquals(memory.contents("s"), Seq("it is 18 o'clock", "it is 19 o'clock", "it is 20 o'clock", "answer 19", "question 20", "answer 20"))
+    // a system message of the start of the session stays as long as no others take its place
+    val once = local(newId("one-system"), Json.obj("max_messages" -> 3))
+    once.add("s", message("system", "be nice"))
+    (1 to 20).foreach(i => once.add("s", message("user", s"question $i"), message("assistant", s"answer $i")))
+    assertEquals(once.contents("s"), Seq("be nice", "question 20", "answer 20"))
+  }
+
+  test("the messages of a session have a maximum size") {
+    val memory = local(newId("size"), Json.obj("max_size" -> 1000))
+    (1 to 20).foreach(i => memory.add("s", message("user", s"$i " + "a" * 200)))
+    assertEquals(memory.contents("s").map(_.takeWhile(_ != ' ')), Seq("17", "18", "19", "20"))
+    // one that does not fit is not remembered, the others are
+    memory.add("s", message("user", "b" * 2000), message("assistant", "ok"))
+    assertEquals(memory.contents("s").map(_.takeWhile(_ != ' ')), Seq("17", "18", "19", "20", "ok"))
+    memory.add("s", message("user", "21 " + "a" * 200))
+    assertEquals(memory.contents("s").map(_.takeWhile(_ != ' ')), Seq("18", "19", "20", "ok", "21"))
+  }
+
+  test("a local memory has a maximum number of sessions") {
+    val memory = local(newId("sessions"), Json.obj("max_sessions" -> 10))
+    (1 to 300).foreach(i => memory.add(s"s$i", message("user", s"question $i")))
+    def remembered = (1 to 300).count(i => memory.contents(s"s$i").nonEmpty)
+    eventually(s"$remembered sessions")(remembered <= 10)
+    assert(remembered > 0, "the others are still there")
+  }
+
+  test("a local memory has a maximum size") {
+    val memory = local(newId("total-size"), Json.obj("max_total_size" -> 100000))
+    (1 to 50).foreach(i => memory.add(s"s$i", message("user", "a" * 20000)))
+    def remembered = (1 to 50).count(i => memory.contents(s"s$i").nonEmpty)
+    eventually(s"$remembered sessions")(remembered <= 5)
+    assert(remembered > 0, "the others are still there")
+  }
+
+  test("a local memory forgets the sessions nobody uses") {
+    val memory = local(newId("ttl"), Json.obj("session_ttl" -> 3000))
+    memory.add("used", message("user", "hello"))
+    memory.add("unused", message("user", "hello"))
+    (1 to 9).foreach { _ =>
+      Thread.sleep(500)
+      assertEquals(memory.contents("used"), Seq("hello"))
+    }
+    assertEquals(memory.contents("unused"), Seq.empty)
+  }
+
+  test("the sessions of a local memory are kept when its options change, and cleared one by one") {
+    val id = newId("options")
+    val before = local(id, Json.obj("max_sessions" -> 100))
+    before.add("a", message("user", "from a"))
+    before.add("b", message("user", "from b"))
+    val after = local(id, Json.obj("max_sessions" -> 200))
+    assertEquals(after.contents("a"), Seq("from a"))
+    assert(after.clearMemory("a").awaitf(10.seconds).isRight)
+    assertEquals(after.contents("a"), Seq.empty)
+    assertEquals(after.contents("b"), Seq("from b"))
+    assertEquals(local(newId("options"), Json.obj()).contents("b"), Seq.empty, "another memory has its own sessions")
+  }
+
+  private val stored = new ConcurrentLinkedQueue[String]()
+  private val (storePort, _) = createTestServer("memories-store", (req, response) => req.receive().aggregate().asString().defaultIfEmpty("").flatMap { _ =>
+    stored.add(s"${req.method().name()} ${req.uri()}")
+    response.status(200).addHeader("Content-Type", "application/json").sendString(Mono.just("""{"messages":[],"_source":{"messages":[]}}""")).`then`()
+  })
+
+  test("a session is read, written and cleared under its id, whatever it is made of") {
+    val connection = Json.obj("connection" -> Json.obj("url" -> s"http://localhost:$storePort", "index" -> "memories"))
+    Seq[(PersistentMemoryClient, String)](
+      new HttpPersistentMemoryClient(connection, "m1") -> "/m1/",
+      new ElasticsearchPersistentMemoryClient(connection, "m1") -> "/memories/_doc/m1_",
+      new OpenSearchPersistentMemoryClient(connection, "m1") -> "/memories/_doc/m1_",
+    ).foreach { case (memory, path) =>
+      def called(session: String): (Seq[Boolean], Seq[String]) = {
+        stored.clear()
+        val done = Seq(
+          memory.getMessages(session).awaitf(10.seconds).isRight,
+          memory.updateMessages(session, Seq(message("user", "hello"))).awaitf(10.seconds).isRight,
+          memory.clearMemory(session).awaitf(10.seconds).isRight,
+        )
+        (done, stored.asScala.toSeq)
+      }
+      Seq(
+        "user-1"             -> "user-1",
+        "user@oto.tools"     -> "user@oto.tools",
+        "2001:db8::1"        -> "2001:db8::1",
+        "a user"             -> "a%20user",
+        "../m2/user-1"       -> "..%2Fm2%2Fuser-1",
+        "1?routing=a"        -> "1%3Frouting=a",
+        "1#2"                -> "1%232",
+        "%2e%2e"             -> "%252e%252e",
+      ).foreach { case (session, segment) =>
+        assertEquals(called(session), (Seq(true, true, true), Seq(s"GET $path$segment", s"PUT $path$segment", s"DELETE $path$segment")))
+      }
+      Seq("", " ", ".", "..").foreach { session =>
+        assertEquals(called(session), (Seq(false, false, false), Seq.empty), s"'$session'")
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------ the semantic cache
+
+  // a model that never answers the same thing twice
+  class Model extends KindBasedChatClient {
+    private val calls = new AtomicInteger(0)
+    private def answer(): String = s"answer ${calls.incrementAndGet()}"
+    override def computeModel(payload: JsValue): Option[String] = payload.select("model").asOptString.orElse(Some("a-model"))
+    override def invoke(kind: ChatCallKind, prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] =
+      ChatResponse(
+        Seq(ChatGeneration(OutputChatMessage("assistant", answer(), None, Json.obj()))),
+        ChatResponseMetadata(ChatResponseMetadataRateLimit.empty, ChatResponseMetadataUsage.empty, None),
+        Json.obj(),
+      ).rightf
+    override def invokeStream(kind: ChatCallKind, prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] =
+      Source(List(ChatResponseChunk("1", 1L, "a-model", Seq(ChatResponseChunkChoice(0L, ChatResponseChunkChoiceDelta(Some(answer())), Some("stop")))))).rightf
+  }
+
+  private val redis = new FakeRedisStack()
+  override def afterAll(): Unit = {
+    redis.close()
+    super.afterAll()
+  }
+
+  private def provider(redisUrl: Option[String]): AiProvider = AiProvider(
+    id = newId("provider_semantic"), name = "semantic", provider = "openai", connection = Json.obj(), options = Json.obj(),
+    cache = CacheSettings(strategy = "semantic", ttl = 1.minute, redisUrl = redisUrl),
+  )
+
+  private def cached(redisUrl: Option[String]): ChatClient = ChatClientWithSemanticCache.applyIfPossible((provider(redisUrl), new Model(), env))
+
+  private def ask(client: ChatClient, stream: Boolean, body: JsObject, messages: Seq[JsObject]): String = {
+    val prompt = ChatPrompt(messages.map(InputChatMessage.fromJson))
+    val withMessages = body ++ Json.obj("messages" -> messages)
+    if (stream) {
+      val answer = client.stream(prompt, TypedMap.empty, withMessages).awaitf(30.seconds).toOption.get
+        .runWith(Sink.seq).awaitf(30.seconds).flatMap(_.choices).flatMap(_.delta.content).mkString
+      Thread.sleep(300) // a stream is written in the cache once it is over
+      answer
+    } else {
+      client.call(prompt, TypedMap.empty, withMessages).awaitf(30.seconds).toOption.get.headGeneration.message.content
+    }
+  }
+
+  private def msg(role: String, content: String): JsObject = Json.obj("role" -> role, "content" -> content)
+
+  Seq(("in memory", false), ("in redis", true)).foreach { case (where, inRedis) =>
+    Seq(("a call", false), ("a stream", true)).foreach { case (what, stream) =>
+
+      test(s"$what gets a cached answer when only its question is close ($where)") {
+        val salt = UUID.randomUUID().toString // the exact answers in memory are shared
+        def client = cached(if (inRedis) Some(redis.url) else None)
+        val conversation = Seq(msg("system", s"you help jane $salt"), msg("user", "hi"), msg("assistant", "hello jane"))
+        val asked = conversation :+ msg("user", "How an llm works ?")
+        val body = Json.obj("model" -> "a-model", "temperature" -> 0.2)
+
+        val c = client
+        val first = ask(c, stream, body, asked)
+        assertEquals(ask(c, stream, body, asked), first, "the same call")
+        assertEquals(ask(c, stream, body, conversation :+ msg("user", "How an LLM works man ?")), first, "a close question")
+        assertEquals(ask(c, stream, body ++ Json.obj("user" -> "jane", "stream" -> stream), conversation :+ msg("user", "how an llm works?")), first, "what the answer does not depend on")
+        assertNotEquals(ask(c, stream, body, conversation :+ msg("user", "What is the best recipe of apple pie ?")), first, "another question")
+
+        def tool(result: String) = asked ++ Seq(
+          Json.obj("role" -> "assistant", "content" -> "", "tool_calls" -> Json.arr(Json.obj("id" -> "1", "type" -> "function", "function" -> Json.obj("name" -> "search", "arguments" -> "{}")))),
+          Json.obj("role" -> "tool", "tool_call_id" -> "1", "content" -> result),
+        )
+        val others = Seq(
+          "another system message"    -> ask(c, stream, body, msg("system", s"you help john $salt") +: asked.tail),
+          "no system message"         -> ask(c, stream, body, msg("user", s"hi $salt") +: asked.drop(2)),
+          "another answer before"     -> ask(c, stream, body, asked.updated(2, msg("assistant", "hello, you owe us 10 euros"))),
+          "another question before"   -> ask(c, stream, body, asked.updated(1, msg("user", "hello"))),
+          "the result of a tool"      -> ask(c, stream, body, tool("sunny")),
+          "another result of a tool"  -> ask(c, stream, body, tool("rainy")),
+          "another model"             -> ask(c, stream, body ++ Json.obj("model" -> "another-model"), asked),
+          "another temperature"       -> ask(c, stream, body ++ Json.obj("temperature" -> 1), asked),
+          "another format"            -> ask(c, stream, body ++ Json.obj("response_format" -> Json.obj("type" -> "json_object")), asked),
+        )
+        others.foreach { case (name, answer) => assertNotEquals(answer, first, name) }
+        assertEquals(others.map(_._2).distinct.size, others.size, "each has its own answer")
+        // they are all still there
+        assertEquals(ask(c, stream, body, asked), first)
+        assertEquals(ask(c, stream, body, conversation :+ msg("user", "How does an llm works ?")), first)
+        assertEquals(ask(c, stream, body, tool("rainy")), others.toMap.apply("another result of a tool"))
+      }
+
+      test(s"$what about an image does not get the answer made for another one ($where)") {
+        val c = cached(if (inRedis) Some(redis.url) else None)
+        val salt = UUID.randomUUID().toString
+        def about(image: String, question: String) = Seq(Json.obj("role" -> "user", "content" -> Json.arr(
+          Json.obj("type" -> "text", "text" -> question),
+          Json.obj("type" -> "image_url", "image_url" -> Json.obj("url" -> s"data:image/png;base64,${s"$salt $image".getBytes(UTF_8).encodeBase64}")),
+        )))
+        val cat = ask(c, stream, Json.obj(), about("a cat", "What is this animal ?"))
+        assertEquals(ask(c, stream, Json.obj(), about("a cat", "what is this animal?")), cat)
+        assertNotEquals(ask(c, stream, Json.obj(), about("a dog", "What is this animal ?")), cat)
+        assertNotEquals(ask(c, stream, Json.obj(), about("a cat", "How many people live in the city of Paris ?")), cat)
+      }
+    }
+  }
+
+  extension (bytes: Array[Byte]) private def encodeBase64: String = java.util.Base64.getEncoder.encodeToString(bytes)
+}
+
+// The few commands of a redis stack the semantic cache uses, on a local port: strings, hashes, and the search of the
+// closest vector, among the hashes having the tag the query asks for, if any
+class FakeRedisStack {
+
+  private val server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress)
+  private val strings = new TrieMap[String, String]()
+  private val hashes = new TrieMap[String, Map[String, String]]()
+  private val prefixes = new TrieMap[String, String]()
+
+  val url: String = s"redis://${InetAddress.getLoopbackAddress.getHostAddress}:${server.getLocalPort}"
+
+  private def daemon(f: => Unit): Unit = {
+    val thread = new Thread(() => { Try(f); () })
+    thread.setDaemon(true)
+    thread.start()
+  }
+
+  daemon { while (!server.isClosed) { val socket = server.accept(); daemon(serve(socket)) } }
+
+  def close(): Unit = server.close()
+
+  // binary values are kept as latin1 strings
+  private def bulk(value: String): String = s"$$${value.length}\r\n$value\r\n"
+  private def array(values: String*): String = s"*${values.size}\r\n${values.mkString}"
+
+  private def serve(socket: Socket): Unit = {
+    val in = new BufferedInputStream(socket.getInputStream)
+    val out = new BufferedOutputStream(socket.getOutputStream)
+    def line(): String = {
+      val chars = new StringBuilder()
+      var c = in.read()
+      while (c != '\n') { if (c == -1) throw new java.io.EOFException(); if (c != '\r') chars.append(c.toChar); c = in.read() }
+      chars.toString
+    }
+    while (true) {
+      val args = (1 to line().drop(1).toInt).map { _ =>
+        val value = new String(in.readNBytes(line().drop(1).toInt), ISO_8859_1)
+        line()
+        value
+      }
+      out.write(answer(args).getBytes(ISO_8859_1))
+      out.flush()
+    }
+  }
+
+  private def answer(args: Seq[String]): String = args.head.toUpperCase match {
+    case "PING" => "+PONG\r\n"
+    case "CLIENT" => "+OK\r\n"
+    case "SET" => strings.put(args(1), args(2)); "+OK\r\n"
+    case "GET" => strings.get(args(1)).map(bulk).getOrElse("$-1\r\n")
+    case "HSET" => hashes.put(args(1), args.drop(2).grouped(2).map(kv => kv(0) -> kv(1)).toMap); ":1\r\n"
+    case "PEXPIRE" => ":1\r\n"
+    case "FT.CREATE" => prefixes.put(args(1), args(args.indexOf("PREFIX") + 2)); "+OK\r\n"
+    case "FT.SEARCH" =>
+      val tag = """@(\w+):\{(\w+)\}""".r.findFirstMatchIn(args(2)).map(m => m.group(1) -> m.group(2))
+      val vector = floats(args(args.indexOf("PARAMS") + 3))
+      val found = hashes.toSeq.collect {
+        case (key, hash) if key.startsWith(prefixes(args(1))) && tag.forall((name, value) => hash.get(name).contains(value)) => (key, hash, distance(vector, floats(hash("embedding"))))
+      }.sortBy(_._3).headOption
+      found match {
+        case None => array(":0\r\n")
+        case Some((key, hash, score)) => array(":1\r\n", bulk(key), array(bulk("doc_id"), bulk(hash("doc_id")), bulk("vector_score"), bulk(score.toString)))
+      }
+    case other => s"-ERR unknown command '$other'\r\n"
+  }
+
+  private def floats(value: String): Seq[Float] = {
+    val buffer = ByteBuffer.wrap(value.getBytes(ISO_8859_1)).order(ByteOrder.LITTLE_ENDIAN)
+    Seq.fill(value.length / 4)(buffer.getFloat)
+  }
+
+  private def distance(a: Seq[Float], b: Seq[Float]): Double = {
+    def dot(x: Seq[Float], y: Seq[Float]): Double = x.zip(y).map((i, j) => i.toDouble * j).sum
+    1.0 - dot(a, b) / math.sqrt(dot(a, a) * dot(b, b))
+  }
+}
