@@ -1,11 +1,12 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
 import com.cloud.apim.otoroshi.extensions.aigateway.LlmExtensionOneOtoroshiServerPerSuite
+import com.cloud.apim.otoroshi.extensions.aigateway.decorators.GuardrailItem
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.*
 import otoroshi.models.EntityLocation
 import otoroshi.next.models.*
 import otoroshi.utils.syntax.implicits.*
-import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{McpProxyEndpointConfig, McpRespEndpoint, OpenAiCompatApi}
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{McpProxyEndpointConfig, McpRespEndpoint, McpZeroTrustConfig, OpenAiCompatApi}
 import play.api.libs.json.{JsObject, JsValue, Json}
 import play.api.libs.ws.WSResponse
 import reactor.core.publisher.Mono
@@ -160,6 +161,23 @@ class McpServerAccessSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     val unused = server("vs-unused", _.copy(validateAudience = true, opaqueToken = true))
     val saved = admin("POST", "ai-gateway.extensions.cloud-apim.com", "mcp-virtual-servers", "", Some(unused.json))
     assertEquals(saved.status, 201, saved.body)
+  }
+
+  test("a tool is not served as judged by a guardrail nobody knows") {
+    val misspelled = Seq(GuardrailItem(enabled = true, before = true, after = true, guardrailId = "regexp", config = Json.obj()))
+    def scanned(enforce: Boolean) = server("vs-scanned", _.copy(zeroTrust = McpZeroTrustConfig(resultGuardrails = misspelled, guardrailsEnforce = enforce)))
+    val refused = admin("POST", "ai-gateway.extensions.cloud-apim.com", "mcp-virtual-servers", "", Some(scanned(true).json))
+    assertEquals(refused.status, 400, refused.body)
+    assert(refused.body.contains("zero_trust.result_guardrails[0].id"), refused.body)
+    // the options of the plugin are not saved with the server
+    save(server("vs-judged", identity))(
+      endpoint("/judged", Json.obj("server_ref" -> "vs-judged", "zero_trust" -> scanned(true).config.zeroTrust.json)),
+      endpoint("/watched", Json.obj("server_ref" -> "vs-judged", "zero_trust" -> scanned(false).config.zeroTrust.json)),
+    )
+    def answer(path: String) = rpc(path, "tools/call", Json.obj("name" -> function.name, "arguments" -> Json.obj())).body
+    assert(!answer("/judged").contains("13h"), answer("/judged"))
+    // without the enforcement, the guardrails only alert
+    assert(answer("/watched").contains("13h"), answer("/watched"))
   }
 
   test("the rate limit of a tool is counted per server and per caller") {

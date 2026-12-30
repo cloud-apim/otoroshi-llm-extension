@@ -92,6 +92,13 @@ one covers.
 
 *The same filters, without writing json: what is read on the call, how it is compared, and to what.*
 
+### A guardrail that does not exist
+
+An enabled guardrail has to be one of the list below. A provider naming another one is refused when it is saved,
+and the calls it receives are refused if it holds one anyway (a provider written by a newer version, for
+instance): messages nothing judged are never sent as if they had been. The logs name the guardrail in fault.
+Disabling it (`"enabled": false`) lets the calls through again.
+
 ### Available Guardrails
 
 - [Rampart — local PII detection/redaction (no LLM)](/docs/guardrails/rampart)

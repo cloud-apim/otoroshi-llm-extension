@@ -8,7 +8,7 @@ import otoroshi.security.IdGenerator
 import otoroshi.storage.{BasicStore, RedisLike, RedisLikeStore}
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.{AiGatewayExtensionDatastores, AiGatewayExtensionState}
-import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.McpProxyEndpointConfig
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{McpProxyEndpointConfig, McpZeroTrustConfig}
 import play.api.libs.json.*
 
 import scala.util.{Failure, Success, Try}
@@ -144,10 +144,15 @@ object McpVirtualServer {
         stateAll = () => states.allMcpVirtualServers(),
         stateOne = id => states.mcpVirtualServer(id),
         stateUpdate = values => states.updateMcpVirtualServers(values),
-        writeValidator = (entity, _, _, _, _, _, _) => {
-          // the admin api answers with this status instead of a 500
-          if (entity.config.audienceUnreadable) Json.obj("error" -> McpProxyEndpointConfig.UnreadableAudience, "http_status_code" -> 400).leftf
-          else entity.rightf
+        writeValidator = (entity, body, _, _, _, _, _) => {
+          (for {
+            _ <- if (entity.config.audienceUnreadable) Left(McpProxyEndpointConfig.UnreadableAudience) else Right(())
+            _ <- McpZeroTrustConfig.validateJson(body.select("config").select("zero_trust").asOpt[JsValue].getOrElse(Json.obj()))
+          } yield entity) match {
+            // the admin api answers with this status instead of a 500
+            case Left(error) => Json.obj("error" -> error, "http_status_code" -> 400).leftf
+            case Right(e) => e.rightf
+          }
         },
       )
     )

@@ -7,7 +7,7 @@ import com.cloud.apim.otoroshi.extensions.aigateway.guardrails.*
 import otoroshi.env.Env
 import otoroshi.utils.{JsonPathValidator, TypedMap}
 import otoroshi.utils.syntax.implicits.*
-import play.api.libs.json.{Format, JsArray, JsError, JsObject, JsResult, JsString, JsSuccess, JsValue, Json}
+import play.api.libs.json.{Format, JsArray, JsBoolean, JsError, JsNull, JsObject, JsResult, JsString, JsSuccess, JsValue, Json}
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success, Try}
@@ -19,10 +19,11 @@ object GuardrailsCallPhase {
 }
 
 object Guardrails {
+  private val logger = play.api.Logger("cloud-apim-llm-extension-guardrails")
   val empty = Guardrails(Seq.empty)
   val format = new Format[Guardrails] {
     override def reads(json: JsValue): JsResult[Guardrails] = Try {
-      Guardrails(json.asOpt[Seq[JsObject]].map(seq => seq.flatMap(i => GuardrailItem.format.reads(i).asOpt)).getOrElse(Seq.empty))
+      Guardrails(readItems(json))
     } match {
       case Failure(exception) => JsError(exception.getMessage)
       case Success(v) => JsSuccess(v)
@@ -30,6 +31,34 @@ object Guardrails {
     override def writes(o: Guardrails): JsValue = JsArray(o.items.map(_.json))
   }
   def get(name: String): Option[Guardrail] = possibleGuardrails.get(name)
+  // every item of the list: one that can not be read is kept as a guardrail nobody knows, see `unknown`
+  def readItems(json: JsValue): Seq[GuardrailItem] = json.asOpt[Seq[JsValue]].getOrElse(Seq.empty).map { item =>
+    GuardrailItem.format.reads(item).asOpt.getOrElse(GuardrailItem(enabled = true, before = true, after = true, guardrailId = "", config = Json.obj()))
+  }
+  // a guardrail that does not exist (an id misspelled, or known by a newer version only) judged nothing: the messages
+  // it was written for are not to be used as if it did
+  def unknown(item: GuardrailItem): String = {
+    val message = if (item.guardrailId.isBlank) "a guardrail has no 'id'" else s"unknown guardrail '${item.guardrailId}'"
+    logger.error(s"$message, the messages it should judge are refused. The known ones are ${possibleGuardrails.keys.toSeq.sorted.mkString(", ")}")
+    message
+  }
+  // what an entity is not saved with. A guardrail that is not enabled can be anything
+  def validateJson(name: String, json: Option[JsValue]): Either[String, Unit] = json match {
+    case None | Some(JsNull) => Right(())
+    case Some(JsArray(items)) => items.zipWithIndex.flatMap {
+      case (item: JsObject, idx) =>
+        Seq("enabled", "before", "after").find(f => item.value.get(f).exists { case JsNull | JsBoolean(_) => false; case _ => true }).map(f => s"$name[$idx].$f must be a boolean")
+          .orElse(item.select("enabled").asOpt[Boolean].filter(identity).flatMap { _ =>
+            item.select("id").asOpt[String].filterNot(_.isBlank) match {
+              case None => Some(s"$name[$idx].id is required")
+              case Some(id) if !possibleGuardrails.contains(id) => Some(s"$name[$idx].id: unknown guardrail '$id', expected one of ${possibleGuardrails.keys.toSeq.sorted.mkString(", ")}")
+              case _ => None
+            }
+          })
+      case (_, idx) => Some(s"$name[$idx] must be an object")
+    }.headOption.toLeft(())
+    case Some(_) => Left(s"$name must be an array")
+  }
   // the guardrails asking a chat model to judge the messages: `provider` (`ref` for faithfulness) and `model` in their config
   val llmJudged: Set[String] = Set("llm", "gibberish", "pif", "moderation", "secrets_leakage", "prompt_injection", "auto_secrets_leakage", "toxic_language", "racial_bias", "gender_bias", "personal_health_information", "faithfulness")
   val possibleGuardrails: Map[String, Guardrail] = Map(
@@ -81,12 +110,12 @@ case class Guardrails(items: Seq[GuardrailItem]) {
 
   def call(callPhase: GuardrailsCallPhase, messages: Seq[ChatMessage], originalProvider: AiProvider, chatClient: ChatClient, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[GuardrailResult] = {
 
-    val allGuardrails = originalProvider.guardrails.items.filter(_.enabled).flatMap { item =>
-      Guardrails.possibleGuardrails.get(item.guardrailId).map(guardrail => (item, guardrail))
+    val allGuardrails = originalProvider.guardrails.items.filter(_.enabled).map { item =>
+      (item, Guardrails.get(item.guardrailId))
     }.filter { guardrail =>
       callPhase match {
-        case GuardrailsCallPhase.Before => guardrail._1.before && guardrail._2.isBefore
-        case GuardrailsCallPhase.After => guardrail._1.after && guardrail._2.isAfter
+        case GuardrailsCallPhase.Before => guardrail._1.before && guardrail._2.forall(_.isBefore)
+        case GuardrailsCallPhase.After => guardrail._1.after && guardrail._2.forall(_.isAfter)
       }
     }.filter(_._1.appliesTo(attrs))
 
@@ -118,14 +147,14 @@ case class Guardrails(items: Seq[GuardrailItem]) {
       }
     }
 
-    def nextGuardrail(seq: Seq[(GuardrailItem, Guardrail)], current: Seq[ChatMessage]): Future[GuardrailResult] = {
+    def nextGuardrail(seq: Seq[(GuardrailItem, Option[Guardrail])], current: Seq[ChatMessage]): Future[GuardrailResult] = {
       if (seq.isEmpty) {
         if (current != messages) GuardrailResult.GuardrailTransform(current).vfuture
         else GuardrailResult.GuardrailPass.vfuture
       } else {
         val head = seq.head
         val kind = head._1.guardrailId
-        runOne(head._2, head._1.config, current).flatMap {
+        head._2.map(guardrail => runOne(guardrail, head._1.config, current)).getOrElse(Left(GuardrailResult.GuardrailError(Guardrails.unknown(head._1))).vfuture).flatMap {
           case Left(d @ GuardrailResult.GuardrailDenied(_)) => AiMetrics.markGuardrail(kind, "deny"); (d: GuardrailResult).vfuture
           case Left(e @ GuardrailResult.GuardrailError(_)) => AiMetrics.markGuardrail(kind, "error"); (e: GuardrailResult).vfuture
           case Left(other) => other.vfuture
@@ -185,12 +214,13 @@ case class GuardrailFilter(from: String, value: String) {
 
 object GuardrailItem {
   val format = new Format[GuardrailItem] {
-    override def reads(json: JsValue): JsResult[GuardrailItem] = Try {
+    override def reads(json: JsValue): JsResult[GuardrailItem] = if (!json.isInstanceOf[JsObject]) JsError("a guardrail must be an object") else Try {
       GuardrailItem(
         enabled = json.select("enabled").asOpt[Boolean].getOrElse(false),
         before = json.select("before").asOpt[Boolean].getOrElse(false),
         after = json.select("after").asOpt[Boolean].getOrElse(false),
-        guardrailId = json.select("id").asString,
+        // without one, it is a guardrail nobody knows (see Guardrails.unknown)
+        guardrailId = json.select("id").asOpt[String].getOrElse(""),
         config = json.select("config").asOpt[JsObject].getOrElse(Json.obj()),
         // entities stored before consumer filters existed have none: the guardrail applies to every call
         filters = json.select("filters").asOpt[Seq[JsObject]].map(_.flatMap(f => GuardrailFilter.format.reads(f).asOpt)).getOrElse(Seq.empty),

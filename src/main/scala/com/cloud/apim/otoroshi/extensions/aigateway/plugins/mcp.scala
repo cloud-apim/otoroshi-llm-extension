@@ -753,7 +753,11 @@ case class McpZeroTrustConfig(
 object McpZeroTrustConfig {
   val empty = McpZeroTrustConfig()
   private def readGuardrails(json: JsValue, key: String): Seq[GuardrailItem] =
-    json.select(key).asOpt[Seq[JsValue]].getOrElse(Seq.empty).flatMap(v => GuardrailItem.format.reads(v).asOpt)
+    json.select(key).asOpt[JsValue].map(Guardrails.readItems).getOrElse(Seq.empty)
+  // what a virtual server is not saved with, in its `zero_trust` options
+  def validateJson(json: JsValue): Either[String, Unit] =
+    Seq("description_guardrails", "result_guardrails").map(key => Guardrails.validateJson(s"zero_trust.$key", json.select(key).asOpt[JsValue]))
+      .find(_.isLeft).getOrElse(Right(()))
   val format = new Format[McpZeroTrustConfig] {
     override def writes(o: McpZeroTrustConfig): JsValue = Json.obj(
       "pinning_enabled" -> o.pinningEnabled,
@@ -1883,7 +1887,7 @@ object McpZeroTrust {
       case None => Future.successful(GuardrailResult.GuardrailPass)
       case Some(item) if !item.enabled => loop(seq.tail)
       case Some(item) => Guardrails.get(item.guardrailId) match {
-        case None => loop(seq.tail) // unknown guardrail id => skip
+        case None => Future.successful(GuardrailResult.GuardrailDenied(Guardrails.unknown(item))) // nothing told that the text is fine
         case Some(g) => g.pass(Seq(msg), item.config, None, None, attrs).flatMap {
           case GuardrailResult.GuardrailPass => loop(seq.tail)
           case GuardrailResult.GuardrailTransform(_) => loop(seq.tail) // scan only blocks on denial; transforms aren't applied here

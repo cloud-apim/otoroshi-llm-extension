@@ -1,6 +1,6 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
-import com.cloud.apim.otoroshi.extensions.aigateway.LlmExtensionOneOtoroshiServerPerSuite
+import com.cloud.apim.otoroshi.extensions.aigateway.{ChatMessage, ChatPrompt, LlmExtensionOneOtoroshiServerPerSuite}
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{GuardrailFilter, GuardrailItem, Guardrails}
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
 import otoroshi.env.Env
@@ -11,7 +11,7 @@ import otoroshi.plugins.Keys
 import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.OpenAiCompatProxy
-import play.api.libs.json.{JsObject, Json}
+import play.api.libs.json.{JsObject, JsValue, Json}
 import play.api.libs.ws.WSResponse
 import reactor.core.publisher.Mono
 
@@ -176,6 +176,54 @@ class GuardrailFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     val served = chat(otherKey, onTeam)
     assertEquals(served.status, 200, s"the other key should have been served: ${served.body}")
     assertEquals(chatCalls.get(), 1, "the provider should have served the other key")
+  }
+
+  test("a guardrail nobody knows refuses the calls it applies to") {
+    setup
+    given env: Env = otoroshi.env
+    // as it is read in the datastore, where any version may have written it
+    def called(guardrails: JsValue, attrs: TypedMap = TypedMap.empty): Either[JsValue, ?] =
+      AiProvider.format.reads(provider().json.asObject ++ Json.obj("guardrails" -> guardrails)).get.getChatClient().get
+        .call(ChatPrompt(Seq(ChatMessage.userStrInput("hello"))), attrs, Json.obj()).awaitf(30.seconds)
+    val misspelled = Json.obj("enabled" -> true, "before" -> true, "after" -> false, "id" -> "regexp", "config" -> Json.obj())
+    val known = Json.obj("enabled" -> true, "before" -> true, "after" -> false, "id" -> "regex", "config" -> Json.obj("deny" -> Json.arr(".*banana.*"), "allow" -> Json.arr()))
+    chatCalls.set(0)
+    Seq(Json.arr(misspelled), Json.arr(known, misspelled), Json.arr(known, misspelled - "id"), Json.arr(known, "regex")).foreach { guardrails =>
+      val refused = called(guardrails)
+      assert(refused.left.exists(_.select("error_description").asOpt[String].exists(_.contains("guardrail"))), s"$guardrails: $refused")
+    }
+    assertEquals(chatCalls.get(), 0, "the provider should not have been called")
+    // it is one of the provider, but not one of this call
+    val filtered = misspelled ++ Json.obj("filters" -> Json.arr(Json.obj("from" -> "${apikey.id}", "value" -> teamKey.clientId)))
+    Seq(Json.arr(known), Json.arr(misspelled ++ Json.obj("enabled" -> false)), Json.arr(misspelled ++ Json.obj("before" -> false)), Json.arr(filtered)).foreach { guardrails =>
+      assert(called(guardrails).isRight, guardrails.stringify)
+    }
+    assert(called(Json.arr(misspelled ++ Json.obj("before" -> false, "after" -> true))).isLeft, "nothing judged the answer")
+    assertEquals(chatCalls.get(), 5)
+  }
+
+  test("a provider is not saved with a guardrail nobody knows") {
+    setup
+    val basic = Base64.getEncoder.encodeToString("admin-api-apikey-id:admin-api-apikey-secret".getBytes(StandardCharsets.UTF_8))
+    def saved(guardrails: JsValue): WSResponse =
+      client.call("POST", s"http://otoroshi-api.oto.tools:${port}/apis/ai-gateway.extensions.cloud-apim.com/v1/providers", Map("Authorization" -> s"Basic ${basic}"),
+        Some(provider().json.asObject ++ Json.obj("id" -> s"provider_${java.util.UUID.randomUUID()}", "guardrails" -> guardrails))).awaitf(30.seconds)
+    val item = Json.obj("enabled" -> true, "before" -> true, "after" -> false, "id" -> "regex", "config" -> Json.obj())
+    Seq(
+      Json.arr(item ++ Json.obj("id" -> "regexp")) -> "regexp",
+      Json.arr(item, item - "id") -> "guardrails[1].id",
+      Json.arr(item ++ Json.obj("enabled" -> "true")) -> "guardrails[0].enabled",
+      Json.arr("regex") -> "guardrails[0]",
+      item -> "must be an array",
+    ).foreach { case (guardrails, reason) =>
+      val refused = saved(guardrails)
+      assertEquals(refused.status, 400, s"$guardrails: ${refused.body}")
+      assert(refused.body.contains(reason), refused.body)
+    }
+    Seq(Json.arr(), Json.arr(item), Json.arr(item ++ Json.obj("id" -> "regexp", "enabled" -> false))).foreach { guardrails =>
+      val resp = saved(guardrails)
+      assertEquals(resp.status, 201, s"$guardrails: ${resp.body}")
+    }
   }
 
   test("a filter reads the request of the call") {
