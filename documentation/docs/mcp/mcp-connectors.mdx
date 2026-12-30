@@ -793,6 +793,8 @@ The child connectors are listed and called for the caller of the meta connector:
 - each call result is exposed as `{ ok, result }` (or `{ error }`), so reference `….result.…` for the payload;
 - when a field's value is **exactly** one placeholder, the original type is preserved (numbers/objects/arrays stay native instead of being stringified).
 
+An `execute` has 100 calls at most.
+
 ```js
 {
   "calls": [

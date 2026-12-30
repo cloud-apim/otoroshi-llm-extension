@@ -2,30 +2,41 @@ package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
 import com.cloud.apim.otoroshi.extensions.aigateway.LlmExtensionOneOtoroshiServerPerSuite
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.*
-import otoroshi.models.{ApiKey, EntityLocation, EntityLocationSupport, PrivateAppsUser, RouteIdentifier}
+import otoroshi.env.Env
+import otoroshi.models.{ApiKey, DataExporterConfig, DataExporterConfigFiltering, DataExporterConfigTypeWebhook, EntityLocation, EntityLocationSupport, PrivateAppsUser, RouteIdentifier, Webhook}
 import otoroshi.next.models.*
 import otoroshi.next.plugins.NgApikeyCallsConfig
 import otoroshi.plugins.Keys as OtoroshiKeys
 import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
-import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{McpProxyEndpointConfig, McpRespEndpoint}
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{McpProxyEndpointConfig, McpRespEndpoint, McpToolsQuota, McpToolsQuotaConfig}
 import play.api.libs.json.{JsArray, JsObject, JsValue, Json}
 import play.api.libs.ws.WSResponse
 import reactor.core.publisher.Mono
 
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{DurationInt, DurationLong}
+import scala.jdk.CollectionConverters.*
 
 // The filters and the rules of an MCP server and of its connectors: an item has to pass all of them, whoever it comes
 // from, when it is listed and when it is called or read.
 class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
 
+  private given env: Env = otoroshi.env
+
   private val calls = new AtomicInteger(0)
+  private val events = new ConcurrentLinkedQueue[JsObject]()
 
   private val (apiPort, _) = createTestServerWithRoutes("mcp-filters-api", routes => routes
     .get("/flight", (_, response) => {
       calls.incrementAndGet()
       response.status(200).addHeader("Content-Type", "application/json").sendString(Mono.just("""{"duration":"13h"}"""))
+    })
+    .get("/own", (_, response) => response.status(200).sendString(Mono.just("its own")))
+    .post("/events", (request, response) => request.receive().aggregate().asString().flatMap { body =>
+      Json.parse(body).as[Seq[JsObject]].foreach(events.add)
+      response.status(200).send()
     })
   )
 
@@ -42,11 +53,16 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
   private val times = function("get_times")
   private val gate = function("get_gate")
   private val cancel = function("cancel_flight")
+  // a function of a server with the name of a tool of its connector
+  private val homonym = times.copy(id = "tool-function_mcp_filters_homonym", backend = LlmToolFunctionBackend(
+    kind = LlmToolFunctionBackendKind.Http,
+    options = LlmToolFunctionBackendOptions.Http(Json.obj("method" -> "GET", "url" -> s"http://localhost:$apiPort/own")),
+  ))
 
   private def routeId(path: String) = s"route_mcp_filters_${path.filter(_.isLetterOrDigit)}"
   private val paths = scala.collection.mutable.ArrayBuffer.empty[String]
 
-  private def route(path: String, config: JsObject, keys: Boolean = true): NgRoute = {
+  private def route(path: String, config: JsObject, keys: Boolean = true, before: Seq[NgPluginInstance] = Seq.empty): NgRoute = {
     if (keys) paths += path
     NgRoute(
       location = EntityLocation.default,
@@ -62,7 +78,7 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
       frontend = NgFrontend.empty.copy(domains = Seq(NgDomainAndPath(s"filters.oto.tools$path")), stripPath = false),
       backend = NgBackend.empty.copy(targets = Seq(NgTarget.default)),
       plugins = NgPlugins(
-        (if (keys) Seq(NgPluginInstance(plugin = "cp:otoroshi.next.plugins.ApikeyCalls", config = NgPluginInstanceConfig(NgApikeyCallsConfig().json.asObject))) else Seq.empty) ++
+        (if (keys) Seq(NgPluginInstance(plugin = "cp:otoroshi.next.plugins.ApikeyCalls", config = NgPluginInstanceConfig(NgApikeyCallsConfig().json.asObject))) else Seq.empty) ++ before ++
           Seq(NgPluginInstance(plugin = s"cp:${classOf[McpRespEndpoint].getName}", config = NgPluginInstanceConfig(config)))
       ),
     )
@@ -84,6 +100,7 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
   private val narrow = connector("narrow", _.copy(includeFunctions = Seq("get_times"), includeResources = Seq("doc-a"), includePrompts = Seq("plan")))
   private val ruled = connector("ruled", _.copy(disallowRules = rules(toolRules("*" -> Seq(when("env", "prod")), "get_gate" -> Seq(when("env", "prod"))))))
   private val granted = connector("granted", _.copy(allowRules = rules(toolRules("*" -> Seq(when("env", "dev"))))))
+  private val open = connector("open")
   private val behind = connector("behind").copy(transport = McpConnectorTransport(
     kind = McpConnectorTransportKind.Meta, options = Json.obj("connectors" -> Json.arr(ruled.id, granted.id)),
   ))
@@ -96,7 +113,25 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
   )
   private val functions = Json.obj("refs" -> Json.arr(times.id, gate.id, cancel.id))
 
-  private val routes = Seq(
+  // what a server says of the tools of its connector, in the ways it has to say it
+  private val served: Seq[(String, JsObject)] = Seq(
+    "/names" -> Json.obj("include_functions" -> Json.arr("get_.*"), "exclude_functions" -> Json.arr("get_gate")),
+    "/rules" -> Json.obj("disallow_rules" -> toolRules("cancel_flight" -> Seq(when("env", "prod")))),
+    "/scopes" -> Json.obj("tool_scopes" -> Json.obj("cancel_flight" -> Json.arr("flights:cancel"))),
+    "/options" -> Json.obj("connector_options" -> Json.obj(open.id -> Json.obj("prefix" -> "air__", "rename" -> Json.obj("get_gate" -> "gate"), "tools" -> Json.arr("get_times", "get_gate")))),
+    "/scanned" -> Json.obj("zero_trust" -> Json.obj(
+      "description_guardrails" -> Json.arr(Json.obj("enabled" -> true, "id" -> "contains", "config" -> Json.obj("operation" -> "contains_none", "values" -> Json.arr("get_gate")))),
+      "guardrails_enforce" -> true,
+    )),
+    "/pinned" -> Json.obj("zero_trust" -> Json.obj("pinning_enabled" -> true, "pinning_enforce" -> true, "pinned_hashes" -> Json.obj("cancel_flight" -> "another one"))),
+  )
+  private def asMeta(config: JsObject): JsObject = Json.obj("mcp_refs" -> Json.arr(open.id), "expose_as_meta" -> true) ++ config
+
+  private val routes = served.flatMap { case (path, config) => Seq(route(path, Json.obj("mcp_refs" -> Json.arr(open.id)) ++ config), route(s"$path/meta", asMeta(config))) } ++ Seq(
+    route("/limited", asMeta(Json.obj("tool_rate_limits" -> Json.obj("get_times" -> 1)))),
+    route("/quota", asMeta(Json.obj()), before = Seq(NgPluginInstance(plugin = s"cp:${classOf[McpToolsQuota].getName}", config = NgPluginInstanceConfig(McpToolsQuotaConfig(perDay = 3L).json.asObject)))),
+    route("/cached-meta", asMeta(Json.obj("tool_cache_ttls" -> Json.obj("*" -> 60), "disallow_rules" -> toolRules("get_times" -> Seq(when("env", "prod")))))),
+    route("/audited", asMeta(Json.obj("refs" -> Json.arr(homonym.id), "exclude_functions" -> Json.arr("cancel_flight"), "emit_audit_events" -> true))),
     route("/upstream", Json.obj("protocol_version" -> "2026-07-28") ++ functions ++ documents, keys = false),
     route("/wide", Json.obj("mcp_refs" -> Json.arr(wide.id), "include_functions" -> Json.arr("get_times", "cancel_flight"), "include_resources" -> Json.arr("doc-b", "doc-c"), "include_prompts" -> Json.arr("review", "audit"))),
     route("/narrow", Json.obj("mcp_refs" -> Json.arr(narrow.id), "include_functions" -> Json.arr("get_gate"), "include_resources" -> Json.arr("doc-b"), "include_prompts" -> Json.arr("review"))),
@@ -129,22 +164,32 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
   private val dev = key("dev", Map("env" -> "dev", "plan" -> "paid"))
   private val prod = key("prod", Map("env" -> "prod", "plan" -> "paid"))
   private val free = key("free", Map("env" -> "dev", "plan" -> "free"))
+  private val agent = key("agent", Map("mcp_tools_include" -> ".*get_times,cancel_flight,list_servers,list_tools,get_tool_schema,search_tools,execute", "mcp_scopes" -> "flights:cancel"))
 
   override def beforeAll(): Unit = {
     super.beforeAll()
+    // all the requests of the suite come from the same ip, the ones to the upstream included
+    val config = env.datastores.globalConfigDataStore.findById("global").awaitf(10.seconds).get
+    config.copy(perIpThrottlingQuota = 100000L).save().awaitf(10.seconds)
     def save[T <: EntityLocationSupport](group: String, plural: String)(entities: T*): Unit =
       entities.foreach { e =>
         val saved = client.forEntity(group, "v1", plural).upsertRaw(e.internalId, e.json).awaitf(10.seconds)
         assert(saved.createdOrUpdated, saved.state)
       }
     val group = "ai-gateway.extensions.cloud-apim.com"
-    save(group, "tool-functions")(times, gate, cancel)
-    save(group, "mcp-connectors")(wide, narrow, ruled, granted, behind)
+    save(group, "tool-functions")(times, gate, cancel, homonym)
+    save(group, "mcp-connectors")(wide, narrow, ruled, granted, open, behind)
     save(group, "mcp-virtual-servers")(McpVirtualServer(id = "vs-filters-both", name = "both", config =
       McpProxyEndpointConfig.default.copy(
         functionRefs = Seq(times.id, gate.id), disallowRules = rules(toolRules("get_times" -> Seq(when("env", "prod")))))))
     save("proxy.otoroshi.io", "routes")(routes*)
-    Seq(dev, prod, free).foreach(k => client.forEntity("apim.otoroshi.io", "v1", "apikeys").upsertEntity(k).awaitf(10.seconds))
+    client.forEntity("events.otoroshi.io", "v1", "data-exporters").upsertEntity(DataExporterConfig(
+      enabled = true, typ = DataExporterConfigTypeWebhook, id = "exporter_mcp_filters", name = "mcp filters", desc = "",
+      bufferSize = 100, jsonWorkers = 1, sendWorkers = 1, groupSize = 10, groupDuration = 500.millis,
+      filtering = DataExporterConfigFiltering(include = Seq(Json.obj("@type" -> "AuditEvent", "audit" -> "McpAudit"))),
+      projection = Json.obj(), config = Webhook(url = s"http://localhost:$apiPort/events"),
+    )).awaitf(10.seconds)
+    Seq(dev, prod, free, agent).foreach(k => client.forEntity("apim.otoroshi.io", "v1", "apikeys").upsertEntity(k).awaitf(10.seconds))
     await(4.seconds)
   }
 
@@ -250,6 +295,84 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
         assert(search(dev).contains(s"$server/get_times"), s"$path $server ${search(dev)}")
       }
     }
+  }
+
+  // the answer to each call of an `execute` on the only connector of a server
+  private def execute(path: String, tools: Seq[String], as: ApiKey): Seq[JsObject] = {
+    val answer = meta(path, "execute", Json.obj("calls" -> JsArray(tools.zipWithIndex.map { case (tool, idx) =>
+      Json.obj("name" -> s"c$idx", "server" -> "open", "tool" -> tool, "arguments" -> "{}")
+    })), as)
+    tools.indices.map(idx => answer.select(s"c$idx").as[JsObject])
+  }
+  private def answered(entry: JsObject): Boolean = entry.select("ok").asOpt[Boolean].contains(true) && (entry \ "result" \ "duration").asOpt[String].contains("13h")
+
+  test("in meta mode, a server shows and calls the tools it has out of it, and no other one") {
+    val names = Seq("get_times", "get_gate", "cancel_flight", "air__get_times", "air__get_gate", "air__cancel_flight", "gate")
+    served.foreach { case (path, _) =>
+      Seq(dev, prod, agent).foreach { as =>
+        val (clue, metaPath, expected) = (s"$path ${as.clientName}", s"$path/meta", tools(path, as))
+        assertEquals(tools(metaPath, as), Set("list_servers", "list_tools", "get_tool_schema", "search_tools", "execute"), clue)
+        assertEquals(meta(metaPath, "list_servers", Json.obj(), as).as[Seq[JsObject]].map(_.select("slug").asString), if (expected.isEmpty) Seq.empty else Seq("open"), clue)
+        assertEquals(meta(metaPath, "list_tools", Json.obj("server" -> "open"), as).as[Seq[JsObject]].map(_.select("name").asString).toSet, expected, clue)
+        assertEquals(names.filter(n => meta(metaPath, "get_tool_schema", Json.obj("server" -> "open", "tool" -> n), as).select("parameters").asOpt[JsObject].isDefined).toSet, expected, clue)
+        assertEquals(meta(metaPath, "search_tools", Json.obj("query" -> "tool", "servers" -> Json.arr()), as).as[Seq[JsObject]].map(_.select("name").asString).toSet, expected, clue)
+        val before = calls.get()
+        assertEquals(names.zip(execute(metaPath, names, as)).filter(e => answered(e._2)).map(_._1).toSet, expected, clue)
+        assertEquals(calls.get() - before, expected.size, clue)
+      }
+    }
+    assertEquals(tools("/names", dev), Set("get_times"))
+    assertEquals(tools("/rules", prod), Set("get_times", "get_gate"))
+    assertEquals(tools("/scopes", dev), Set("get_times", "get_gate"))
+    assertEquals(tools("/scopes", agent), Set("get_times", "cancel_flight"))
+    assertEquals(tools("/options", dev), Set("air__get_times", "gate"))
+    assertEquals(tools("/scanned", dev), Set("get_times", "cancel_flight"))
+    assertEquals(tools("/pinned", dev), Set("get_times", "get_gate"))
+  }
+
+  test("in meta mode, each call of an execute is counted") {
+    val left = 60000L - System.currentTimeMillis() % 60000L
+    if (left < 10000L) await((left + 500L).millis)
+    val limited = execute("/limited", Seq("get_times", "get_times", "get_gate"), dev)
+    assertEquals(limited.map(answered), Seq(true, false, true))
+    assert(limited(1).select("error").asString.contains("rate limit exceeded"), limited(1).stringify)
+    assert(answered(execute("/limited", Seq("get_times"), free).head))
+
+    // a tool call of the quotas is one of its calls, not the `execute` that carries them
+    assertEquals(execute("/quota", Seq("get_times", "get_gate"), dev).map(answered), Seq(true, true))
+    assertEquals(execute("/quota", Seq("get_times", "get_gate"), dev).map(answered), Seq(true, false))
+    assert(meta("/quota", "execute", Json.obj("calls" -> JsArray(Seq.fill(101)(Json.obj()))), dev).stringify.contains("100 at most"))
+  }
+
+  test("in meta mode, the results are cached call by call, and what the meta tools answer is not") {
+    assert(answered(execute("/cached-meta", Seq("get_times"), dev).head))
+    val before = calls.get()
+    assertEquals(execute("/cached-meta", Seq("get_times"), dev).map(answered), Seq(true))
+    assertEquals(execute("/cached-meta", Seq("get_times"), free).map(answered), Seq(true))
+    assertEquals(execute("/cached-meta", Seq("get_times"), prod).map(answered), Seq(false))
+    assertEquals(calls.get(), before)
+    def listed(as: ApiKey) = meta("/cached-meta", "list_tools", Json.obj("server" -> "open"), as).as[Seq[JsObject]].map(_.select("name").asString).toSet
+    assertEquals(listed(dev), Set("get_times", "get_gate", "cancel_flight"))
+    assertEquals(listed(prod), Set("get_gate", "cancel_flight"))
+  }
+
+  test("in meta mode, a call goes to the server it names, and leaves an event of its own") {
+    // the function of the server is called by its name, the tool of the connector with `execute`. Otoroshi takes some
+    // seconds to start an exporter: the events are looked at once it gives some
+    (1 to 40).takeWhile { _ =>
+      assertEquals(meta("/audited", "get_times", Json.obj(), dev).select("text").asOpt[String], Some("its own"))
+      await(1.seconds)
+      events.isEmpty
+    }
+    assert(!events.isEmpty, "the exporter gives no event")
+    assertEquals(execute("/audited", Seq("get_times", "cancel_flight"), dev).map(answered), Seq(true, false))
+    def left = events.asScala.toSeq.filter(_.select("transport").asOpt[String].contains("meta"))
+    (1 to 20).takeWhile { _ => val missing = left.size < 2; if (missing) await(1.seconds); missing }
+    assertEquals(left.map(e => ((e \ "mcp_request_payload" \ "params" \ "name").as[String], e.select("status").asString)).toSet, Set("get_times" -> "success", "cancel_flight" -> "error"))
+    assert(left.forall(e => e.select("mcp_method").asString == "tools/call" && (e \ "apikey" \ "clientId").asOpt[String].contains(dev.clientId)), left.mkString("\n"))
+    // with the id of the request that carried them
+    val carrier = events.asScala.toSeq.filter(e => (e \ "mcp_request_payload" \ "params" \ "name").asOpt[String].contains("execute"))
+    assertEquals(carrier.map(_.select("request_id").asString).toSet, left.map(_.select("request_id").asString).toSet)
   }
 
   test("the rules see the caller, the route and the request, by their short names or the ones of otoroshi") {

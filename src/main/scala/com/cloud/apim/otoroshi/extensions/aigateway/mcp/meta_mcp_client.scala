@@ -2,7 +2,8 @@ package com.cloud.apim.otoroshi.extensions.aigateway.mcp
 
 import com.cloud.apim.otoroshi.extensions.aigateway.assistant.docsearch.{DocChunk, HybridSearcher, LexicalIndex, SemanticIndex}
 import com.cloud.apim.otoroshi.extensions.aigateway.assistant.logic.ExpressionLanguage
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{McpConnector, McpConnectorRules, McpSupport}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{McpConnector, McpSupport}
+import com.github.blemale.scaffeine.Scaffeine
 import dev.langchain4j.agent.tool.{ToolExecutionRequest, ToolSpecification}
 import dev.langchain4j.invocation.InvocationContext
 import dev.langchain4j.mcp.client.*
@@ -16,43 +17,51 @@ import play.api.libs.json.*
 
 import java.{util => ju}
 import scala.jdk.CollectionConverters.*
-import scala.collection.concurrent.TrieMap
 import scala.concurrent.duration.*
 import scala.concurrent.{Await, ExecutionContext, Future}
 
-private final case class MetaToolEntry(serverSlug: String, serverName: String, serverId: String, tool: ToolSpecification) {
-  def docId: String = s"$serverSlug:${tool.name()}"
-  def description: String = Option(tool.description()).getOrElse("")
+// a tool as the meta tools show it, its parameters being a json schema that is only made when it is asked for
+class MetaTool(val name: String, val description: String, schema: => JsValue) {
+  lazy val parameters: JsValue = schema
 }
 
-private final case class MetaSearchIndexEntry(
-  lexical: LexicalIndex,
-  semantic: Option[SemanticIndex],
-  entries: Map[String, MetaToolEntry],
-  fingerprint: String,
-)
+// one of the servers behind the meta tools: its tools are the ones of the caller described by `attrs`
+trait MetaServer {
+  def name: String
+  def description: String
+  // whether `list_servers` tells it to the caller
+  def listed(attrs: TypedMap): Future[Boolean]
+  def tools(attrs: TypedMap): Future[Seq[MetaTool]]
+  // the result of a call, or why there is none
+  def call(tool: String, arguments: JsValue, attrs: TypedMap): Future[Either[String, JsValue]]
+}
+
+private final case class MetaToolEntry(serverSlug: String, serverName: String, tool: MetaTool) {
+  def docId: String = s"$serverSlug:${tool.name}"
+}
+
+private final case class MetaSearchIndex(lexical: LexicalIndex, semantic: Option[SemanticIndex])
 
 object MetaMcpClient {
 
-  // Cache of (lexical/semantic search indices) per meta-connector id. Rebuilt when the
-  // tool inventory fingerprint changes (i.e. sub-connectors added/removed or their tools change).
-  private val searchIndices: TrieMap[String, MetaSearchIndexEntry] = new TrieMap()
+  // The search indices, by what they hold: the callers who are shown the same tools share one. They are in memory only,
+  // nothing has to be closed when one goes away.
+  private[mcp] val searchIndices = Scaffeine().maximumSize(100).expireAfterAccess(10.minutes).build[String, MetaSearchIndex]()
 
-  private val rrfK: Int = 60
-  private val lexicalCandidates: Int = 50
-  private val semanticCandidates: Int = 50
-  private val defaultTopK: Int = 10
+  private[mcp] val rrfK: Int = 60
+  private[mcp] val lexicalCandidates: Int = 50
+  private[mcp] val semanticCandidates: Int = 50
+  private[mcp] val defaultTopK: Int = 10
+  // the calls one `execute` can carry
+  val MaxCalls: Int = 100
+
+  // the result of a tool: json when it is, else its text
+  def resultOf(text: String): JsValue = scala.util.Try(Json.parse(text)).getOrElse(JsString(text))
 
   def slug(name: String): String = {
     val lower = name.trim.toLowerCase
     val replaced = lower.replaceAll("[^a-z0-9]+", "-").stripPrefix("-").stripSuffix("-")
     if (replaced.isEmpty) "server" else replaced
-  }
-
-  def invalidate(connectorId: String): Unit = {
-    searchIndices.remove(connectorId).foreach { e =>
-      try e.lexical.close() catch { case _: Throwable => () }
-    }
   }
 
   // ---------- Tool specifications ----------
@@ -126,7 +135,7 @@ object MetaMcpClient {
         .addProperty(
           "calls",
           JsonArraySchema.builder()
-            .description("Ordered list of tool calls to run.")
+            .description(s"Ordered list of tool calls to run, $MaxCalls at most.")
             .items(
               JsonObjectSchema.builder()
                 .addProperty("name", strField("Label used as the key in the response."))
@@ -197,17 +206,9 @@ class MetaMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) ext
 
   // whether the call of a meta tool failed, and the text of its result. The connectors behind are listed and called for
   // the caller described by `attrs`: their rules, their audit events and the token they forward are about it
-  def callTool(name: String, arguments: String, attrs: TypedMap): Future[(Boolean, String)] = {
-    val args: JsValue = scala.util.Try(Json.parse(Option(arguments).getOrElse("{}"))).getOrElse(JsObject.empty)
-    (name match {
-      case "list_servers" => handleListServers(attrs)
-      case "list_tools" => handleListTools(args, attrs)
-      case "get_tool_schema" => handleGetToolSchema(args, attrs)
-      case "execute" => handleExecute(args, attrs)
-      case "search_tools" => handleSearchTools(args, attrs)
-      case other => Future.successful((true, s"unknown meta tool: '$other'"))
-    }).recover { case t: Throwable => (true, s"meta tool '$name' failed: ${t.getMessage}") }
-  }
+  def callTool(name: String, arguments: String, attrs: TypedMap): Future[(Boolean, String)] =
+    new MetaMcpTools(subConnectors().map(c => new MetaConnector(c)), connector.transport.metaOptions.semanticSearchEnabled)
+      .call(name, scala.util.Try(Json.parse(Option(arguments).getOrElse("{}"))).getOrElse(JsObject.empty), attrs)
 
   // the interface of the clients does not say who calls: see `callTool`, that McpConnector uses
   override def executeTool(request: ToolExecutionRequest): ToolExecutionResult = {
@@ -243,15 +244,11 @@ class MetaMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) ext
 
   override def setRoots(roots: ju.List[McpRoot]): Unit = ()
 
-  override def close(): Unit = MetaMcpClient.invalidate(connector.id)
+  override def close(): Unit = ()
 
   override def executeTool(request: ToolExecutionRequest, invocationContext: InvocationContext): ToolExecutionResult = {
     executeTool(request)
   }
-
-  // ---------- Sub-connector resolution ----------
-
-  private case class ResolvedServer(slug: String, connector: McpConnector)
 
   private def subConnectors(): Seq[McpConnector] = {
     val ext = env.adminExtensions.extension[AiExtension].get
@@ -261,50 +258,74 @@ class MetaMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) ext
       .filter(_.enabled)
   }
 
-  // Build slug → connector map. If two sub-connectors share a slug, suffix with a counter.
-  private def resolveServers(): Seq[ResolvedServer] = {
-    val subs = subConnectors()
+  private class MetaConnector(sub: McpConnector) extends MetaServer {
+    override def name: String = sub.name
+    override def description: String = sub.description
+    override def listed(attrs: TypedMap): Future[Boolean] = Future.successful(true)
+    override def tools(attrs: TypedMap): Future[Seq[MetaTool]] = sub.listTools(attrs).map(_.map { t =>
+      new MetaTool(t.name(), Option(t.description()).getOrElse(""), McpSupport.schemaToJson(t.parameters()))
+    })
+    override def call(tool: String, arguments: JsValue, attrs: TypedMap): Future[Either[String, JsValue]] =
+      sub.call(tool, Json.stringify(arguments), attrs).map(out => Right(MetaMcpClient.resultOf(out)))
+  }
+}
+
+// The five meta tools over some servers: the connectors of a `meta` connector, or the ones of an MCP server exposed as meta
+class MetaMcpTools(metaServers: Seq[MetaServer], semanticSearch: Boolean)(using ec: ExecutionContext) {
+
+  // whether the call failed, and the text of its result
+  def call(name: String, args: JsValue, attrs: TypedMap): Future[(Boolean, String)] = {
+    (name match {
+      case "list_servers" => handleListServers(attrs)
+      case "list_tools" => handleListTools(args, attrs)
+      case "get_tool_schema" => handleGetToolSchema(args, attrs)
+      case "execute" => handleExecute(args, attrs)
+      case "search_tools" => handleSearchTools(args, attrs)
+      case other => Future.successful((true, s"unknown meta tool: '$other'"))
+    }).recover { case t: Throwable => (true, s"meta tool '$name' failed: ${t.getMessage}") }
+  }
+
+  private case class ResolvedServer(slug: String, server: MetaServer)
+
+  // the servers by slug. If two of them share a slug, suffix with a counter.
+  private val servers: Seq[ResolvedServer] = {
     val seen = scala.collection.mutable.Map[String, Int]()
-    subs.map { sub =>
-      val base = MetaMcpClient.slug(sub.name)
+    metaServers.map { server =>
+      val base = MetaMcpClient.slug(server.name)
       val count = seen.getOrElse(base, 0)
       seen.update(base, count + 1)
       val finalSlug = if (count == 0) base else s"$base-$count"
-      ResolvedServer(finalSlug, sub)
+      ResolvedServer(finalSlug, server)
     }
   }
 
-  private def findServer(servers: Seq[ResolvedServer], slug: String): Option[ResolvedServer] =
+  private def findServer(slug: String): Option[ResolvedServer] =
     servers.find(_.slug == slug)
 
   // ---------- list_servers ----------
 
-  private def handleListServers(attrs: TypedMap): Future[(Boolean, String)] = Future.successful {
-    val servers = resolveServers()
-    val arr = JsArray(servers.map { s =>
-      Json.obj(
-        "slug" -> s.slug,
-        "name" -> s.connector.name,
-        "description" -> s.connector.description,
-      )
-    })
-    (false, Json.stringify(arr))
-  }
+  private def handleListServers(attrs: TypedMap): Future[(Boolean, String)] =
+    Future.sequence(servers.map(s => s.server.listed(attrs).map(listed => s -> listed))).map { all =>
+      val arr = JsArray(all.collect { case (s, true) =>
+        Json.obj(
+          "slug" -> s.slug,
+          "name" -> s.server.name,
+          "description" -> s.server.description,
+        )
+      })
+      (false, Json.stringify(arr))
+    }
 
   // ---------- list_tools ----------
 
   private def handleListTools(args: JsValue, attrs: TypedMap): Future[(Boolean, String)] = {
     val serverSlug = args.select("server").asOpt[String].map(_.trim).getOrElse("")
     if (serverSlug.isEmpty) return Future.successful((true, "missing required argument 'server'"))
-    val servers = resolveServers()
-    findServer(servers, serverSlug) match {
+    findServer(serverSlug) match {
       case None => Future.successful((true, s"unknown server slug '$serverSlug'. Call list_servers to discover available servers."))
       case Some(rs) =>
-        rs.connector.listTools(attrs).map { tools =>
-          val arr = JsArray(tools.map(t => Json.obj(
-            "name" -> t.name(),
-            "description" -> Option(t.description()).getOrElse("").toString,
-          )))
+        rs.server.tools(attrs).map { tools =>
+          val arr = JsArray(tools.map(t => Json.obj("name" -> t.name, "description" -> t.description)))
           (false, Json.stringify(arr))
         }.recover { case t => (true, s"failed to list tools for '$serverSlug': ${t.getMessage}") }
     }
@@ -317,19 +338,18 @@ class MetaMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) ext
     val toolName = args.select("tool").asOpt[String].map(_.trim).getOrElse("")
     if (serverSlug.isEmpty) return Future.successful((true, "missing required argument 'server'"))
     if (toolName.isEmpty) return Future.successful((true, "missing required argument 'tool'"))
-    val servers = resolveServers()
-    findServer(servers, serverSlug) match {
+    findServer(serverSlug) match {
       case None => Future.successful((true, s"unknown server slug '$serverSlug'."))
       case Some(rs) =>
-        rs.connector.listTools(attrs).map { tools =>
-          tools.find(_.name() == toolName) match {
+        rs.server.tools(attrs).map { tools =>
+          tools.find(_.name == toolName) match {
             case None => (true, s"unknown tool '$toolName' on server '$serverSlug'.")
             case Some(t) =>
               val obj = Json.obj(
                 "server" -> serverSlug,
-                "tool" -> t.name(),
-                "description" -> Option(t.description()).getOrElse("").toString,
-                "parameters" -> McpSupport.schemaToJson(t.parameters()),
+                "tool" -> t.name,
+                "description" -> t.description,
+                "parameters" -> t.parameters,
               )
               (false, Json.stringify(obj))
           }
@@ -342,14 +362,13 @@ class MetaMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) ext
   private def handleExecute(args: JsValue, attrs: TypedMap): Future[(Boolean, String)] = {
     val calls = args.select("calls").asOpt[Seq[JsObject]].getOrElse(Seq.empty)
     if (calls.isEmpty) return Future.successful((true, "missing or empty 'calls' array"))
-    val servers = resolveServers()
-    runSequentially(servers, calls, 0, attrs, Vector.empty).map { entries =>
+    if (calls.size > MetaMcpClient.MaxCalls) return Future.successful((true, s"too many calls: ${calls.size}, ${MetaMcpClient.MaxCalls} at most"))
+    runSequentially(calls, 0, attrs, Vector.empty).map { entries =>
       (false, Json.stringify(JsObject(entries)))
     }
   }
 
   private def runSequentially(
-                               servers: Seq[ResolvedServer],
                                calls: Seq[JsObject],
                                idx: Int,
                                attrs: TypedMap,
@@ -359,14 +378,13 @@ class MetaMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) ext
     else {
       val raw = calls(idx)
       val name = raw.select("name").asOpt[String].map(_.trim).filter(_.nonEmpty).getOrElse(s"call_$idx")
-      runSingle(servers, raw, acc.toMap, attrs)
+      runSingle(raw, acc.toMap, attrs)
         .recover { case t: Throwable => Json.obj("error" -> s"unexpected error: ${t.getMessage}") }
-        .flatMap(entry => runSequentially(servers, calls, idx + 1, attrs, acc :+ (name -> entry)))
+        .flatMap(entry => runSequentially(calls, idx + 1, attrs, acc :+ (name -> entry)))
     }
   }
 
   private def runSingle(
-                         servers: Seq[ResolvedServer],
                          raw: JsObject,
                          refCtx: Map[String, JsValue],
                          attrs: TypedMap,
@@ -395,18 +413,18 @@ class MetaMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) ext
     argsTree.flatMap(t => ExpressionLanguage.expandValue(t, refCtx)) match {
       case Left(err) => Future.successful(Json.obj("error" -> s"unresolved expression: $err"))
       case Right(expandedArgs) =>
-        findServer(servers, serverSlug) match {
+        findServer(serverSlug) match {
           case None => Future.successful(Json.obj("error" -> s"unknown server '$serverSlug'"))
           case Some(rs) =>
-            rs.connector.call(toolName, Json.stringify(expandedArgs), attrs)
-              .map(out => Json.obj("ok" -> true, "result" -> parseOrString(out)))
+            rs.server.call(toolName, expandedArgs, attrs)
+              .map {
+                case Right(result) => Json.obj("ok" -> true, "result" -> result)
+                case Left(reason) => Json.obj("error" -> reason)
+              }
               .recover { case t: Throwable => Json.obj("error" -> s"call failed: ${t.getMessage}") }
         }
     }
   }
-
-  private def parseOrString(s: String): JsValue =
-    scala.util.Try(Json.parse(s)).getOrElse(JsString(s))
 
   // ---------- search_tools ----------
 
@@ -414,34 +432,31 @@ class MetaMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) ext
     val query = args.select("query").asOpt[String].map(_.trim).getOrElse("")
     if (query.isEmpty) return Future.successful((true, "missing required argument 'query'"))
     val filterServers = args.select("servers").asOpt[Seq[String]].map(_.toSet).getOrElse(Set.empty[String])
-    val servers = resolveServers()
-    ensureSearchIndex(servers, attrs).map { idx =>
-      // the index holds the tools of every caller: only the ones of this caller are found
-      lazy val ctx = McpConnectorRules.context(attrs)
-      val connectors = servers.map(s => s.slug -> s.connector).toMap
-      val found = idx.entries.filter { case (_, e) =>
-        (filterServers.isEmpty || filterServers.contains(e.serverSlug)) && connectors.get(e.serverSlug).exists(_.allowsTool(e.tool.name(), ctx))
+    Future.sequence(servers.map { rs =>
+      rs.server.tools(attrs).map(_.map(t => MetaToolEntry(rs.slug, rs.server.name, t))).recover { case _ => Seq.empty[MetaToolEntry] }
+    }).map(_.flatten).map { entries =>
+      val chunks: Seq[DocChunk] = entries.map(e => DocChunk(
+        corpusId = e.serverSlug,
+        docId = e.docId,
+        title = e.tool.name,
+        breadcrumb = Seq(e.serverName),
+        heading = None,
+        url = "",
+        text = e.tool.description,
+      ))
+      val idx = searchIndex(chunks)
+      val byId = entries.map(e => e.docId -> e).toMap
+      val filterFn: ((String, ?)) => Boolean = { case (docId, _) =>
+        filterServers.isEmpty || byId.get(docId).exists(e => filterServers.contains(e.serverSlug))
       }
-      val filterFn: ((String, ?)) => Boolean = { case (docId, _) => found.contains(docId) }
       val lex = idx.lexical.search(query, MetaMcpClient.lexicalCandidates).filter(filterFn)
       val sem = idx.semantic.map(_.search(query, MetaMcpClient.semanticCandidates).filter(filterFn)).getOrElse(Seq.empty)
-      val chunkMap: Map[String, DocChunk] = idx.entries.iterator.map { case (id, e) =>
-        id -> DocChunk(
-          corpusId = e.serverSlug,
-          docId = id,
-          title = e.tool.name(),
-          breadcrumb = Seq(e.serverName),
-          heading = None,
-          url = "",
-          text = e.description,
-        )
-      }.toMap
-      val fused = HybridSearcher.fuse(lex, sem, chunkMap, MetaMcpClient.rrfK, MetaMcpClient.defaultTopK)
-      val arr = JsArray(fused.flatMap(r => idx.entries.get(r.chunk.docId).map { e =>
+      val fused = HybridSearcher.fuse(lex, sem, chunks.map(c => c.docId -> c).toMap, MetaMcpClient.rrfK, MetaMcpClient.defaultTopK)
+      val arr = JsArray(fused.flatMap(r => byId.get(r.chunk.docId).map { e =>
         Json.obj(
           "server" -> e.serverSlug,
-          "name" -> e.tool.name(),
-          "description" -> e.description,
+          "name" -> e.tool.name,
+          "description" -> e.tool.description,
           "score" -> r.score,
         )
       }))
@@ -449,44 +464,11 @@ class MetaMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) ext
     }.recover { case t => (true, s"search failed: ${t.getMessage}") }
   }
 
-  // the index is shared by the callers: the rules, that depend on who calls, are left to the search
-  private def ensureSearchIndex(servers: Seq[ResolvedServer], attrs: TypedMap): Future[MetaSearchIndexEntry] = {
-    val semanticEnabled = connector.transport.metaOptions.semanticSearchEnabled
-    val toolListFutures = servers.map { rs =>
-      rs.connector.copy(allowRules = McpConnectorRules.empty, disallowRules = McpConnectorRules.empty)
-        .listTools(attrs).map(tools => rs -> tools).recover { case _ => rs -> Seq.empty[ToolSpecification] }
-    }
-    Future.sequence(toolListFutures).map { perServer =>
-      val entries: Seq[MetaToolEntry] = perServer.flatMap { case (rs, tools) =>
-        tools.map(t => MetaToolEntry(rs.slug, rs.connector.name, rs.connector.id, t))
-      }
-      val fingerprint = (entries.map(e => s"${e.docId}|${e.description}").mkString("\n") + s"|semantic=$semanticEnabled").sha256
-      MetaMcpClient.searchIndices.get(connector.id) match {
-        case Some(cached) if cached.fingerprint == fingerprint => cached
-        case other =>
-          val chunks: Seq[DocChunk] = entries.map(e => DocChunk(
-            corpusId = e.serverSlug,
-            docId = e.docId,
-            title = e.tool.name(),
-            breadcrumb = Seq(e.serverName),
-            heading = None,
-            url = "",
-            text = e.description,
-          ))
-          val lex = LexicalIndex.build(chunks)
-          val sem = if (semanticEnabled) Some(SemanticIndex.build(chunks)) else None
-          val newEntry = MetaSearchIndexEntry(
-            lexical = lex,
-            semantic = sem,
-            entries = entries.map(e => e.docId -> e).toMap,
-            fingerprint = fingerprint,
-          )
-          MetaMcpClient.searchIndices.put(connector.id, newEntry)
-          other.foreach(o => try o.lexical.close() catch {
-            case _: Throwable => ()
-          })
-          newEntry
-      }
-    }
+  private def searchIndex(chunks: Seq[DocChunk]): MetaSearchIndex = {
+    val held = JsArray(chunks.map(c => Json.arr(c.docId, c.breadcrumb, c.text)))
+    MetaMcpClient.searchIndices.get(Json.stringify(Json.arr(semanticSearch, held)).sha256, _ => MetaSearchIndex(
+      lexical = LexicalIndex.build(chunks),
+      semantic = if (semanticSearch) Some(SemanticIndex.build(chunks)) else None,
+    ))
   }
 }

@@ -330,7 +330,7 @@ Each MCP method call will produce an `AuditEvent` with the audit type `McpAudit`
 | `mcp_id` | number \| string | The JSON-RPC request id |
 | `mcp_request_payload` | object | The full JSON-RPC request payload |
 | `mcp_response` | object | The JSON-RPC response envelope (`jsonrpc`, `id`, `result`). Captured for all transports. `null` only on failures that produce no response. |
-| `transport` | string | The transport protocol used: `http`, `sse`, or `websocket` |
+| `transport` | string | The transport protocol used: `http`, `sse`, or `websocket`. `meta` for a call made by the `execute` tool of a server in [meta mode](/docs/mcp/mcp-virtual-servers#meta-mode-tool-virtualization): it has an event of its own, with the `request_id` of the `execute` |
 | `mcp_protocol_version` | string \| null | The MCP protocol version of the request (Streamable HTTP endpoint only), e.g. `2025-11-25` or `2026-07-28` |
 | `duration` | number | The request duration in milliseconds |
 | `status` | string | `success` or `error` |

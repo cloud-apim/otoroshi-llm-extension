@@ -292,6 +292,39 @@ class McpServerAccessSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     }
   }
 
+  test("in meta mode, a caller that did not sign in only finds and calls the open tools") {
+    val group = "ai-gateway.extensions.cloud-apim.com"
+    val other = function.copy(id = "tool-function_mcp_access_closed", name = "get_my_flights")
+    val upstream = McpConnector(id = "mcp-connector_access_tools", enabled = true, name = "flights", transport = McpConnectorTransport(
+      kind = McpConnectorTransportKind.Http20260728, options = Json.obj("url" -> s"http://access.oto.tools:$port/upstream-tools")))
+    client.forEntity(group, "v1", "tool-functions").upsertEntity(other).awaitf(10.seconds)
+    client.forEntity(group, "v1", "mcp-connectors").upsertEntity(upstream).awaitf(10.seconds)
+    def meta(id: String, open: String*) = server(id, c => oauth(c).copy(functionRefs = Seq.empty, mcpRefs = Seq(upstream.id), exposeAsMeta = true, publicTools = open))
+    save(meta("vs-meta-closed", function.name), meta("vs-meta-open", function.name, "execute", "list_tools", "search_tools"))(
+      endpoint("/upstream-tools", McpProxyEndpointConfig.default.copy(protocolVersion = "2026-07-28".some, functionRefs = Seq(function.id, other.id)).json.as[JsObject]),
+      endpoint("/meta-closed", Json.obj("server_ref" -> "vs-meta-closed")),
+      endpoint("/meta-open", Json.obj("server_ref" -> "vs-meta-open")),
+    )
+    def names(json: JsValue) = json.as[Seq[JsObject]].map(_.select("name").asString).toSet
+    def tools(path: String, token: Option[String]) = names((rpc(path, "tools/list", token = token).json \ "result" \ "tools").as[JsValue])
+    def ask(tool: String, arguments: JsObject, token: Option[String]) =
+      Json.parse((rpc("/meta-open", "tools/call", Json.obj("name" -> tool, "arguments" -> arguments), token).json \ "result" \ "content" \ 0 \ "text").as[String])
+    def executed(token: Option[String]) = Seq(function.name, other.name).filter { tool =>
+      ask("execute", Json.obj("calls" -> Json.arr(Json.obj("name" -> "it", "server" -> "flights", "tool" -> tool, "arguments" -> "{}"))), token).stringify.contains("13h")
+    }
+    // the meta tools are tools of the server: it opens them by their names too
+    assertEquals(tools("/meta-closed", None), Set.empty[String])
+    assertEquals(tools("/meta-open", None), Set("execute", "list_tools", "search_tools"))
+    val (search, list) = (Json.obj("query" -> "flight", "servers" -> Json.arr()), Json.obj("server" -> "flights"))
+    val signedIn = "for-us".some
+    assertEquals(names(ask("list_tools", list, signedIn)), Set(function.name, other.name))
+    assertEquals(names(ask("search_tools", search, signedIn)), Set(function.name, other.name))
+    assertEquals(executed(signedIn), Seq(function.name, other.name))
+    assertEquals(names(ask("list_tools", list, None)), Set(function.name))
+    assertEquals(names(ask("search_tools", search, None)), Set(function.name))
+    assertEquals(executed(None), Seq(function.name))
+  }
+
   test("a restriction that can not be read is refused when it is saved, and closes what it is written for") {
     val group = "ai-gateway.extensions.cloud-apim.com"
     val base = server("vs-readable", identity).json.as[JsObject]
