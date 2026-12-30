@@ -28,7 +28,34 @@ The plugin can process documents from three sources:
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `maxBodySize` | number | `10485760` (10MB) | Maximum request body size in bytes |
+| `maxBodySize` | number | `10485760` (10MB) | Maximum size in bytes of the request body, and of the document fetched from a URL |
+
+A body or a document over this size gets a `413`: it is not read any further.
+
+## Conversions at the same time
+
+Converting a document can take a while, a scanned one above all. A few threads do nothing else, for the plugin as for
+the workflow function, the agent tool and the [HTTP functions](/docs/function-calling/http-functions). When they are
+all busy the next documents wait for their turn, and when too many are waiting the call gets a `503` with a
+`Retry-After` header. A document that is not converted in time gets a `504`.
+
+This is set in the configuration of the extension:
+
+```hocon
+documents {
+  threads = 4
+  queue-size = 20
+  timeout = 2m
+  max-size = 50M
+}
+```
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `threads` | number | half of the processors, at least `2` | How many documents are converted at the same time |
+| `queue-size` | number | `20` | How many documents wait for their turn |
+| `timeout` | duration | `2m` | How long a caller waits for a document, its turn included |
+| `max-size` | size | `50M` | Maximum size of the documents the workflow function and the agent tool fetch from a URL |
 
 ## Usage
 
