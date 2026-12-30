@@ -7,11 +7,12 @@
 // - eg-models.json      the EcoLogits models (environmental impacts)
 // - eg-elec.json        the EcoLogits electricity mixes (environmental impacts)
 // - coding-index.json   the Epoch Capabilities Index of Epoch AI (code router)
+// - free-offers.json    the free offers of the providers and their conditions, of Free LLM API Hub (AI Studio)
 //
 // Every file is downloaded, parsed and checked before it replaces the bundled one, and a file that lost more
 // than 20% of its entries is refused: an upstream breakage should not silently empty a price table.
 //
-// usage: node scripts/update-data-files.mjs [--only litellm,openrouter,models.dev,ecologits,epoch] [--check] [--force] [--out <dir>]
+// usage: node scripts/update-data-files.mjs [--only litellm,openrouter,models.dev,ecologits,epoch,free-offers] [--check] [--force] [--out <dir>]
 //
 //   --only   the sources to refresh (default: all of them)
 //   --check  downloads and checks everything, writes nothing
@@ -21,6 +22,10 @@
 // The data of Epoch AI is under CC BY 4.0 (https://epoch.ai/benchmarks/use-this-data): it can be redistributed with
 // credit, given in the bundled file, in NOTICE and in the documentation of the router. Only the index is read: the other
 // files of their archive have results taken from others (`*_external.csv`), which keep the license of their source.
+//
+// The data of Free LLM API Hub is under the MIT license, credited in the bundled file, in NOTICE and where AI Studio shows
+// it. Only what the studio shows is kept, without the fields taken from others (`model_tier*`, CC BY 4.0). What it takes to
+// connect each offer is ours, in custom-free-offers.json, which this script never writes.
 //
 // Requires node 18 or later (global fetch), no dependency.
 
@@ -102,6 +107,45 @@ function openRouterPriced(json) {
     }));
 }
 
+const FREE_OFFERS_URL = 'https://raw.githubusercontent.com/pacocartones/free-llm-api-hub/main/data/providers.json';
+const FREE_OFFERS_CREDIT = 'Data from Free LLM API Hub (freellmapihub.com), MIT License, Copyright (c) 2026 Tweakeo, Inc.';
+
+// The offers AI Studio can connect, as the bundled file keeps them: text models behind an OpenAI compatible api. What is
+// not known stays null, which is not the same as no
+function freeOffers(json) {
+  if (!isObject(json) || !Array.isArray(json.providers)) invalid('no `providers` array');
+  const known = (v) => (v === undefined ? null : v);
+  return json.providers
+    .filter((p) => p.is_text_llm && p.openai_compatible && p.openai_base_url)
+    .map((p) => {
+      if (typeof p.slug !== 'string' || typeof p.name !== 'string' || typeof p.free_type !== 'string') invalid(`an offer has no slug, name or type: ${JSON.stringify(p).slice(0, 200)}`);
+      if (!/^https:\/\//.test(p.openai_base_url)) invalid(`the api of ${p.slug} is not on https`);
+      const policy = isObject(p.data_policy) ? p.data_policy : {};
+      return {
+        id: p.slug,
+        name: p.name,
+        type: p.free_type,
+        offer: p.free_tier,
+        limits: p.rate_limits,
+        notes: known(p.notes),
+        models: Array.isArray(p.models_free) ? p.models_free : [],
+        base_url: p.openai_base_url,
+        env_key: known(p.env_key),
+        keys_url: known(p.keys_url),
+        docs_url: known(p.docs_url),
+        card_required: known(p.card_required),
+        phone_required: known(p.phone_required),
+        commercial_use: known(p.commercial_ok),
+        commercial_condition: known(p.commercial_ok_condition),
+        one_account_only: known(p.multi_account_forbidden),
+        trains_on_prompts: known(policy.trains_on_prompts),
+        retention: known(policy.retention),
+        expires: known(p.expires),
+        checked: known(p.last_verified),
+      };
+    });
+}
+
 const SOURCES = [
   {
     source: 'litellm',
@@ -177,6 +221,19 @@ const SOURCES = [
       return `{\n  "origin": ${JSON.stringify(EPOCH_URL)},\n  "credit": ${JSON.stringify(EPOCH_CREDIT)},\n  "models": [\n${models.map((m) => `    ${JSON.stringify(m)}`).join(',\n')}\n  ]\n}\n`;
     },
   },
+  {
+    source: 'free-offers',
+    file: 'free-offers.json',
+    url: FREE_OFFERS_URL,
+    // the bundled file is read again to compare the counts: its offers are already reduced
+    count: (json) => (Array.isArray(json.offers) ? json.offers.length : freeOffers(json).length),
+    // one offer a line, by id: a condition that changes is a one line diff
+    format: (json) => {
+      const offers = freeOffers(json).sort((a, b) => a.id.localeCompare(b.id));
+      const head = { origin: FREE_OFFERS_URL, credit: FREE_OFFERS_CREDIT, version: json.version, generated: json.generated };
+      return `${JSON.stringify(head, null, 2).slice(0, -2)},\n  "offers": [\n${offers.map((o) => `    ${JSON.stringify(o)}`).join(',\n')}\n  ]\n}\n`;
+    },
+  },
 ];
 
 function parseArgs(argv) {
@@ -188,7 +245,7 @@ function parseArgs(argv) {
     else if (arg === '--only') args.only = (argv[++i] || '').split(',').map((s) => s.trim()).filter(Boolean);
     else if (arg === '--out') args.out = resolve(argv[++i] || '');
     else if (arg === '-h' || arg === '--help') {
-      console.log('usage: node scripts/update-data-files.mjs [--only litellm,openrouter,models.dev,ecologits,epoch] [--check] [--force] [--out <dir>]');
+      console.log('usage: node scripts/update-data-files.mjs [--only litellm,openrouter,models.dev,ecologits,epoch,free-offers] [--check] [--force] [--out <dir>]');
       process.exit(0);
     } else {
       console.error(`unknown argument: ${arg}`);

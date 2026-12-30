@@ -520,6 +520,7 @@ object AiProvider {
             param_mappings = provDef.paramMappings,
             headers = provDef.headers,
             additional_body_params = provDef.additionalBodyParams,
+            anonymous = provDef.keyOptional && connection.select("token").asOptString.forall(_.trim.isEmpty),
           )
           val opts = OpenAiChatClientOptions.fromJson(options)
           new OpenAiChatClient(api, opts, id, provDef.id, accumulateStreamConsumptions = true).some
