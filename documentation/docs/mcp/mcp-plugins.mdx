@@ -300,7 +300,7 @@ All exposition plugins can emit audit events for every MCP method call. This is 
 :::
 
 :::tip Real-time metrics (always on)
-Independently of these (opt-in) audit events, every served MCP method also feeds Otoroshi's real-time metrics: `mcp.server.calls`, `mcp.server.errors`, and per-method `mcp.server.<method>.calls` / `.errors` / `.duration`. These are emitted whenever Otoroshi metrics are enabled — no flag required. See [Observability — Real-time MCP metrics](/docs/llm-gateway/observability-reporting#real-time-mcp-metrics).
+Independently of these (opt-in) audit events, every served MCP method also feeds Otoroshi's real-time metrics: `mcp.server.calls`, `mcp.server.errors`, and per-method `mcp.server.<method>.calls` / `.errors` / `.duration` (`mcp.server.other` for the methods that are not part of the protocol). These are emitted whenever Otoroshi metrics are enabled — no flag required. See [Observability — Real-time MCP metrics](/docs/llm-gateway/observability-reporting#real-time-mcp-metrics).
 :::
 
 ### Enabling audit events

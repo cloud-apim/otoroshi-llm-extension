@@ -58,6 +58,11 @@ class McpVirtualServerMergeSuite extends munit.FunSuite {
     val merged = base.copy(allowRules = r1).overriddenBy(McpProxyEndpointConfig.default.copy(allowRules = r2))
     assert(merged.allowRules.toolRules.rules.contains("toolA"))
     assert(merged.allowRules.toolRules.rules.contains("toolB"))
+    // and looked at apart: an item has to pass the ones of both
+    assertEquals(merged.ruleSets.map(_._1), Seq(r1, r2))
+    assertEquals(merged.filters.map(_.allowRules).filter(_ != McpConnectorRules.empty), Seq(r1, r2))
+    assertEquals(merged.overriddenBy(McpProxyEndpointConfig.default).ruleSets.map(_._1), Seq(r1, r2))
+    assert(!merged.json.toString.contains("rule_sets"))
   }
 
   test("overriddenBy concatenates resources and dedups by uri (override wins)") {

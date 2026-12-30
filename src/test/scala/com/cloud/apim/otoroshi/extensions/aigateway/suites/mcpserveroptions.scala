@@ -52,10 +52,13 @@ class McpServerOptionsSuite extends munit.FunSuite {
       appBindings = Seq(McpAppBinding("mcp-app_1", Seq("get_forecast"))),
       chatgptCompat = true,
       publicTools = Seq("get_open_times"),
+      publicResources = Seq("docs://open/.*"),
+      publicPrompts = Seq("hello"),
+      allowedAudiences = Seq("account"),
       auditHttpRequest = true,
     )
     val json = config.json.as[JsObject]
-    assertEquals(json.keys.toSet, historicalKeys ++ Set("instructions", "connector_options", "structured_results", "resources_passthrough", "capture_payloads", "app_bindings", "chatgpt_compat", "public_tools", "audit_http_request"))
+    assertEquals(json.keys.toSet, historicalKeys ++ Set("instructions", "connector_options", "structured_results", "resources_passthrough", "capture_payloads", "app_bindings", "chatgpt_compat", "public_tools", "public_resources", "public_prompts", "allowed_audiences", "audit_http_request"))
     assertEquals(McpProxyEndpointConfig.format.reads(json).get, config)
   }
 
@@ -140,6 +143,150 @@ class McpServerOptionsSuite extends munit.FunSuite {
     val anonymousChallenge = (compat.insufficientScope("get_my_tickets", signedIn = false) \ "_meta" \ "mcp/www_authenticate" \ 0).as[String]
     assert(!anonymousChallenge.contains("insufficient_scope"), anonymousChallenge)
     assertEquals(McpProxyEndpointConfig.format.reads(hybrid.json).get.publicTools, Seq("get_open_.*"))
+  }
+
+  test("a hybrid server opens the resources and the prompts it names, and no other one") {
+    given env: otoroshi.env.Env = null // no app is bound
+    val signedIn = TypedMap.empty.put(McpOAuthFilterUtils.McpUserAuthTokenKey -> "token")
+    val closed = McpProxyEndpointConfig.default.copy(enforceOAuth = true, publicTools = Seq("get_open_.*"))
+    assertEquals(closed.resourceAllowedFor("readme", "docs://readme", TypedMap.empty), false)
+    assertEquals(closed.promptAllowedFor("hello", TypedMap.empty), false)
+    assertEquals(closed.resourceAllowedFor("readme", "docs://readme", signedIn), true)
+    assertEquals(closed.promptAllowedFor("hello", signedIn), true)
+    val open = McpProxyEndpointConfig.default.copy(enforceOAuth = true, publicResources = Seq("readme", "docs://open/.*"), publicPrompts = Seq("hello"))
+    assertEquals(open.hybrid, true)
+    assertEquals(open.toolAllowedFor("get_open_times", TypedMap.empty), false)
+    assertEquals(open.resourceAllowedFor("readme", "docs://readme", TypedMap.empty), true)
+    assertEquals(open.resourceAllowedFor("a guide", "docs://open/{guide}", TypedMap.empty), true)
+    assertEquals(open.resourceAllowedFor("a guide", "docs://closed/guide", TypedMap.empty), false)
+    assertEquals(open.promptAllowedFor("hello", TypedMap.empty), true)
+    assertEquals(open.promptAllowedFor("hello_all", TypedMap.empty), false)
+    // the lists of the route, when it has some
+    assertEquals(open.overriddenBy(McpProxyEndpointConfig.default).publicResources, open.publicResources)
+    assertEquals(open.overriddenBy(McpProxyEndpointConfig.default.copy(publicPrompts = Seq("bye"))).publicPrompts, Seq("bye"))
+    // without OAuth2, nothing is closed
+    assertEquals(open.copy(enforceOAuth = false).resourceAllowedFor("other", "docs://other", TypedMap.empty), true)
+  }
+
+  private def read(json: JsObject): McpProxyEndpointConfig = McpProxyEndpointConfig.format.reads(json).get
+
+  test("the scopes and the rate limits of the tools are read one by one, an unreadable one closes its tool") {
+    val scoped = read(Json.obj("tool_scopes" -> Json.obj("a" -> Json.arr("x", "y"), "b" -> "x, z", "c" -> 12, "d" -> Json.arr())))
+    assertEquals(scoped.toolScopes("a"), Seq("x", "y"))
+    assertEquals(scoped.toolScopes("b"), Seq("x", "z"))
+    def allowed(config: McpProxyEndpointConfig, granted: String*) = Seq("a", "b", "c", "d", "e").filter(config.toolAllowedForScopes(_, granted.toSet))
+    assertEquals(allowed(scoped), Seq("d", "e"))
+    assertEquals(allowed(scoped, "x", "y", "z"), Seq("a", "b", "d", "e"))
+    // no scope opens it, not even one written like the one it was given
+    assertEquals(allowed(scoped, scoped.toolScopes("c")*), Seq("d", "e"))
+    assertEquals(scoped.requiredScopes("c"), Seq.empty[String])
+    assertEquals(allowed(read(Json.obj("tool_scopes" -> "a:x")), "x"), Seq.empty[String])
+    // written back, it stays closed
+    assertEquals(allowed(read(scoped.json.as[JsObject]), "x", "y", "z"), Seq("a", "b", "d", "e"))
+    // what a form leaves when nothing was written
+    Seq(Json.obj(), Json.obj("tool_scopes" -> Json.obj()), Json.obj("tool_scopes" -> ""), Json.obj("tool_scopes" -> play.api.libs.json.JsNull))
+      .foreach(json => assertEquals(read(json).toolScopes, Map.empty[String, Seq[String]]))
+
+    val limited = read(Json.obj("tool_rate_limits" -> Json.obj("a" -> 10, "b" -> "20", "c" -> "often", "d" -> 0)))
+    assertEquals(limited.toolRateLimits, Map("a" -> 10L, "b" -> 20L, "c" -> McpRestrictions.UnreadableLimit, "d" -> 0L))
+  }
+
+  test("the lists of names are read one by one, an unreadable pattern includes nothing and excludes everything") {
+    given env: otoroshi.env.Env = null // no rule is evaluated
+    def exposed(json: JsObject) = Seq("get_a", "get_b", "drop_a").filter(read(json).exposesFunction(_, Json.obj()))
+    assertEquals(exposed(Json.obj()), Seq("get_a", "get_b", "drop_a"))
+    assertEquals(exposed(Json.obj("include_functions" -> "get_.*")), Seq("get_a", "get_b"))
+    assertEquals(exposed(Json.obj("include_functions" -> Json.arr("get_a", 12))), Seq("get_a"))
+    assertEquals(exposed(Json.obj("include_functions" -> Json.arr(12))), Seq.empty[String])
+    assertEquals(exposed(Json.obj("include_functions" -> Json.obj("name" -> "get_a"))), Seq.empty[String])
+    assertEquals(exposed(Json.obj("include_functions" -> Json.arr("get_a", "["))), Seq("get_a"))
+    assertEquals(exposed(Json.obj("exclude_functions" -> Json.arr("drop_.*", 12))), Seq.empty[String])
+    assertEquals(exposed(Json.obj("exclude_functions" -> Json.arr("["))), Seq.empty[String])
+    assertEquals(exposed(Json.obj("include_functions" -> Json.arr("*"))), Seq("get_a", "get_b", "drop_a"))
+    val connector = McpConnector.format.reads(Json.obj("id" -> "c", "name" -> "c", "include_functions" -> Json.arr("get_a", 12))).get
+    assertEquals(Seq("get_a", "get_b").filter(connector.allowsTool(_, Json.obj())), Seq("get_a"))
+    // the server is asked too, on top of the connector
+    val served = read(Json.obj("include_functions" -> Json.arr("get_b"))).applyFiltersTo(connector)
+    assertEquals(Seq("get_a", "get_b").filter(served.allowsTool(_, Json.obj())), Seq.empty[String])
+    assertEquals(served.json, connector.json)
+  }
+
+  test("a condition that can not be read lets nobody through, and stops everybody") {
+    given env: otoroshi.env.Env = null // only the conditions that can not be read are evaluated
+    val ctx = Json.obj()
+    def rules(json: play.api.libs.json.JsValue) = McpConnectorRules.format.reads(json).get.toolRules
+    val unreadable = Seq(
+      Json.obj("tool_rules" -> Json.obj("*" -> Json.arr(Json.obj("path" -> "$.a")))),
+      Json.obj("tool_rules" -> Json.obj("*" -> Json.arr(Json.obj("value" -> "a")))),
+      Json.obj("tool_rules" -> Json.obj("*" -> Json.arr(Json.obj("path" -> "$.a['b", "value" -> "a")))),
+      Json.obj("tool_rules" -> Json.obj("*" -> Json.arr("$.a"))),
+      Json.obj("tool_rules" -> Json.obj("*" -> Json.obj("path" -> "$.a", "value" -> "a"))),
+      Json.obj("tool_rules" -> Json.arr(Json.obj("path" -> "$.a", "value" -> "a"))),
+      Json.arr("tool_rules"),
+    )
+    unreadable.foreach { json =>
+      assertEquals(rules(json).allows("get_a", ctx), false, json.toString)
+      assertEquals(rules(json).refuses("get_a", ctx), true, json.toString)
+      // written as it was, for who comes to correct it
+      val written = McpConnectorRules.format.reads(json).get.json
+      assertEquals(rules(written).allows("get_a", ctx), false, written.toString)
+    }
+    assertEquals((McpConnectorRules.format.reads(unreadable.head).get.json \ "tool_rules" \ "*" \ 0).as[JsObject], Json.obj("path" -> "$.a"))
+    // without a rule, and with a rule without conditions, as before
+    Seq(Json.obj(), Json.obj("tool_rules" -> Json.obj()), Json.obj("tool_rules" -> play.api.libs.json.JsNull)).foreach { json =>
+      assertEquals(rules(json).allows("get_a", ctx), true)
+      assertEquals(rules(json).refuses("get_a", ctx), false)
+    }
+    val empty = rules(Json.obj("tool_rules" -> Json.obj("get_a" -> Json.arr())))
+    assertEquals((empty.allows("get_a", ctx), empty.refuses("get_a", ctx)), (true, true))
+  }
+
+  test("the restrictions that can not be read are named") {
+    val condition = Json.obj("path" -> "$.a", "value" -> "b")
+    val fine = Json.obj(
+      "include_functions" -> Json.arr("get_.*", "*"), "exclude_prompts" -> "drop",
+      "tool_scopes" -> Json.obj("a" -> Json.arr("x"), "b" -> "x,y"), "tool_rate_limits" -> Json.obj("a" -> 10, "b" -> "20"),
+      "allow_rules" -> Json.obj("tool_rules" -> Json.obj("*" -> Json.arr(condition))), "disallow_rules" -> Json.obj(),
+    )
+    assertEquals(McpRestrictions.unreadable(fine), Seq.empty[String])
+    assertEquals(McpRestrictions.unreadable(McpProxyEndpointConfig.default.json), Seq.empty[String])
+    assertEquals(McpRestrictions.unreadable(read(fine).json), Seq.empty[String])
+    val wrong = Json.obj(
+      "include_functions" -> Json.arr("get_.*", "[", 12), "exclude_prompts" -> 3,
+      "tool_scopes" -> Json.obj("a" -> Json.arr("x"), "b" -> 1), "tool_rate_limits" -> Json.obj("a" -> "often"),
+      "allow_rules" -> Json.obj("tool_rules" -> Json.obj("*" -> Json.arr(condition, Json.obj("path" -> "$.a"))), "tools_rules" -> Json.obj()), "disallow_rules" -> Json.arr(condition),
+    )
+    val fields = Seq("include_functions[1]", "include_functions[2]", "exclude_prompts[0]", "tool_scopes.b", "tool_rate_limits.a", "allow_rules.tool_rules.*[1]", "allow_rules.tools_rules", "disallow_rules")
+    assertEquals(McpRestrictions.unreadable(wrong).toSet, fields.toSet)
+    McpRestrictions.validateJson(wrong) match {
+      case Left(error) => fields.foreach(f => assert(error.contains(s"'$f'"), error))
+      case Right(_)    => fail("not refused")
+    }
+    // still named once read and written
+    assert(McpRestrictions.unreadable(read(wrong).json).toSet.contains("tool_scopes.b"))
+  }
+
+  test("an audience names a server by its url, or by the one of a parent path") {
+    val url = "https://mcp.example.com/flights/mcp"
+    Seq(
+      url, s"$url/", "https://mcp.example.com/flights", "https://mcp.example.com", "https://mcp.example.com/", "https://MCP.example.com:443/flights", "HTTPS://mcp.example.com",
+    ).foreach(aud => assert(McpOAuthFilterUtils.audienceNames(aud, url), aud))
+    Seq(
+      "https://mcp.example.co", "https://", "https", "", "https://mcp.example.com/fli", "https://mcp.example.com/flights/mcp/other", "https://mcp.example.com.other.org",
+      "http://mcp.example.com/flights", "https://mcp.example.com:8443/flights", "https://example.com", "https://user@mcp.example.com/", "https://mcp.example.com/flights?a=b",
+      "mcp.example.com", "//mcp.example.com/flights", "/flights", "account",
+    ).foreach(aud => assert(!McpOAuthFilterUtils.audienceNames(aud, url), aud))
+    assert(McpOAuthFilterUtils.audienceNames("http://mcp.oto.tools:9999", "http://mcp.oto.tools:9999/mcp"))
+    assert(!McpOAuthFilterUtils.audienceNames("http://mcp.oto.tools", "http://mcp.oto.tools:9999/mcp"))
+  }
+
+  test("the metrics of a method are the ones of a method the servers know") {
+    import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.McpAuditHelper.metricNameOf
+    assertEquals(metricNameOf("tools/call"), "tools.call")
+    assertEquals(metricNameOf("resources/templates/list"), "resources.templates.list")
+    assertEquals(metricNameOf("notifications/initialized"), "notifications.initialized")
+    assertEquals((1 to 50).map(i => metricNameOf(s"tools/call$i")).toSet, Set("other"))
+    assertEquals(Seq("", "--", "notifications/anything", "TOOLS/CALL").map(metricNameOf).toSet, Set("other"))
   }
 
   test("an url written for every host a server answers on, and only when it says so") {

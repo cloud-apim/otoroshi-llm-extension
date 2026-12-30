@@ -33,9 +33,11 @@ The [exposition plugins](/docs/mcp/mcp-plugins) accept a `server_ref`. When set,
 - `Option` fields → an inline `Some` value wins;
 - array fields → a non-empty inline array wins;
 - the enable-flags (`enforce_oauth`, `emit_audit_events`, `expose_as_meta`, …) are **OR'd**;
-- `allow_rules`/`disallow_rules`, managed `resources`/`prompts`, `overlays`, and `zero_trust` are **merged additively**.
+- `allow_rules`/`disallow_rules`, managed `resources`/`prompts`, `overlays`, and `zero_trust` are **merged additively**: an item has to pass the rules of both sides.
 
 This lets you keep a broad definition on the virtual server and tighten it per route, or vice-versa.
+
+A plugin whose `server_ref` names a virtual server that is **disabled**, or that does not exist, serves nothing: it answers `404`, even with functions or connectors of its own. The configuration of a plugin is only used alone when it has no `server_ref`.
 
 ```js
 {
@@ -47,7 +49,9 @@ This lets you keep a broad definition on the virtual server and tighten it per r
 
 ## Filtering
 
-You can filter which tools, resources, resource templates, and prompts are exposed to clients. These filters are applied on top of any filters already configured on the MCP connectors themselves — so you can have broad access on a connector and restrict it further here, or vice-versa.
+You can filter which tools, resources, resource templates, and prompts are exposed to clients. These filters are applied on top of any filters already configured on the MCP connectors themselves: an item has to pass the ones of its connector **and** the ones of the server, so you can have broad access on a connector and restrict it further here. A server never shows what one of its connectors leaves out.
+
+They apply the same way to what the server serves itself: its tool functions (`refs`), its resources and its prompts. An item that is filtered out is not listed, and calling, reading or getting it answers as for an unknown one.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
@@ -79,7 +83,13 @@ You can filter which tools, resources, resource templates, and prompts are expos
 }
 ```
 
-`allow_rules`/`disallow_rules` use the same JsonPath shape as on connectors — keyed by category (`tool_rules`, `prompt_rules`, `resource_rules`, `resource_templates_rules`), then by item name → an array of `{ path, value }` validators. See [MCP Connectors — Advanced rules](/docs/mcp/mcp-connectors#advanced-rules) for the full format.
+`allow_rules`/`disallow_rules` use the same JsonPath shape as on connectors — keyed by category (`tool_rules`, `prompt_rules`, `resource_rules`, `resource_templates_rules`), then by item name → an array of `{ path, value }` validators. See [MCP Connectors — Advanced rules](/docs/mcp/mcp-connectors#advanced-rules) for the full format. The rules of a connector, of the server and of the plugin that references it are evaluated apart, and each of them has to let the item through.
+
+A pattern is a regular expression the whole name has to match, and `*` alone is every name. The filters and the rules look at the names the items have on their own server, before the prefix, the new names or the overlays you give them.
+
+:::info Entries that can not be read
+The lists of names, the rules, `tool_scopes` and `tool_rate_limits` are read entry by entry. An MCP virtual server or a connector with an entry that can not be read (a scope that is neither a list nor a text, a condition without `path` or `value`, a pattern that is not a regular expression…) is refused when it is saved, with the name of the field. When such an entry is already stored, or comes from the options of a plugin, it closes what it was written for and the logs say so.
+:::
 
 ## OAuth 2.0 security
 
@@ -90,7 +100,8 @@ The [OAuth tutorial](/docs/mcp/mcp-tutorial-oauth) walks through a full setup; t
 | `enforce_oauth` | boolean | `false` | Require a valid OAuth 2.0 Bearer token on every MCP request. A missing/invalid token returns `401` with a `WWW-Authenticate: Bearer ... resource_metadata="..."` header ([RFC 9728](https://datatracker.ietf.org/doc/html/rfc9728) discovery). |
 | `auth_module_ref` | string | — | The OAuth2/OIDC auth module used to validate tokens. |
 | `auth_prm_url` | string | — | Override the `resource_metadata` URL advertised in the `401` (default: `<proto>://<host>/.well-known/oauth-protected-resource`). |
-| `validate_audience` | boolean | `false` | **Audience binding ([RFC 8707](https://datatracker.ietf.org/doc/html/rfc8707))**: require the token `aud` claim to match this MCP server's URL. Prevents token-passthrough / confused-deputy. The `aud` claim may be a single string **or** an array. With `opaque_token`, the audience is the `aud` of the introspection answer: `use_introspection` is then required (see below). |
+| `validate_audience` | boolean | `false` | **Audience binding ([RFC 8707](https://datatracker.ietf.org/doc/html/rfc8707))**: require the token `aud` claim to be the URL of this MCP server, or the one of a parent path: same scheme, same host, same port (`443` and `80` by default), and a path that is the one of the request or a parent of it. Prevents token-passthrough / confused-deputy. The `aud` claim may be a single string **or** an array. With `opaque_token`, the audience is the `aud` of the introspection answer: `use_introspection` is then required (see below). |
+| `allowed_audiences` | array of strings | `[]` | The other audiences accepted by `validate_audience`, compared exactly: for the identity providers that name a resource instead of using its URL. When a token is refused, the logs give the audience it was made for. |
 | `opaque_token` | boolean | `false` | Accept **opaque (non-JWT) access tokens**, validated remotely (userinfo endpoint by default) instead of local JWT signature verification. |
 | `use_introspection` | boolean | `false` | For opaque tokens, validate via the auth module's **[RFC 7662](https://datatracker.ietf.org/doc/html/rfc7662) introspection endpoint** instead of userinfo. |
 
@@ -102,13 +113,36 @@ An opaque token carries nothing the gateway can read, and a userinfo endpoint do
 The [**Protected MCP Streamable HTTP preset**](/docs/mcp/mcp-plugins#protected-mcp-streamable-http-preset) wires a protected MCP endpoint **and** the RFC 9728 discovery document from a single virtual server reference.
 :::
 
+### Servers open to callers that did not sign in
+
+A server with `enforce_oauth` can leave some of what it serves open to everyone. A call without a token is then let through and only gets what is listed here; a token is checked as usual when there is one.
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `public_tools` | array of strings | The tools (names or patterns) anyone can list and call. |
+| `public_resources` | array of strings | The resources and the resource templates (names, URIs, or patterns on them) anyone can list and read. |
+| `public_prompts` | array of strings | The prompts (names or patterns) anyone can list and get. |
+
+Without `public_resources` and `public_prompts`, a caller that did not sign in sees no resource and no prompt, whatever `public_tools` says. The only exception is the MCP apps of the server that are bound to a public tool: their `ui://` resource stays readable, as the client needs it to show the tool. The `ui://` resources that come from a connector have to be named in `public_resources`.
+
+```js
+{
+  "enforce_oauth": true,
+  "auth_module_ref": "auth_mod_xxxxx",
+  "mcp_refs": ["mcp-connector_xxxxx"],
+  "public_tools": ["search_docs"],
+  "public_resources": ["docs://public/.*"],
+  "public_prompts": ["getting_started"]
+}
+```
+
 ## Scope-based tool authorization
 
 Beyond all-or-nothing OAuth, you can require specific OAuth **scopes per tool** with `tool_scopes`. The caller's granted scopes are read from the token (`scope` space-delimited claim and/or `scp` array — or the introspection response for opaque tokens), and a tool is allowed only when the caller has **all** the scopes it requires. Tools with no entry are open. The check filters `tools/list` (hidden) and denies `tools/call`.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `tool_scopes` | object | Map of `tool name` (or `"*"` as a default for every tool) → array of required scopes. |
+| `tool_scopes` | object | Map of `tool name` (or `"*"` as a default for every tool) → array of required scopes, or a text with the scopes separated by commas. |
 
 ```js
 {

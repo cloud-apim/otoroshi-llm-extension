@@ -147,6 +147,7 @@ object McpVirtualServer {
         writeValidator = (entity, body, _, _, _, _, _) => {
           (for {
             _ <- if (entity.config.audienceUnreadable) Left(McpProxyEndpointConfig.UnreadableAudience) else Right(())
+            _ <- McpRestrictions.validateJson(body.select("config").asOpt[JsValue].getOrElse(Json.obj()))
             _ <- McpZeroTrustConfig.validateJson(body.select("config").select("zero_trust").asOpt[JsValue].getOrElse(Json.obj()))
           } yield entity) match {
             // the admin api answers with this status instead of a 500
