@@ -199,9 +199,14 @@ const workflowNodes = [
             "label": "Max turns",
             "type": "number",
             "help": "Maximum number of LLM iterations the agent loop will perform (default: 10)"
+          },
+          "max_started_agents": {
+            "label": "Max started agents",
+            "type": "number",
+            "help": "Maximum number of agents the spawn_agent and delegate tools can start during a run (default: 20)"
           }
         },
-        "flow": ["max_turns"]
+        "flow": ["max_turns", "max_started_agents"]
       },
       "tools": {
         "type": "select",
@@ -264,7 +269,7 @@ const workflowNodes = [
             "label": "Enable all built-in tools",
             "type": "box-bool",
             "props": {
-              "description": "Shortcut to enable every category of built-in tools at once"
+              "description": "Shortcut to enable every category of built-in tools at once, but the shell"
             }
           },
           "workspace": {
@@ -278,7 +283,7 @@ const workflowNodes = [
             "label": "Shell tool",
             "type": "box-bool",
             "props": {
-              "description": "Enables run_command (requires allowed_paths)"
+              "description": "Enables run_command (requires allowed_paths). The commands have the rights of the user running otoroshi"
             }
           },
           "tasks": {
@@ -352,12 +357,19 @@ const workflowNodes = [
             "type": "array",
             "array": true,
             "format": null,
-            "help": "Filesystem paths the workspace/shell tools are allowed to operate on"
+            "help": "Filesystem paths the workspace tools are kept in, and the commands are started in"
           },
           "command_timeout": {
             "label": "Command timeout (ms)",
             "type": "number",
-            "help": "Timeout for run_command in milliseconds (default: 30000)"
+            "help": "Longest time a command can take, in milliseconds (default: 30000)"
+          },
+          "command_env": {
+            "label": "Command environment",
+            "type": "array",
+            "array": true,
+            "format": null,
+            "help": "Names of the environment variables of otoroshi the commands get, in addition to PATH and HOME"
           },
           "include": {
             "label": "Force-include tools",
@@ -457,6 +469,7 @@ const workflowNodes = [
           "persistent_kv_namespace",
           "allowed_paths",
           "command_timeout",
+          "command_env",
           "include",
           "exclude",
           "sub_agents"
@@ -553,6 +566,13 @@ const workflowNodes = [
               }]
             }
           },
+          "enabled": {
+            "type": "boolean",
+            "label": "Enabled",
+            "props": {
+              "defaultValue": true
+            }
+          },
           "before": {
             "type": "boolean",
             "label": "Before",
@@ -571,7 +591,10 @@ const workflowNodes = [
             }
           }
         },
-        "flow": ["id", "before", "after", "config"]
+        "flow": ["enabled", "id", "before", "after", "config"],
+        "props": {
+          "template": { "enabled": true, "id": "", "before": true, "after": true, "config": {} }
+        }
       }
     },
     flow: [

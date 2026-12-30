@@ -3,7 +3,7 @@ package com.cloud.apim.otoroshi.extensions.aigateway.agents
 import java.io.File
 import java.nio.file.{Files, StandardOpenOption}
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import com.cloud.apim.otoroshi.extensions.aigateway.KreuzbergHelper
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.{LettuceRedisClientManager, PgPoolManager}
 import otoroshi.env.Env
@@ -14,7 +14,7 @@ import play.api.libs.json.*
 
 import scala.jdk.CollectionConverters.*
 import scala.collection.concurrent.TrieMap
-import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.{ExecutionContext, Future, Promise, blocking}
 import scala.util.Try
 import play.api.libs.ws.WSBodyWritables.given
 
@@ -66,11 +66,70 @@ object BuiltInToolsFactory {
     } else {
       new File(allowedPaths.head, requestedPath).getCanonicalFile
     }
-    val canonicalPath = resolved.getCanonicalPath
-    if (allowedPaths.exists(root => canonicalPath.startsWith(new File(root).getCanonicalPath))) {
+    if (isAllowed(allowedPaths, resolved)) {
       Right(resolved)
     } else {
       Left(s"Access denied: path '${requestedPath}' is outside allowed directories")
+    }
+  }
+
+  // whether a file is one of the allowed paths or is held by one of them, once its links are followed
+  private def isAllowed(allowedPaths: Seq[String], file: File): Boolean = {
+    val path = file.getCanonicalFile.toPath
+    allowedPaths.exists(root => path.startsWith(new File(root).getCanonicalFile.toPath))
+  }
+
+  // the environment variables every command gets, with the ones of `command_env`
+  private val commandEnvironment = Seq("PATH", "HOME")
+
+  // Runs a command with `sh`. After `timeoutMs` it is stopped, with what it started. What it left running in the
+  // background keeps its output open: it is waited for until `timeoutMs` as well, then the answer is what was written
+  private def runCommand(command: String, workDir: File, timeoutMs: Long, envNames: Seq[String]): JsObject = {
+    val pb = new ProcessBuilder("/bin/sh", "-c", command)
+    pb.directory(workDir)
+    pb.redirectErrorStream(true)
+    pb.environment().clear()
+    (commandEnvironment ++ envNames).foreach(name => Option(System.getenv(name)).foreach(value => pb.environment().put(name, value)))
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    val process = pb.start()
+    val output = new java.io.ByteArrayOutputStream()
+    val answered = new AtomicBoolean(false)
+    val reader = new Thread(() => {
+      Try {
+        val buffer = new Array[Byte](8192)
+        Iterator.continually(process.getInputStream.read(buffer)).takeWhile(_ >= 0).foreach { read =>
+          if (!answered.get()) output.write(buffer, 0, read)
+        }
+      }
+      ()
+    }, "agent-command-output")
+    reader.setDaemon(true)
+    reader.start()
+    val completed = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+    if (!completed) {
+      val started = process.descendants().iterator().asScala.toList
+      process.destroyForcibly()
+      started.foreach(_.destroyForcibly())
+    }
+    reader.join(if (completed) Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())) else 1000L)
+    answered.set(true)
+    val out = truncate(output.toString("UTF-8"), 40000)
+    if (completed) {
+      val exitCode = process.exitValue()
+      Json.obj("ok" -> (exitCode == 0), "exitCode" -> exitCode, "command" -> command, "output" -> out)
+    } else {
+      Json.obj("ok" -> false, "error" -> "Command timed out", "command" -> command, "output" -> out)
+    }
+  }
+
+  // one more agent in the run of the one that starts it: what the tool that starts it answers
+  private def startAgent(startedAgents: AtomicInteger, rcfg: AgentRunConfig)(run: => Future[Either[JsValue, AgentOutput]])(answer: AgentOutput => JsObject)(using ec: ExecutionContext): Future[String] = {
+    StartedAgents.refusal(startedAgents, rcfg) match {
+      case Some(err) => Future.successful(Json.obj("ok" -> false, "error" -> err).stringify)
+      case None => run.map {
+        case Left(err) => Json.obj("ok" -> false, "error" -> err).stringify
+        case Right(output) => answer(output).stringify
+      }
     }
   }
 
@@ -81,7 +140,8 @@ object BuiltInToolsFactory {
     rcfg: AgentRunConfig,
     env: Env,
     wfr: Option[WorkflowRun],
-    attrs: TypedMap = TypedMap.empty
+    attrs: TypedMap = TypedMap.empty,
+    startedAgents: AtomicInteger = new AtomicInteger(0)
   ): Seq[InlineFunction] = {
     val tools = Seq.newBuilder[InlineFunction]
     val allowedPaths = config.allowedPaths
@@ -259,7 +319,7 @@ object BuiltInToolsFactory {
                 val results = Seq.newBuilder[JsObject]
                 var count = 0
                 Files.walk(dir.toPath).iterator().asScala
-                  .filter(p => p.toFile.isFile && count < maxResults)
+                  .filter(p => count < maxResults && p.toFile.isFile && isAllowed(allowedPaths, p.toFile))
                   .foreach { p =>
                     try {
                       val lines = new String(Files.readAllBytes(p), "UTF-8").split("\n")
@@ -297,7 +357,7 @@ object BuiltInToolsFactory {
           parameters = Json.obj(
             "command" -> Json.obj("type" -> "string", "description" -> "The shell command to execute"),
             "cwd" -> Json.obj("type" -> "string", "description" -> "Working directory (default: first allowed path)"),
-            "timeoutMs" -> Json.obj("type" -> "integer", "description" -> s"Timeout in ms (default: ${config.commandTimeout})")
+            "timeoutMs" -> Json.obj("type" -> "integer", "description" -> s"Timeout in ms (default and maximum: ${config.commandTimeout})")
           ),
           required = Seq("command")
         ),
@@ -306,32 +366,12 @@ object BuiltInToolsFactory {
           val json = Try(Json.parse(args)).getOrElse(Json.obj())
           val command = json.select("command").asOptString.getOrElse("")
           val cwd = json.select("cwd").asOptString.getOrElse(allowedPaths.head)
-          val timeoutMs = json.select("timeoutMs").asOpt[Int].getOrElse(config.commandTimeout)
+          val timeoutMs = json.select("timeoutMs").asOpt[Int].filter(_ > 0).map(Math.min(_, config.commandTimeout)).getOrElse(config.commandTimeout)
           resolveSafePath(allowedPaths, cwd) match {
             case Left(err) => Future.successful(Json.obj("error" -> err).stringify)
             case Right(workDir) =>
-              try {
-                val pb = new ProcessBuilder("/bin/sh", "-c", command)
-                pb.directory(workDir)
-                pb.redirectErrorStream(true)
-                val process = pb.start()
-                val outputFuture = Future {
-                  scala.io.Source.fromInputStream(process.getInputStream)(using "UTF-8").mkString
-                }
-                val completed = process.waitFor(timeoutMs.toLong, TimeUnit.MILLISECONDS)
-                if (!completed) {
-                  process.destroyForcibly()
-                  outputFuture.map { out =>
-                    Json.obj("ok" -> false, "error" -> "Command timed out", "command" -> command, "output" -> truncate(out, 40000)).stringify
-                  }
-                } else {
-                  val exitCode = process.exitValue()
-                  outputFuture.map { out =>
-                    Json.obj("ok" -> (exitCode == 0), "exitCode" -> exitCode, "command" -> command, "output" -> truncate(out, 40000)).stringify
-                  }
-                }
-              } catch {
-                case e: Exception => Future.successful(Json.obj("error" -> e.getMessage).stringify)
+              Future(blocking(runCommand(command, workDir, timeoutMs.toLong, config.commandEnv).stringify)).recover {
+                case e: Exception => Json.obj("error" -> e.getMessage).stringify
               }
           }
         }
@@ -591,21 +631,15 @@ object BuiltInToolsFactory {
           targetHandoff match {
             case None => Future.successful(Json.obj("error" -> "No matching agent found").stringify)
             case Some(handoff) =>
-              handoff.on_handoff.foreach(_.apply(AgentInput.from(objective)))
-              new AgentRunner(innerEnv).run(
-                handoff.agent,
-                AgentInput.from(objective),
-                rcfg.copy(
-                  provider = agent.provider.orElse(rcfg.provider),
-                  model = agent.model.orElse(rcfg.model),
-                  modelOptions = agent.modelOptions.orElse(rcfg.modelOptions),
-                ),
-                TypedMap.empty,
-                wfr
-              ).map {
-                case Left(err) => Json.obj("ok" -> false, "error" -> err).stringify
-                case Right(output) => Json.obj("ok" -> true, "result" -> output.wholeTextContent).stringify
-              }
+              val subRcfg = rcfg.copy(
+                provider = agent.provider.orElse(rcfg.provider),
+                model = agent.model.orElse(rcfg.model),
+                modelOptions = agent.modelOptions.orElse(rcfg.modelOptions),
+              )
+              startAgent(startedAgents, subRcfg) {
+                handoff.on_handoff.foreach(_.apply(AgentInput.from(objective)))
+                new AgentRunner(innerEnv).runStarted(handoff.agent, AgentInput.from(objective), subRcfg, attrs, wfr, startedAgents)
+              } { output => Json.obj("ok" -> true, "result" -> output.wholeTextContent) }
           }
         }
       )
@@ -759,7 +793,7 @@ object BuiltInToolsFactory {
           val profile = profileName.flatMap(name => profiles.find(_.name.toLowerCase == name.toLowerCase))
 
           // Build sub-agent config from profile (if any) + LLM-provided instructions
-          val subAgentBuiltInTools = profile.flatMap(_.builtInTools).getOrElse(config.withoutSubAgents)
+          val subAgentBuiltInTools = profile.flatMap(_.builtInTools).getOrElse(config).withoutSubAgents
           val subAgent = AgentConfig(
             name = profile.map(_.name).getOrElse("sub_agent"),
             description = profile.map(_.description).getOrElse(""),
@@ -776,23 +810,16 @@ object BuiltInToolsFactory {
             model = subAgent.model.orElse(rcfg.model),
             modelOptions = subAgent.modelOptions.orElse(rcfg.modelOptions),
           )
-          new AgentRunner(innerEnv).run(
-            subAgent,
-            AgentInput.from(objective),
-            subRcfg,
-            TypedMap.empty,
-            wfr
-          ).map {
-            case Left(err) => Json.obj("ok" -> false, "error" -> err).stringify
-            case Right(output) => Json.obj("ok" -> true, "agent" -> subAgent.name, "result" -> output.wholeTextContent).stringify
-          }
+          startAgent(startedAgents, subRcfg) {
+            new AgentRunner(innerEnv).runStarted(subAgent, AgentInput.from(objective), subRcfg, attrs, wfr, startedAgents)
+          } { output => Json.obj("ok" -> true, "agent" -> subAgent.name, "result" -> output.wholeTextContent) }
         }
       )
     }
 
     // ======== Persistent KV tools ========
 
-    if (config.isEnabled("persistent_kv_set")) {
+    if (config.isEnabled("persistent_kv_set") && config.persistentKvUri.isDefined) {
       val kvUri = config.persistentKvUri.get
       val rawNamespace = config.persistentKvNamespace.getOrElse(s"agent-kv:${agent.name}:default")
       val namespace = if (rawNamespace.contains("${")) rawNamespace.evaluateEl(attrs)(using env) else rawNamespace
