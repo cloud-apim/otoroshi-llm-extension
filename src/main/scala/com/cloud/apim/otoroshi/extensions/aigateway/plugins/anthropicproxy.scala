@@ -4,7 +4,7 @@ import org.apache.pekko.stream.Materializer
 import org.apache.pekko.stream.scaladsl.Source
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
-import com.cloud.apim.otoroshi.extensions.aigateway.plugins.{AiPluginRefsConfig, AiPluginsKeys}
+import com.cloud.apim.otoroshi.extensions.aigateway.plugins.{AiPluginRefsConfig, AiPluginsKeys, PromptValidatorConfig}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.AzureOpenAiApi
 import com.cloud.apim.otoroshi.extensions.aigateway.{ChatClient, ChatPrompt, ChatResponseChunk, ChatResponseMetadataUsage, FinishReasons, InputChatMessage, Reasoning, ReasoningAccumulator}
 import otoroshi.env.Env
@@ -126,22 +126,6 @@ class AnthropicStreamWriter {
 }
 
 object AnthropicCompatProxy {
-
-  def validate(messages: Seq[JsObject], ctx: NgbBackendCallContext): Boolean = {
-    ctx.attrs.get(AiPluginsKeys.PromptValidatorsKey) match {
-      case None => true
-      case Some(seq) => {
-        val contents = messages.flatMap { msg =>
-          msg.select("content").asOpt[String].orElse(
-            msg.select("content").asOpt[Seq[JsObject]].map { blocks =>
-              blocks.flatMap(_.select("text").asOpt[String]).mkString(" ")
-            }
-          )
-        }
-        contents.forall(content => seq.forall(_.validate(content)))
-      }
-    }
-  }
 
   private def anthropicMessageStart(model: String, messageId: String): ByteString = {
     val json = Json.obj(
@@ -354,7 +338,7 @@ object AnthropicCompatProxy {
           }
         }
 
-        if (validate(requestMessages, ctx)) {
+        if (PromptValidatorConfig.accepts(requestMessages, ctx.attrs)) {
           val (preContextMessages, postContextMessages) = ctx.attrs.get(AiPluginsKeys.PromptContextKey).getOrElse((Seq.empty, Seq.empty))
           val messages = (preContextMessages ++ requestMessages ++ postContextMessages).map { obj =>
             InputChatMessage.fromJson(obj)

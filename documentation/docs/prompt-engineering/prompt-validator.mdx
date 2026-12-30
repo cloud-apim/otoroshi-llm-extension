@@ -11,14 +11,18 @@ The prompt validator plugin validates the content of consumer messages against r
 ## How it works
 
 1. The plugin stores its allow/deny patterns in the request attributes
-2. The LLM proxy reads these patterns and validates every message content against them
+2. The LLM proxy (or the agent proxy) reads these patterns and validates every message content against them
 3. If validation fails, the request is rejected
 
 ### Validation logic
 
-- **Allow patterns**: if any are defined, at least one must match the message content
-- **Deny patterns**: if any match the message content, the message is denied
+- **Allow patterns**: if any are defined, at least one must match the **whole** message content
+- **Deny patterns**: if any is found **anywhere** in the message content, the message is denied
 - A message passes validation only when it is **not denied** AND **allowed**
+
+In both lists `.` is any character, new lines included. A deny pattern needs no `.*` around it. To deny a message that is exactly something, write the pattern with `^` and `$`: `^ping$`. A deny pattern that accepts an empty text (`\s*`) is compared with the whole message too.
+
+The text parts of a content sent as a list of parts are read together.
 
 ## Plugin configuration
 
@@ -37,8 +41,8 @@ Add the **Cloud APIM - LLM Proxy - prompt validator** plugin to your route, **be
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `allow` | array | `[]` | Regex patterns — if non-empty, at least one must match for the message to pass |
-| `deny` | array | `[]` | Regex patterns — if any matches, the message is denied |
+| `allow` | array | `[]` | Regex patterns — if non-empty, at least one must match the whole message for it to pass |
+| `deny` | array | `[]` | Regex patterns — if any is found in the message, it is denied |
 
 ## Stacking validators
 

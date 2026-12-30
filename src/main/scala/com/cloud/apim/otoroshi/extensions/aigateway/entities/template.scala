@@ -1,6 +1,6 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.entities
 
-import otoroshi.api.{GenericResourceAccessApiWithState, Resource, ResourceVersion}
+import otoroshi.api.{GenericResourceAccessApiWithStateAndWriteValidation, Resource, ResourceVersion}
 import otoroshi.env.Env
 import otoroshi.models.*
 import otoroshi.next.extensions.AdminExtensionId
@@ -8,6 +8,7 @@ import otoroshi.security.IdGenerator
 import otoroshi.storage.*
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.{AiGatewayExtensionDatastores, AiGatewayExtensionState}
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.AiLlmProxy
 import play.api.libs.json.*
 
 import scala.util.{Failure, Success, Try}
@@ -61,7 +62,7 @@ object PromptTemplate {
       "prompt-template",
       "ai-gateway.extensions.cloud-apim.com",
       ResourceVersion("v1", true, false, true),
-      GenericResourceAccessApiWithState[PromptTemplate](
+      GenericResourceAccessApiWithStateAndWriteValidation[PromptTemplate](
         format = PromptTemplate.format,
         clazz = classOf[PromptTemplate],
         keyf = id => datastores.promptTemplatesDatastore.key(id),
@@ -86,7 +87,12 @@ object PromptTemplate {
         canBulk = true,
         stateAll = () => states.allTemplates(),
         stateOne = id => states.template(id),
-        stateUpdate = values => states.updateTemplates(values)
+        stateUpdate = values => states.updateTemplates(values),
+        writeValidator = (entity, _, _, _, _, _, _) => AiLlmProxy.parseTemplate(entity.template) match {
+          // the admin api answers with this status instead of a 500
+          case Failure(e) => Json.obj("error" -> s"the template is not a json array of messages: ${e.getMessage}", "http_status_code" -> 400).leftf
+          case Success(_) => entity.rightf
+        },
       )
     )
   }

@@ -12,10 +12,14 @@ It can be applied **before** sending the prompt to the LLM and **after** to vali
 
 The guardrail evaluates the message content against two sets of regex patterns:
 
-- **Allow list**: If provided, at least one pattern must match for the message to pass
-- **Deny list**: If provided, no pattern must match for the message to pass
+- **Allow list**: If provided, at least one pattern must match the **whole** message for it to pass
+- **Deny list**: If provided, no pattern must be found **anywhere** in the message for it to pass
 
 Both lists can be used together. A message passes only if it is not denied **and** is allowed.
+
+In both lists `.` is any character, new lines included. A `deny` pattern needs no `.*` around it. To deny a message that is exactly something, write the pattern with `^` and `$`: `^ping$`. A `deny` pattern that accepts an empty text (`\s*`) is compared with the whole message too.
+
+The text parts of a message sent as a list of parts are read together.
 
 ### Configuration
 
@@ -45,7 +49,7 @@ Both lists can be used together. A message passes only if it is not denied **and
 | Parameter | Type | Required | Default | Description |
 |-----------|------|:--------:|---------|-------------|
 | `allow` | array of strings | No | `[]` | Regex patterns that the message must match (at least one). If empty, all messages are allowed by default. |
-| `deny` | array of strings | No | `[]` | Regex patterns that the message must **not** match. If any pattern matches, the message is blocked. |
+| `deny` | array of strings | No | `[]` | Regex patterns that must **not** be found in the message. If any pattern is found, the message is blocked. |
 
 ### Guardrail examples
 

@@ -3,7 +3,7 @@ package otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins
 import org.apache.pekko.stream.Materializer
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.agents.{AgentConfig, AgentInput, AgentRunConfig}
-import com.cloud.apim.otoroshi.extensions.aigateway.plugins.AiPluginsKeys
+import com.cloud.apim.otoroshi.extensions.aigateway.plugins.{AiPluginsKeys, PromptValidatorConfig}
 import com.cloud.apim.otoroshi.extensions.aigateway.InputChatMessage
 import otoroshi.env.Env
 import otoroshi.next.plugins.api.*
@@ -113,6 +113,10 @@ class AgentProxy extends NgBackendCall {
           "properties" -> Json.obj(),
         )
         AiLlmProxy.applyTemplate(template, context)
+    }
+
+    if (!PromptValidatorConfig.accepts(requestMessages, ctx.attrs)) {
+      return NgProxyEngineError.NgResultProxyEngineError(Results.BadRequest(Json.obj("error" -> "bad_request", "error_description" -> "invalid request"))).leftf
     }
 
     val (preContextMessages, postContextMessages) = ctx.attrs.get(AiPluginsKeys.PromptContextKey).getOrElse((Seq.empty, Seq.empty))

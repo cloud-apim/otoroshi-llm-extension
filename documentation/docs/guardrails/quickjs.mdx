@@ -40,7 +40,11 @@ It can be applied **before** sending the prompt to the LLM and **after** to vali
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|:--------:|---------|-------------|
-| `jsPath` | string | Yes | — | Path or URL to the JavaScript file containing the guardrail logic. Can also be specified as `quickjs_path`. |
+| `jsPath` | string | Yes | — | Where the JavaScript of the guardrail is: an `https://` or `file://` url, or the code itself starting with `'inline module';`. Can also be specified as `quickjs_path`. |
+
+#### When the script can not be read
+
+A script is read again every 2 minutes. When it can not be anymore, the last one that was read is still used for an hour. Without one, the guardrail ends in error and the call is refused, as nothing judged its messages: the logs tell which script and why.
 
 ### JavaScript function signature
 

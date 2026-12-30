@@ -2,9 +2,10 @@ package com.cloud.apim.otoroshi.extensions.aigateway.plugins
 
 import com.cloud.apim.otoroshi.extensions.aigateway.InputChatMessage
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
+import com.cloud.apim.otoroshi.extensions.aigateway.guardrails.TextPatterns
 import otoroshi.env.Env
 import otoroshi.next.plugins.api.NgPluginConfig
-import otoroshi.utils.RegexPool
+import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension
 import play.api.libs.json.*
@@ -138,15 +139,26 @@ object AiPromptRequestConfig {
 
 case class PromptValidatorConfig(allow: Seq[String] = Seq.empty, deny: Seq[String] = Seq.empty) extends NgPluginConfig {
   def json: JsValue = PromptValidatorConfig.format.writes(this)
-  def validate(content: String): Boolean = {
-    val allowed = if (allow.isEmpty) true else allow.exists(al => RegexPool.regex(al).matches(content))
-    val denied = if (deny.isEmpty) false else deny.exists(dn => RegexPool.regex(dn).matches(content))
-    !denied && allowed
-  }
+  /** `texts`: the texts of one message, one for each of its parts */
+  def validate(texts: Seq[String]): Boolean = TextPatterns.accepts(texts, allow, deny)
 }
 
 object PromptValidatorConfig {
   val default = PromptValidatorConfig()
+
+  // a content is a text, or a list of parts among which some are texts
+  private def textsOf(message: JsObject): Seq[String] = message.select("content").asOpt[String] match {
+    case Some(text) => Seq(text)
+    case None => message.select("content").asOpt[Seq[JsObject]].getOrElse(Seq.empty).flatMap(_.select("text").asOpt[String])
+  }
+
+  /** if the messages sent by a caller are accepted by all the prompt validators of the route, whatever plugin serves it */
+  def accepts(messages: Seq[JsObject], attrs: TypedMap): Boolean = {
+    attrs.get(AiPluginsKeys.PromptValidatorsKey).forall { validators =>
+      messages.map(textsOf).forall(texts => validators.forall(_.validate(texts)))
+    }
+  }
+
   val format = new Format[PromptValidatorConfig] {
     override def reads(json: JsValue): JsResult[PromptValidatorConfig] = Try {
       PromptValidatorConfig(

@@ -4,7 +4,7 @@ import org.apache.pekko.stream.Materializer
 import org.apache.pekko.stream.scaladsl.Source
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
-import com.cloud.apim.otoroshi.extensions.aigateway.plugins.{AiPluginRefsConfig, AiPluginsKeys}
+import com.cloud.apim.otoroshi.extensions.aigateway.plugins.{AiPluginRefsConfig, AiPluginsKeys, PromptValidatorConfig}
 import com.cloud.apim.otoroshi.extensions.aigateway.{ChatMessageContent, ChatPrompt, ChatResponse, FinishReasons, InputChatMessage, OpenAiResponsesBodyConverter, Reasoning, ResponsesStreamWriter}
 import otoroshi.env.Env
 import otoroshi.next.plugins.api.*
@@ -248,7 +248,7 @@ class OpenResponseCompatProxy extends NgBackendCall {
         val requestMessages = OpenAiResponsesBodyConverter.inputToMessages(jsonBody)
         val openAiBody = jsonBody.asObject - "input"
 
-        if (validate(requestMessages, ctx)) {
+        if (PromptValidatorConfig.accepts(requestMessages, ctx.attrs)) {
           val (preContextMessages, postContextMessages) = ctx.attrs.get(AiPluginsKeys.PromptContextKey).getOrElse((Seq.empty, Seq.empty))
           val messages = (preContextMessages ++ requestMessages ++ postContextMessages).map { obj =>
             InputChatMessage.fromJson(obj)
@@ -317,22 +317,6 @@ class OpenResponseCompatProxy extends NgBackendCall {
         } else {
           Left(NgProxyEngineError.NgResultProxyEngineError(Results.BadRequest(Json.obj("error" -> "bad_request", "error_description" -> "invalid request")))).vfuture
         }
-      }
-    }
-  }
-
-  def validate(messages: Seq[JsObject], ctx: NgbBackendCallContext): Boolean = {
-    ctx.attrs.get(AiPluginsKeys.PromptValidatorsKey) match {
-      case None => true
-      case Some(seq) => {
-        val contents = messages.flatMap { msg =>
-          msg.select("content").asOpt[String].orElse(
-            msg.select("content").asOpt[Seq[JsObject]].map { blocks =>
-              blocks.flatMap(_.select("text").asOpt[String]).mkString(" ")
-            }
-          )
-        }
-        contents.forall(content => seq.forall(_.validate(content)))
       }
     }
   }

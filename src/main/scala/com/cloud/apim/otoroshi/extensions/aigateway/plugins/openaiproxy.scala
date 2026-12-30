@@ -4,7 +4,7 @@ import org.apache.pekko.stream.Materializer
 import org.apache.pekko.stream.scaladsl.Source
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, ToolsSelection}
-import com.cloud.apim.otoroshi.extensions.aigateway.plugins.{AiPluginRefsConfig, AiPluginsKeys}
+import com.cloud.apim.otoroshi.extensions.aigateway.plugins.{AiPluginRefsConfig, AiPluginsKeys, PromptValidatorConfig}
 import com.cloud.apim.otoroshi.extensions.aigateway.{ChatMessage, ChatPrompt, InputChatMessage, OpenAiResponsesBodyConverter, ResponsesStreamWriter}
 import otoroshi.env.Env
 import otoroshi.next.plugins.api.*
@@ -18,16 +18,6 @@ import play.api.mvc.Results
 import scala.concurrent.{ExecutionContext, Future}
 
 object OpenAiCompatProxy {
-  def validate(messages: Seq[JsObject], ctx: NgbBackendCallContext): Boolean = {
-    ctx.attrs.get(AiPluginsKeys.PromptValidatorsKey) match {
-      case None => true
-      case Some(seq) => {
-        val contents = messages.map(_.select("content").asOpt[String].getOrElse(""))
-        contents.forall(content => seq.forall(_.validate(content)))
-      }
-    }
-  }
-
   def call(_jsonBody: JsValue, config: AiPluginRefsConfig, ctx: NgbBackendCallContext)(using ec: ExecutionContext, env: Env): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
     // the tools this call asks for, when it names them: the body goes on without the field
     val (jsonBody, allowedTools): (JsValue, Option[Seq[String]]) = ToolsSelection.extract(AiPluginRefsConfig.extractProviderFromModelInBody(_jsonBody, config))
@@ -57,7 +47,7 @@ object OpenAiCompatProxy {
           }
         }
 
-        if (validate(requestMessages, ctx)) {
+        if (PromptValidatorConfig.accepts(requestMessages, ctx.attrs)) {
           val (preContextMessages, postContextMessages) = ctx.attrs.get(AiPluginsKeys.PromptContextKey).getOrElse((Seq.empty, Seq.empty))
           val messages = (preContextMessages ++ requestMessages ++ postContextMessages).map { obj =>
             InputChatMessage.fromJson(obj)
@@ -191,7 +181,7 @@ class OpenAiCompletionProxy extends NgBackendCall {
         val suffix = jsonBody.select("suffix").asOpt[JsValue].filterNot(_ == JsNull)
         if (suffix.exists(_.asOpt[String].isEmpty)) {
           Left(NgProxyEngineError.NgResultProxyEngineError(Results.BadRequest(Json.obj("error" -> "bad_request", "error_description" -> "'suffix' must be a text")))).vfuture
-        } else if (validate(requestMessages ++ suffix.filterNot(_.asString.isEmpty).map(s => Json.obj("role" -> "user", "content" -> s)), ctx)) {
+        } else if (PromptValidatorConfig.accepts(requestMessages ++ suffix.filterNot(_.asString.isEmpty).map(s => Json.obj("role" -> "user", "content" -> s)), ctx.attrs)) {
           val messages = requestMessages.map { obj =>
             val role = obj.select("role").asOpt[String].getOrElse("user")
             val content = obj.select("content").asOpt[String].getOrElse("")
@@ -216,16 +206,6 @@ class OpenAiCompletionProxy extends NgBackendCall {
         } else {
           Left(NgProxyEngineError.NgResultProxyEngineError(Results.BadRequest(Json.obj("error" -> "bad_request", "error_description" -> "invalid request")))).vfuture // TODO: rewrite error
         }
-      }
-    }
-  }
-
-  def validate(messages: Seq[JsObject], ctx: NgbBackendCallContext): Boolean = {
-    ctx.attrs.get(AiPluginsKeys.PromptValidatorsKey) match {
-      case None => true
-      case Some(seq) => {
-        val contents = messages.map(_.select("content").asOpt[String].getOrElse(""))
-        contents.forall(content => seq.forall(_.validate(content)))
       }
     }
   }
@@ -269,7 +249,7 @@ object OpenAiResponsesProxy {
         val requestMessages = OpenAiResponsesBodyConverter.inputToMessages(_jsonBody)
         val jsonBody = _jsonBody.asObject - "input"
 
-        if (OpenAiCompatProxy.validate(requestMessages, ctx)) {
+        if (PromptValidatorConfig.accepts(requestMessages, ctx.attrs)) {
           val (preContextMessages, postContextMessages) = ctx.attrs.get(AiPluginsKeys.PromptContextKey).getOrElse((Seq.empty, Seq.empty))
           val messages = (preContextMessages ++ requestMessages ++ postContextMessages).map { obj =>
             InputChatMessage.fromJson(obj)
