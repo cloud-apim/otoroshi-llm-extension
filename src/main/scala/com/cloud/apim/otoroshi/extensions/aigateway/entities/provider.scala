@@ -103,6 +103,9 @@ case class CacheSettings(
   embeddingRef: Option[String] = None,
   // the model of the embedding model entity to use, its default model when empty
   embeddingModel: Option[String] = None,
+  // who shares the answers: the callers this expression has the same value for. When empty, all of them, unless the
+  // answers depend on who asks (see `CacheScope`)
+  caller: Option[String] = None,
 )
 
 case class ContextSettings(default: Option[String] = None, contexts: Seq[String] = Seq.empty) {
@@ -571,6 +574,7 @@ object AiProvider {
         "redis_url"     -> o.cache.redisUrl.map(JsString.apply).getOrElse(JsNull).asValue,
         "embedding_ref" -> o.cache.embeddingRef.map(JsString.apply).getOrElse(JsNull).asValue,
         "embedding_model" -> o.cache.embeddingModel.map(JsString.apply).getOrElse(JsNull).asValue,
+        "caller"        -> o.cache.caller.map(JsString.apply).getOrElse(JsNull).asValue,
       )
     )
     override def reads(json: JsValue): JsResult[AiProvider] = Try {
@@ -601,6 +605,7 @@ object AiProvider {
           redisUrl = (json \ "cache" \ "redis_url").asOpt[String].filter(_.nonEmpty),
           embeddingRef = (json \ "cache" \ "embedding_ref").asOpt[String].filter(_.nonEmpty),
           embeddingModel = (json \ "cache" \ "embedding_model").asOpt[String].map(_.trim).filter(_.nonEmpty),
+          caller = (json \ "cache" \ "caller").asOpt[String].map(_.trim).filter(_.nonEmpty),
         )
       )
     } match {

@@ -1,6 +1,6 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.decorators
 
-import org.apache.pekko.stream.scaladsl.{Sink, Source}
+import org.apache.pekko.stream.scaladsl.Source
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.LettuceRedisClientManager
 import com.cloud.apim.otoroshi.extensions.aigateway.*
@@ -18,7 +18,7 @@ import otoroshi.env.Env
 import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension
-import play.api.libs.json.{JsArray, JsObject, JsValue, Json}
+import play.api.libs.json.{JsValue, Json}
 
 import java.nio.charset.StandardCharsets
 import java.nio.{ByteBuffer, ByteOrder}
@@ -76,47 +76,6 @@ object ChatClientWithSemanticCache {
 }
 
 // ---------------------------------------------------------------------------
-//  What a call asks (shared by both implementations)
-// ---------------------------------------------------------------------------
-
-// `key` is the one of the very same call. A call that is only close, by the `text` of its last user message, gets the
-// answer of another one when everything else is the same: that is their `partition`
-case class SemanticCacheQuery(key: String, partition: String, text: String)
-
-object SemanticCacheQuery {
-
-  // the fields of a body that are read from the messages of the prompt, and those the answer does not depend on
-  private val notParameters = Set("messages", "input", "prompt", "model", "stream", "stream_options", "user", "metadata", "session_id", "safety_identifier", "prompt_cache_key")
-
-  def of(kind: ChatCallKind, prompt: ChatPrompt, model: Option[String], body: JsValue): SemanticCacheQuery = {
-    val question = prompt.messages.lastIndexWhere(_.role.toLowerCase().trim == "user")
-    val conversation = prompt.messages.zipWithIndex.map {
-      // its place, and what it holds besides its text (images, files)
-      case (message, `question`) => json(message.copy(contentParts = message.contentParts.filterNot(isText)))
-      case (message, _) => json(message)
-    }
-    val parameters = body.asOpt[JsObject].getOrElse(Json.obj()).fields.filterNot(f => notParameters.contains(f._1)).sortBy(_._1)
-    // starts with a letter: it is a tag in the queries sent to redis
-    val partition = "p" + Json.obj(
-      "kind" -> kind.name,
-      "model" -> model,
-      "parameters" -> JsObject(parameters),
-      "conversation" -> JsArray(conversation),
-    ).stringify.sha256
-    val text = prompt.messages.lift(question).map(_.wholeTextContent).filterNot(_.isBlank).getOrElse("no content")
-    SemanticCacheQuery(CacheKeys.forQuery(kind, s"$partition|${CacheKeys.forPrompt(kind, prompt)}"), partition, text)
-  }
-
-  private def isText(content: ChatMessageContent): Boolean = content match {
-    case _: ChatMessageContent.TextContent => true
-    case _ => false
-  }
-
-  private def json(message: InputChatMessage): JsObject =
-    message.json(ChatMessageContentFlavor.Common).asObject ++ Json.obj("reasoning" -> JsArray(message.reasoning))
-}
-
-// ---------------------------------------------------------------------------
 //  In-memory implementation (Caffeine + LangChain4j InMemoryEmbeddingStore)
 // ---------------------------------------------------------------------------
 object ChatClientWithSemanticCacheMemory {
@@ -161,7 +120,7 @@ class ChatClientWithSemanticCacheMemory(originalProvider: AiProvider, val chatCl
   }
 
   // the id of the closest question of the same partition
-  private def searchSimilar(query: SemanticCacheQuery, vector: Array[Float]): Option[String] = {
+  private def searchSimilar(query: CacheQuery, vector: Array[Float]): Option[String] = {
     getStore.search(
       EmbeddingSearchRequest.builder()
         .queryEmbedding(new Embedding(vector))
@@ -172,7 +131,7 @@ class ChatClientWithSemanticCacheMemory(originalProvider: AiProvider, val chatCl
     ).matches().asScala.headOption.map(_.embeddingId())
   }
 
-  private def storeEmbedding(query: SemanticCacheQuery, vector: Array[Float]): Unit = {
+  private def storeEmbedding(query: CacheQuery, vector: Array[Float]): Unit = {
     val embeddingStore = getStore
     embeddingStore.add(query.key, new Embedding(vector), TextSegment.from(query.text, Metadata.from("partition", query.partition)))
     ChatClientWithSemanticCacheMemory.cacheEmbeddingCleanup.put(query.key, (ttl, (key) => {
@@ -180,7 +139,7 @@ class ChatClientWithSemanticCacheMemory(originalProvider: AiProvider, val chatCl
     }))
   }
 
-  private def notInCache(kind: ChatCallKind, query: SemanticCacheQuery, vector: Array[Float], originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
+  private def notInCache(kind: ChatCallKind, query: CacheQuery, vector: Array[Float], originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     chatClient.invoke(kind, originalPrompt, attrs, originalBody).map {
       case Left(err) => err.left
       case Right(resp) =>
@@ -192,27 +151,23 @@ class ChatClientWithSemanticCacheMemory(originalProvider: AiProvider, val chatCl
     }
   }
 
-  private def notInCacheStream(kind: ChatCallKind, query: SemanticCacheQuery, vector: Array[Float], originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
+  private def notInCacheStream(kind: ChatCallKind, query: CacheQuery, vector: Array[Float], originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
     val r = chatClient.invokeStream(kind, originalPrompt, attrs, originalBody)
     r.map {
       case Left(err) => err.left
       case Right(resp) =>
-        var chunks = Seq.empty[ChatResponseChunk]
-        resp
-          .alsoTo(Sink.foreach { chunk => chunks = chunks :+ chunk })
-          .alsoTo(Sink.onComplete { _ =>
-            ChatClientWithSemanticCacheMemory.stream_cache.put(query.key, (ttl, chunks, System.currentTimeMillis()))
-            storeEmbedding(query, vector)
-          }).right
+        CachedStream.keeping(resp) { chunks =>
+          ChatClientWithSemanticCacheMemory.stream_cache.put(query.key, (ttl, chunks, System.currentTimeMillis()))
+          storeEmbedding(query, vector)
+        }.right
     }
   }
 
   override def invoke(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
-    // its one token answer is no answer to cache, and a cached answer would not count what is sent now
-    if (TokenCounting.is(attrs)) return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
-    // what was answered for a model is only for the ones who may use it
-    if (!ModelConstraints.takes(originalProvider, chatClient, originalBody, attrs)) return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
-    val query = SemanticCacheQuery.of(kind, originalPrompt, ModelConstraints.requestedModel(chatClient, originalBody), originalBody)
+    val query = CacheQuery.of(kind, originalPrompt, originalProvider, chatClient, originalBody, attrs) match {
+      case None => return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
+      case Some(query) => query
+    }
     val key = query.key
     ChatClientWithSemanticCacheMemory.cache.getIfPresent(key) match {
       case Some((_, response, at)) =>
@@ -235,8 +190,10 @@ class ChatClientWithSemanticCacheMemory(originalProvider: AiProvider, val chatCl
   }
 
   override def invokeStream(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
-    if (!ModelConstraints.takes(originalProvider, chatClient, originalBody, attrs)) return chatClient.invokeStream(kind, originalPrompt, attrs, originalBody)
-    val query = SemanticCacheQuery.of(kind, originalPrompt, ModelConstraints.requestedModel(chatClient, originalBody), originalBody)
+    val query = CacheQuery.of(kind, originalPrompt, originalProvider, chatClient, originalBody, attrs) match {
+      case None => return chatClient.invokeStream(kind, originalPrompt, attrs, originalBody)
+      case Some(query) => query
+    }
     val key = query.key
     ChatClientWithSemanticCacheMemory.stream_cache.getIfPresent(key) match {
       case Some((_, response, _)) => Source(response.toList).rightf
@@ -338,7 +295,7 @@ class ChatClientWithSemanticCacheRedis(originalProvider: AiProvider, val chatCli
 
   // --- embedding store operations ---
 
-  private def storeEmbedding(query: SemanticCacheQuery, vectorBytes: Array[Byte])(using ec: ExecutionContext): Future[Unit] = {
+  private def storeEmbedding(query: CacheQuery, vectorBytes: Array[Byte])(using ec: ExecutionContext): Future[Unit] = {
     val hashKey = s"$embKeyPrefix${query.key}"
     val args = new CommandArgs[String, String](StringCodec.UTF8)
       .addKey(hashKey)
@@ -418,7 +375,7 @@ class ChatClientWithSemanticCacheRedis(originalProvider: AiProvider, val chatCli
   }
 
   // what `get` has for the closest question of the same partition, nothing when redis does not answer
-  private def findSimilar[A](query: SemanticCacheQuery, vector: Array[Float])(get: String => Future[Option[A]])(using ec: ExecutionContext): Future[Option[A]] = {
+  private def findSimilar[A](query: CacheQuery, vector: Array[Float])(get: String => Future[Option[A]])(using ec: ExecutionContext): Future[Option[A]] = {
     ensureIndex(vector.length)
       .flatMap(_ => searchSimilar(query.partition, floatsToBytes(vector)))
       .flatMap {
@@ -430,7 +387,7 @@ class ChatClientWithSemanticCacheRedis(originalProvider: AiProvider, val chatCli
 
   // --- cache miss handlers ---
 
-  private def notInCache(kind: ChatCallKind, query: SemanticCacheQuery, vector: Array[Float], originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
+  private def notInCache(kind: ChatCallKind, query: CacheQuery, vector: Array[Float], originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     chatClient.invoke(kind, originalPrompt, attrs, originalBody).flatMap {
       case Left(err) => err.leftf
       case Right(resp) =>
@@ -446,30 +403,26 @@ class ChatClientWithSemanticCacheRedis(originalProvider: AiProvider, val chatCli
     }
   }
 
-  private def notInCacheStream(kind: ChatCallKind, query: SemanticCacheQuery, vector: Array[Float], originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
+  private def notInCacheStream(kind: ChatCallKind, query: CacheQuery, vector: Array[Float], originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
     val r = chatClient.invokeStream(kind, originalPrompt, attrs, originalBody)
     r.map {
       case Left(err) => err.left
       case Right(resp) =>
-        var chunks = Seq.empty[ChatResponseChunk]
-        resp
-          .alsoTo(Sink.foreach { chunk => chunks = chunks :+ chunk })
-          .alsoTo(Sink.onComplete { _ =>
-            ensureIndex(vector.length).flatMap(_ => storeEmbedding(query, floatsToBytes(vector))).foreach { _ =>
-              redisPutChunks(query.key, chunks)
-            }
-          }).right
+        CachedStream.keeping(resp) { chunks =>
+          ensureIndex(vector.length).flatMap(_ => storeEmbedding(query, floatsToBytes(vector))).foreach { _ =>
+            redisPutChunks(query.key, chunks)
+          }
+        }.right
     }
   }
 
   // --- main logic ---
 
   override def invoke(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
-    // its one token answer is no answer to cache, and a cached answer would not count what is sent now
-    if (TokenCounting.is(attrs)) return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
-    // what was answered for a model is only for the ones who may use it
-    if (!ModelConstraints.takes(originalProvider, chatClient, originalBody, attrs)) return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
-    val query = SemanticCacheQuery.of(kind, originalPrompt, ModelConstraints.requestedModel(chatClient, originalBody), originalBody)
+    val query = CacheQuery.of(kind, originalPrompt, originalProvider, chatClient, originalBody, attrs) match {
+      case None => return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
+      case Some(query) => query
+    }
     val key = query.key
     // 1. exact key lookup
     redisGetResponse(key).flatMap {
@@ -494,8 +447,10 @@ class ChatClientWithSemanticCacheRedis(originalProvider: AiProvider, val chatCli
   }
 
   override def invokeStream(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
-    if (!ModelConstraints.takes(originalProvider, chatClient, originalBody, attrs)) return chatClient.invokeStream(kind, originalPrompt, attrs, originalBody)
-    val query = SemanticCacheQuery.of(kind, originalPrompt, ModelConstraints.requestedModel(chatClient, originalBody), originalBody)
+    val query = CacheQuery.of(kind, originalPrompt, originalProvider, chatClient, originalBody, attrs) match {
+      case None => return chatClient.invokeStream(kind, originalPrompt, attrs, originalBody)
+      case Some(query) => query
+    }
     val key = query.key
     // 1. exact key lookup
     redisGetChunks(key).flatMap {

@@ -1,11 +1,13 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
 import com.cloud.apim.otoroshi.extensions.aigateway.*
-import com.cloud.apim.otoroshi.extensions.aigateway.decorators.ChatClientWithSemanticCache
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, CacheSettings}
+import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{ChatClientDecorators, ChatClientWithSemanticCache, ChatClientWithSimpleCache, GuardrailFilter, GuardrailItem, Guardrails}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, CacheSettings, PersistentMemory}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.{ElasticsearchPersistentMemoryClient, HttpPersistentMemoryClient, LocalPersistentMemoryClient, OpenSearchPersistentMemoryClient}
 import org.apache.pekko.stream.scaladsl.{Sink, Source}
 import otoroshi.env.Env
+import otoroshi.models.{ApiKey, EntityLocation}
+import otoroshi.plugins.Keys
 import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
 import play.api.libs.json.{JsObject, JsValue, Json}
@@ -24,7 +26,7 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
-// What a conversation leaves behind it: the messages of a persistent memory, the answers of a semantic cache.
+// What a conversation leaves behind it: the messages of a persistent memory, the answers of the caches.
 class MemoriesAndCachesSuite extends LlmExtensionOneOtoroshiServerPerSuite {
 
   given env: Env = otoroshi.env
@@ -185,16 +187,16 @@ class MemoriesAndCachesSuite extends LlmExtensionOneOtoroshiServerPerSuite {
 
   private def cached(redisUrl: Option[String]): ChatClient = ChatClientWithSemanticCache.applyIfPossible((provider(redisUrl), new Model(), env))
 
-  private def ask(client: ChatClient, stream: Boolean, body: JsObject, messages: Seq[JsObject]): String = {
+  private def ask(client: ChatClient, stream: Boolean, body: JsObject, messages: Seq[JsObject], attrs: TypedMap = TypedMap.empty): String = {
     val prompt = ChatPrompt(messages.map(InputChatMessage.fromJson))
     val withMessages = body ++ Json.obj("messages" -> messages)
     if (stream) {
-      val answer = client.stream(prompt, TypedMap.empty, withMessages).awaitf(30.seconds).toOption.get
+      val answer = client.stream(prompt, attrs, withMessages).awaitf(30.seconds).toOption.get
         .runWith(Sink.seq).awaitf(30.seconds).flatMap(_.choices).flatMap(_.delta.content).mkString
       Thread.sleep(300) // a stream is written in the cache once it is over
       answer
     } else {
-      client.call(prompt, TypedMap.empty, withMessages).awaitf(30.seconds).toOption.get.headGeneration.message.content
+      client.call(prompt, attrs, withMessages).awaitf(30.seconds).toOption.get.headGeneration.message.content
     }
   }
 
@@ -252,6 +254,136 @@ class MemoriesAndCachesSuite extends LlmExtensionOneOtoroshiServerPerSuite {
         assertNotEquals(ask(c, stream, Json.obj(), about("a dog", "What is this animal ?")), cat)
         assertNotEquals(ask(c, stream, Json.obj(), about("a cat", "How many people live in the city of Paris ?")), cat)
       }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------- what separates two answers
+
+  private val target = AiProvider(id = "provider_caches_target", name = "target", provider = "openai", connection = Json.obj(), options = Json.obj("model" -> "a-model"))
+  private val withTools = target.copy(id = "provider_caches_tools", options = Json.obj("mcp_connectors" -> Json.arr("mcp-connector_caches")))
+  private val nested = target.copy(id = "provider_caches_nested", provider = "loadbalancer", options = Json.obj("refs" -> Json.arr(Json.obj("ref" -> withTools.id))))
+  private val filtered = target.copy(id = "provider_caches_filtered", guardrails = Guardrails(Seq(
+    GuardrailItem(enabled = true, before = true, after = false, guardrailId = "regex", config = Json.obj("deny" -> Json.arr("nothing")), filters = Seq(GuardrailFilter("${apikey.id}", "key-of-jane"))))))
+  private val memory = PersistentMemory(location = EntityLocation.default, id = "persistent-memory_caches", name = "caches", description = "", tags = Seq.empty, metadata = Map.empty, provider = "local", config = Json.obj("options" -> Json.obj("max_messages" -> 100)))
+  private val remembering = target.copy(id = "provider_caches_memory", memory = Some(memory.id))
+
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    client.forLlmEntity("persistent-memories").upsertEntity(memory).awaitf(10.seconds)
+    Seq(target, withTools, nested, filtered, remembering).foreach(p => client.forLlmEntity("providers").upsertEntity(p).awaitf(10.seconds))
+    await(2.seconds)
+  }
+
+  private def apikey(name: String): TypedMap = TypedMap.empty.put(Keys.ApiKeyKey ->
+    ApiKey(clientId = s"key-of-$name", clientSecret = "secret", clientName = name, authorizedEntities = Seq.empty, metadata = Map("team" -> (if (name == "john") "sales" else "tech"))))
+
+  private def refs(ids: String*): JsObject = Json.obj("refs" -> ids.map(id => Json.obj("ref" -> id)))
+
+  for {
+    strategy         <- Seq("simple", "semantic")
+    (where, inRedis) <- Seq(("in memory", false), ("in redis", true))
+    (what, stream)   <- Seq(("a call", false), ("a stream", true))
+  } {
+    def settings = CacheSettings(strategy = strategy, ttl = 1.minute, redisUrl = if (inRedis) Some(redis.url) else None)
+    def newProvider(f: AiProvider => AiProvider = identity): AiProvider = f(target.copy(id = newId("provider"), cache = settings))
+    def question = Seq(msg("user", s"How an llm works ? ${UUID.randomUUID()}"))
+
+    test(s"$what gets the answers of its provider, model, options and parameters ($strategy, $where)") {
+      val model = new Model()
+      def on(p: AiProvider) = ChatClientDecorators(p, model, env)
+      val provider = newProvider()
+      val asked = question
+      val body = Json.obj("model" -> "a-model")
+      val first = ask(on(provider), stream, body, asked)
+      assertEquals(ask(on(provider), stream, body, asked), first, "the same call")
+      val others = Seq(
+        "another provider"    -> ask(on(newProvider()), stream, body, asked),
+        "other options"       -> ask(on(provider.copy(options = Json.obj("model" -> "a-model", "temperature" -> 1))), stream, body, asked),
+        "another model"       -> ask(on(provider), stream, Json.obj("model" -> "another-model"), asked),
+        "another temperature" -> ask(on(provider), stream, body ++ Json.obj("temperature" -> 1), asked),
+      )
+      assertEquals((first +: others.map(_._2)).distinct.size, others.size + 1, others.toString)
+      assertEquals(ask(on(provider), stream, body, asked), first, "still there")
+    }
+
+    test(s"$what is shared by the callers unless the answer depends on them ($strategy, $where)") {
+      def shared(p: AiProvider): Boolean = {
+        val cached = ChatClientDecorators(p, new Model(), env)
+        val asked = question
+        def as(name: String) = ask(cached, stream, Json.obj(), asked, apikey(name))
+        val jane = as("jane")
+        val john = as("john")
+        assertEquals(Seq(as("jane"), as("john")), Seq(jane, john), s"each caller has its answer ${p.json}")
+        jane == john
+      }
+      val tools = withTools.options
+      assertEquals(shared(newProvider()), true, "a model alone")
+      assertEquals(shared(newProvider(_.copy(options = tools))), false, "tools")
+      assertEquals(shared(newProvider(_.copy(providerFallback = Some(target.id)))), true, "the fallback is a model alone")
+      assertEquals(shared(newProvider(_.copy(providerFallback = Some(withTools.id)))), false, "the fallback has tools")
+      assertEquals(shared(newProvider(_.copy(provider = "loadbalancer", options = refs(target.id)))), true, "a target that is a model alone")
+      assertEquals(shared(newProvider(_.copy(provider = "loadbalancer", options = refs(target.id, withTools.id)))), false, "a target that has tools")
+      assertEquals(shared(newProvider(_.copy(provider = "loadbalancer", options = refs(nested.id)))), false, "a target of a target")
+      assertEquals(shared(newProvider(_.copy(provider = "loadbalancer", options = refs(filtered.id)))), false, "a target whose guardrail reads the caller")
+      assertEquals(shared(newProvider(_.copy(provider = "otoroshi", options = Json.obj("endpoints" -> Json.obj("fast" -> Json.obj("smart_router_refs" -> Json.arr(withTools.id))))))), false, "a candidate that has tools")
+      // the choice of the provider
+      assertEquals(shared(newProvider(p => p.copy(options = tools, cache = p.cache.copy(caller = Some("everyone"))))), true, "everyone")
+      assertEquals(shared(newProvider(p => p.copy(cache = p.cache.copy(caller = Some("${apikey.metadata.team}"))))), false, "two teams")
+      assertEquals(shared(newProvider(p => p.copy(cache = p.cache.copy(caller = Some("${apikey.metadata.unknown}"))))), true, "the same value")
+    }
+
+    test(s"$what reads the memory of its session before the cache ($strategy, $where)") {
+      val cached = ChatClientDecorators(newProvider(_.copy(memory = Some(memory.id))), new Model(), env)
+      val Seq(jane, john) = Seq("jane", "john").map(name => apikey(newId(name)))
+      def say(text: String, caller: TypedMap) = ask(cached, stream, Json.obj(), Seq(msg("user", text)), caller)
+      val salt = UUID.randomUUID().toString
+      val hello = say(s"hello $salt", jane)
+      assertEquals(say(s"hello $salt", john), hello, "two sessions that start the same way")
+      say(s"i sell cars", jane)
+      say(s"i sell boats", john)
+      assertNotEquals(say("what do i sell ?", jane), say("what do i sell ?", john))
+      assertNotEquals(say("go on", jane), say("go on", jane), "the conversation went on")
+      val johns = new LocalPersistentMemoryClient(memory.config, memory.id).getMessages(john.get(Keys.ApiKeyKey).get.clientId).awaitf(10.seconds).toOption.get
+      assertEquals(johns.map(_.raw.select("content").asString).take(2), Seq(s"hello $salt", hello), "an answer of the cache is remembered")
+    }
+
+    test(s"$what is not cached when a provider behind it remembers ($strategy, $where)") {
+      val asked = question
+      Seq[AiProvider => AiProvider](_.copy(provider = "loadbalancer", options = refs(target.id, remembering.id)), _.copy(providerFallback = Some(remembering.id)), _.copy(options = Json.obj("tool_functions" -> Json.arr("__inline_search")))).foreach { f =>
+        val client = ChatClientDecorators(newProvider(f), new Model(), env)
+        assertNotEquals(ask(client, stream, Json.obj(), asked), ask(client, stream, Json.obj(), asked))
+      }
+    }
+  }
+
+  for (strategy <- Seq("simple", "semantic"); (where, inRedis) <- Seq(("in memory", false), ("in redis", true))) {
+    test(s"a stream is cached once it was read until its end, without its usage ($strategy, $where)") {
+      val usage = ChatResponseMetadataUsage(12L, 34L, 0L)
+      var ends: Source[ChatResponseChunk, ?] = Source.failed(new RuntimeException("connection reset"))
+      val model = new Model() {
+        override def invokeStream(kind: ChatCallKind, prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] =
+          super.invokeStream(kind, prompt, attrs, originalBody).map(_.map(_.map(_.copy(usage = Some(usage))).concatLazy(Source.lazySource(() => ends))))
+      }
+      val provider = target.copy(id = newId("provider"), cache = CacheSettings(strategy = strategy, ttl = 1.minute, redisUrl = if (inRedis) Some(redis.url) else None))
+      // the caches alone: the usage of a stream is added around them
+      val cached = ChatClientWithSemanticCache.applyIfPossible((provider, ChatClientWithSimpleCache.applyIfPossible((provider, model, env)), env))
+      val prompt = ChatPrompt(Seq(ChatMessage.userStrInput(s"How an llm works ? ${UUID.randomUUID()}")))
+      def read(limit: Long): Seq[ChatResponseChunk] = {
+        val chunks = new ConcurrentLinkedQueue[ChatResponseChunk]()
+        Try(cached.stream(prompt, TypedMap.empty, Json.obj()).awaitf(30.seconds).toOption.get.take(limit).runForeach(c => { chunks.add(c); () }).awaitf(30.seconds))
+        Thread.sleep(300)
+        chunks.asScala.toSeq
+      }
+      def text(chunks: Seq[ChatResponseChunk]) = chunks.flatMap(_.choices).flatMap(_.delta.content).mkString
+      assertEquals(text(read(10)), "answer 1", "it failed")
+      ends = Source.single(ChatResponseChunk("1", 1L, "a-model", Seq(ChatResponseChunkChoice(0L, ChatResponseChunkChoiceDelta(Some(" !")), Some("stop"))), usage = Some(usage)))
+      assertEquals(text(read(1)), "answer 2", "its client left")
+      val whole = read(10)
+      assertEquals(text(whole), "answer 3 !")
+      assertEquals(whole.flatMap(_.usage).distinct, Seq(usage))
+      val again = read(10)
+      assertEquals(text(again), "answer 3 !")
+      assertEquals(again.flatMap(_.usage), Seq.empty, "nothing was consumed")
     }
   }
 

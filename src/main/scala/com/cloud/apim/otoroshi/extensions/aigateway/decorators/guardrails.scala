@@ -61,6 +61,8 @@ object Guardrails {
   }
   // the guardrails asking a chat model to judge the messages: `provider` (`ref` for faithfulness) and `model` in their config
   val llmJudged: Set[String] = Set("llm", "gibberish", "pif", "moderation", "secrets_leakage", "prompt_injection", "auto_secrets_leakage", "toxic_language", "racial_bias", "gender_bias", "personal_health_information", "faithfulness")
+  // the guardrails running the code of somebody, which is given the whole call
+  val programmable: Set[String] = Set("wasm", "quickjs", "workflow")
   val possibleGuardrails: Map[String, Guardrail] = Map(
     "regex" -> new RegexGuardrail(),
     "webhook" -> new WebhookGuardrail(),

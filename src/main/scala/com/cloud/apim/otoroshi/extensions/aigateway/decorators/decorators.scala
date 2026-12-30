@@ -28,9 +28,9 @@ object ChatClientDecorators {
     ChatClientWithModelConstraints.applyIfPossible,
     ChatClientWithFirstTokenTimeout.applyIfPossible, // just under the fallback, which takes over when the first token is late
     ChatClientWithProviderFallback.applyIfPossible,
-    ChatClientWithPersistentMemory.applyIfPossible,
     ChatClientWithSemanticCache.applyIfPossible,
     ChatClientWithSimpleCache.applyIfPossible,
+    ChatClientWithPersistentMemory.applyIfPossible, // around the caches: they see the whole conversation, and what they answer is remembered
     ChatClientWithGuardrailsValidation.applyIfPossible,
     ChatClientWithQuotaAwareModels.applyIfPossible,
     ChatClientWithCostsTracking.applyIfPossible,

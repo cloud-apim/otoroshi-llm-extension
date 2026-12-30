@@ -337,6 +337,7 @@ The `cache` object configures response caching to reduce costs and latency.
 | `strategy` | string | `"none"` | Cache strategy: `"none"`, `"simple"`, or `"semantic"` |
 | `ttl` | number | `86400000` | Cache TTL in milliseconds (default: 24 hours) |
 | `score` | number | `0.8` | Minimum similarity score for semantic cache hits (0.0 to 1.0) |
+| `caller` | string | — | Who shares the cached responses, in the expression language. When not set, everyone, or only the same caller when the provider has tools. See [the caller](/docs/cost-optimizations/simple-cache#the-caller) |
 
 ```js
 {
@@ -349,7 +350,7 @@ The `cache` object configures response caching to reduce costs and latency.
 ```
 
 - **`none`**: No caching
-- **`simple`**: Exact match caching — identical prompts return cached responses
+- **`simple`**: Exact match caching — identical calls return cached responses. See [Simple Cache](/docs/cost-optimizations/simple-cache) for details.
 - **`semantic`**: Similarity-based caching — semantically similar prompts can return cached responses. Uses the `score` threshold. See [Semantic Cache](/docs/cost-optimizations/semantic-cache) for details.
 
 ## Guardrails
