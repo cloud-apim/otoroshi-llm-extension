@@ -1,6 +1,6 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
-import com.cloud.apim.otoroshi.extensions.aigateway.LlmExtensionOneOtoroshiServerPerSuite
+import com.cloud.apim.otoroshi.extensions.aigateway.{ChatMessage, ChatPrompt, LlmExtensionOneOtoroshiServerPerSuite}
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.ProviderCircuitBreaker
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, ProviderHealthcheck}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.{ProviderHealthchecks, ProviderQuotas, QuotaIncidentKind}
@@ -14,7 +14,8 @@ import play.api.libs.json.Json
 import reactor.core.publisher.Mono
 
 import java.util.UUID
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
+import scala.collection.concurrent.TrieMap
 import scala.concurrent.duration.DurationInt
 
 // Knowing a provider is refusing calls is only half the point: the gateway should stop walking into it.
@@ -75,6 +76,28 @@ class QuotaRoutingSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     })
   )
 
+  // one endpoint, several accounts: what it answers depends on the token of the call
+  val refusedTokens = new TrieMap[String, String]() // token -> what is said to it, anything else is served
+  val lastToken = new AtomicReference[String]("")
+  val outOfCredit = """{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"""
+  val rateLimited = """{"error":"rate limit reached"}"""
+
+  val (sharedPort, _) = createTestServerWithRoutes("shared", routes => routes
+    .get("/api/tags", (req, response) => response.status(200).addHeader("Content-Type", "application/json")
+      .sendString(Mono.just("""{"models":[{"name":"llama2"}]}""")))
+    .post("/api/chat", (req, response) => {
+      val token = Option(req.requestHeaders().get("Authorization")).map(_.stripPrefix("Bearer ")).getOrElse("")
+      lastToken.set(token)
+      req.receiveContent().ignoreElements().subscribe()
+      refusedTokens.get(token) match {
+        case None => response.status(200).addHeader("Content-Type", "application/json").sendString(Mono.just(ollamaOk(token)))
+        case Some(body) =>
+          val refusal = response.status(429).addHeader("Content-Type", "application/json")
+          (if (body == rateLimited) refusal.addHeader("Retry-After", "60") else refusal).sendString(Mono.just(body))
+      }
+    })
+  )
+
   def ext = otoroshi.env.adminExtensions.extension[AiExtensionAlias].get
   type AiExtensionAlias = otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension
 
@@ -114,6 +137,12 @@ class QuotaRoutingSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     client.forEntity("ai-gateway.extensions.cloud-apim.com", "v1", "providers").upsertEntity(primaryProvider).awaitf(10.seconds)
     client.forEntity("proxy.otoroshi.io", "v1", "routes").upsertEntity(route).awaitf(10.seconds)
     await(10.seconds)
+  }
+
+  def eventually(what: String)(check: => Boolean): Unit = {
+    val deadline = System.currentTimeMillis() + 10000L
+    while (!check && System.currentTimeMillis() < deadline) Thread.sleep(100)
+    assert(check, what)
   }
 
   def chat(): (Int, String) = {
@@ -224,6 +253,135 @@ class QuotaRoutingSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     // and it comes back on its own once the incident is over
     ProviderQuotas.reset()
     assertEquals(listModels(primaryProvider).sorted, List("llama2", "mistral"))
+  }
+
+  def accountProvider(name: String, token: String): AiProvider = {
+    val provider = ollamaProvider(name, sharedPort)
+    provider.copy(connection = provider.connection ++ Json.obj("token" -> token))
+  }
+
+  def probe(provider: AiProvider): Unit = ProviderHealthchecks.probe(provider)(using ec, otoroshi.env).awaitf(30.seconds)
+
+  def heldBy(provider: AiProvider): Option[QuotaIncidentKind] = ProviderQuotas.episodeForProvider(provider.id).map(_.kind)
+
+  def resetAccounts(): Unit = {
+    ProviderQuotas.reset()
+    ProviderCircuitBreaker.reset()
+    refusedTokens.clear()
+  }
+
+  test("the calls of an account say nothing about another account of the same endpoint") {
+    resetAccounts()
+    val a = accountProvider("account a", "sk-account-a")
+    val b = accountProvider("account b", "sk-account-b")
+
+    refusedTokens.put("sk-account-a", outOfCredit)
+    probe(a)
+    assertEquals(heldBy(a), QuotaIncidentKind.CreditExhausted.some)
+    assertEquals(listModels(a), List.empty[String])
+
+    // b is served: a still has no credit
+    probe(b)
+    assertEquals(heldBy(a), QuotaIncidentKind.CreditExhausted.some, "the success of b must not close the incident of a")
+    assertEquals(listModels(a), List.empty[String], "a still cannot serve its models")
+    assertEquals(heldBy(b), None)
+    assertEquals(listModels(b), List("llama2"))
+
+    // b is throttled: that is not what happens to a, and what b was told is not for a
+    refusedTokens.put("sk-account-b", rateLimited)
+    probe(b)
+    val episodeOfA = ProviderQuotas.episodeForProvider(a.id).get
+    val episodeOfB = ProviderQuotas.episodeForProvider(b.id).get
+    assertEquals(episodeOfA.kind, QuotaIncidentKind.CreditExhausted, "the refusal of b must not re-qualify the incident of a")
+    assertEquals((episodeOfA.hits.get(), episodeOfA.retryAt, episodeOfA.providerIds), (1L, None, Set(a.id)))
+    assertEquals(episodeOfB.kind, QuotaIncidentKind.Throttled)
+    assertEquals((episodeOfB.hits.get(), episodeOfB.retryAt.isDefined, episodeOfB.providerIds), (1L, true, Set(b.id)))
+
+    // each one recovers on its own
+    refusedTokens.remove("sk-account-b")
+    probe(b)
+    assertEquals((heldBy(a), heldBy(b)), (QuotaIncidentKind.CreditExhausted.some, None))
+    refusedTokens.remove("sk-account-a")
+    probe(a)
+    assertEquals(heldBy(a), None)
+    assertEquals(ProviderQuotas.all.size, 0)
+  }
+
+  test("the providers of one account share its incident") {
+    resetAccounts()
+    val first = accountProvider("first of the account", "sk-shared")
+    val second = accountProvider("second of the account", "sk-shared")
+
+    refusedTokens.put("sk-shared", outOfCredit)
+    probe(first)
+    probe(second)
+    assertEquals(ProviderQuotas.all.size, 1, "one account, one episode, so one alert")
+    assertEquals(ProviderQuotas.all.head.hits.get(), 2L)
+    assertEquals(ProviderQuotas.all.head.providerIds, Set(first.id, second.id))
+    // nothing of the token goes out with the episode
+    assert(!ProviderQuotas.all.head.json.stringify.contains("sk-shared"), ProviderQuotas.all.head.json.stringify)
+    assertEquals(ProviderQuotas.all.head.json.asObject.keys.toSet,
+      Set("provider_kind", "endpoint", "kind", "transient", "status", "reason", "started_at", "refused_calls", "provider_ids"))
+
+    // topped up: the account serves again for both
+    refusedTokens.clear()
+    probe(second)
+    assertEquals((heldBy(first), heldBy(second)), (None, None))
+    assertEquals(ProviderQuotas.all.size, 0)
+  }
+
+  test("a provider with several tokens can be used again as soon as another one of them serves") {
+    given env: Env = otoroshi.env
+    resetAccounts()
+    val provider = accountProvider("two accounts", "sk-empty, sk-full")
+    client.forEntity("ai-gateway.extensions.cloud-apim.com", "v1", "providers").upsertEntity(provider).awaitf(10.seconds)
+    eventually("the provider should be in the state of the extension")(ext.states.provider(provider.id).isDefined)
+
+    // the tokens are used in turn, one per client
+    def callWith(token: String): Unit = {
+      lastToken.set("")
+      (1 to 2).foreach { _ =>
+        if (lastToken.get() != token) {
+          provider.getChatClient().get.call(ChatPrompt(Seq(ChatMessage.input("user", "hey", None, Json.obj()))), TypedMap.empty, Json.obj())(using ec, env).awaitf(30.seconds)
+        }
+      }
+      assertEquals(lastToken.get(), token)
+    }
+
+    refusedTokens.put("sk-empty", outOfCredit)
+    callWith("sk-empty")
+    assertEquals(heldBy(provider), QuotaIncidentKind.CreditExhausted.some)
+    val startedAt = ProviderQuotas.all.head.startedAt
+
+    // the other account serves: the provider can be used again, the first account is as empty as before
+    callWith("sk-full")
+    assertEquals(heldBy(provider), None, "a provider that was just served is not held back")
+    assertEquals(listModels(provider), List("llama2"))
+    assertEquals(ProviderQuotas.all.map(_.kind), Seq(QuotaIncidentKind.CreditExhausted), "the incident of the empty account goes on")
+
+    callWith("sk-empty")
+    assertEquals(heldBy(provider), QuotaIncidentKind.CreditExhausted.some)
+    assertEquals(ProviderQuotas.all.map(_.startedAt), Seq(startedAt), "still the same episode, so no other alert")
+    assertEquals(ProviderQuotas.all.head.providerIds, Set(provider.id))
+
+    refusedTokens.clear()
+    callWith("sk-empty")
+    assertEquals(ProviderQuotas.all.size, 0, "the account serves again")
+  }
+
+  test("replacing the token of a provider ends the incident of the old one") {
+    resetAccounts()
+    val provider = accountProvider("replaced token", "sk-old")
+    client.forEntity("ai-gateway.extensions.cloud-apim.com", "v1", "providers").upsertEntity(provider).awaitf(10.seconds)
+    eventually("the provider should be in the state of the extension")(ext.states.provider(provider.id).isDefined)
+
+    refusedTokens.put("sk-old", outOfCredit)
+    probe(provider)
+    assertEquals(heldBy(provider), QuotaIncidentKind.CreditExhausted.some)
+
+    probe(provider.copy(connection = provider.connection ++ Json.obj("token" -> "sk-new")))
+    assertEquals(heldBy(provider), None)
+    assertEquals(ProviderQuotas.all.size, 0, "no provider uses the old account any more, its incident is over")
   }
 
   test("a healthcheck can never be configured to hammer a provider") {

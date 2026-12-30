@@ -58,10 +58,15 @@ case class QuotaEpisode(
   hits: AtomicLong,
   // when the provider told us to come back, from Retry-After or a rate limit reset header
   retryAt: Option[Long],
-  // every provider entity observed hitting this endpoint, so the routing can ask about one of them
+  // every provider entity observed being refused on this account, so the routing can ask about one of them
   providerIds: Set[String],
+  // those of them served since on another account of theirs (a provider can use several tokens in turn)
+  servedElsewhere: Set[String],
+  lastRefusalAt: Long,
 ) {
   def durationMs: Long = System.currentTimeMillis() - startedAt
+  // whether this incident is a reason not to use the provider: one that is served on another account can be
+  def holds(providerId: String): Boolean = providerIds.contains(providerId) && !servedElsewhere.contains(providerId)
   def json: JsValue = Json.obj(
     "provider_kind" -> providerKind,
     "endpoint" -> endpoint,
@@ -92,17 +97,42 @@ object ProviderQuotas {
   // a body saying this means a quota problem, used to tell a quota 403 from a credentials 403
   private val quotaWords = Seq("quota", "rate limit", "rate_limit", "ratelimit", "too many requests", "exceeded")
 
-  private val episodes = new TrieMap[String, QuotaEpisode]()
+  // A quota is the one of an account: a credential of a provider kind on an endpoint. The providers sharing a
+  // credential share the episode, so one incident is one alert, and two accounts of the same endpoint never see the
+  // incidents of each other. The credential is only kept hashed, and only here: it is not part of the episode, which
+  // goes out in the alerts and in the admin api
+  private final case class Account(providerKind: String, endpoint: String, credential: String)
+
+  private object Account {
+    // what the clients are given, or make up, when no token is configured
+    private val noToken = Set("", "xxx", "token")
+    def of(providerKind: String, url: String, credential: String): Account =
+      new Account(providerKind, endpointOf(url), if (noToken.contains(credential)) "" else credential.sha256)
+  }
+
+  private val episodes = new TrieMap[Account, QuotaEpisode]()
+
+  private def latest(matches: (Account, QuotaEpisode) => Boolean): Option[QuotaEpisode] =
+    episodes.iterator.collect { case (account, episode) if matches(account, episode) => episode }.maxByOption(_.lastRefusalAt)
 
   def all: Seq[QuotaEpisode] = episodes.values.toSeq
-  def episodeFor(providerKind: String, endpoint: String): Option[QuotaEpisode] = episodes.get(key(providerKind, endpoint))
-  def episodeForProvider(providerId: String): Option[QuotaEpisode] = episodes.values.find(_.providerIds.contains(providerId))
+  // each of them answers the latest incident when there are several: one per account
+  def episodeFor(providerKind: String, endpoint: String): Option[QuotaEpisode] =
+    latest((account, _) => account.providerKind == providerKind && account.endpoint == endpoint)
+  def episodeForProvider(providerId: String): Option[QuotaEpisode] = latest((_, episode) => episode.holds(providerId))
+  def episodeForProvider(providerId: String, endpoint: String): Option[QuotaEpisode] =
+    latest((account, episode) => account.endpoint == endpoint && episode.holds(providerId))
   def reset(): Unit = episodes.clear()
 
-  def key(providerKind: String, endpoint: String): String = s"${providerKind}###${endpoint}"
+  /** The credential of an api whose headers can be configured: the token, and the headers written without it. A key
+    * written as is, or an organization, tells an account from another too. */
+  def credentialOf(token: String, headers: Map[String, String]): String = {
+    val others = headers.toSeq.filterNot { case (_, value) => value.contains("{api_key}") || value.contains("{token}") }
+    if (others.isEmpty) token else (token +: others.sorted.map { case (name, value) => s"${name}: ${value}" }).mkString("\n")
+  }
 
-  /** the stable part of a call url: two providers of the same kind on the same endpoint share a quota.
-    * The port is part of it, otherwise two local providers would be conflated. */
+  /** the stable part of a call url, where the quota of an account is. The port is part of it, otherwise two local
+    * providers would be conflated. */
   def endpointOf(url: String): String = {
     scala.util.Try {
       val uri = Uri(url)
@@ -175,6 +205,7 @@ object ProviderQuotas {
   /**
    * Records the outcome of one provider call or probe. `body` is a thunk and is only forced for the statuses
    * that need it, so a streamed response - whose body must never be consumed here - can safely pass None.
+   * `credential` is what the call was authenticated with: the account whose quota it says something about.
    */
   def record(
     providerKind: String,
@@ -183,14 +214,17 @@ object ProviderQuotas {
     body: => Option[String],
     header: String => Option[String] = _ => None,
     providerId: Option[String] = None,
+    credential: String = "",
   )(using env: Env): Unit = {
-    val endpoint = endpointOf(url)
+    val account = Account.of(providerKind, url, credential)
     classify(status, body) match {
-      case Some(incident) => open(providerKind, endpoint, incident, header, providerId)
+      case Some(incident) => open(account, incident, header, providerId)
       // only a call that actually bills proves the account is healthy again: a models listing answers 200 on
       // an account with no credit left, and letting it close the episode would clear a real incident and
       // announce a recovery that did not happen
-      case None if status > 199 && status < 400 && billable(url) => close(providerKind, endpoint)
+      case None if status > 199 && status < 400 && billable(url) =>
+        close(account)
+        providerId.foreach(release(_, account))
       // any other error (500, timeouts, credentials failures) says nothing about quotas: leave the episode as is
       case None => ()
     }
@@ -206,8 +240,8 @@ object ProviderQuotas {
     !freeEndpointSuffixes.contains(lastSegment)
   }
 
-  private def open(providerKind: String, endpoint: String, incident: QuotaIncident, header: String => Option[String], providerId: Option[String])(using env: Env): Unit = {
-    val k = key(providerKind, endpoint)
+  private def open(account: Account, incident: QuotaIncident, header: String => Option[String], providerId: Option[String])(using env: Env): Unit = {
+    import account.{endpoint, providerKind}
     val now = System.currentTimeMillis()
     val fresh = QuotaEpisode(
       providerKind = providerKind,
@@ -219,8 +253,10 @@ object ProviderQuotas {
       hits = new AtomicLong(1L),
       retryAt = retryAtFrom(header, now),
       providerIds = providerId.toSet,
+      servedElsewhere = Set.empty,
+      lastRefusalAt = now,
     )
-    episodes.putIfAbsent(k, fresh) match {
+    episodes.putIfAbsent(account, fresh) match {
       case None => {
         AiExtension.logger.warn(s"provider '${providerKind}' on ${endpoint} is refusing calls: ${incident.reason} (HTTP ${incident.status})")
         if (alertsEnabled) {
@@ -239,8 +275,10 @@ object ProviderQuotas {
           reason = incident.reason,
           retryAt = retryAtFrom(header, now).orElse(existing.retryAt),
           providerIds = existing.providerIds ++ providerId.toSet,
+          servedElsewhere = existing.servedElsewhere -- providerId.toSet,
+          lastRefusalAt = now,
         )
-        episodes.update(k, escalated)
+        episodes.update(account, escalated)
         if (escalates) {
           AiExtension.logger.warn(s"provider '${providerKind}' on ${endpoint} is not throttled but out of credits")
           if (alertsEnabled) Alerts.send(AlertEvent.generic(creditExhaustedAlert, providerKind, endpoint)(escalated.json.asObject))
@@ -249,8 +287,30 @@ object ProviderQuotas {
     }
   }
 
-  private def close(providerKind: String, endpoint: String)(using env: Env): Unit = {
-    episodes.remove(key(providerKind, endpoint)).foreach { episode =>
+  /**
+   * A provider was just served on an account, the incidents of its other ones on the same endpoint are no reason to
+   * leave it aside any more. They are not over for that: a provider with several tokens uses them in turn, the refused
+   * one will be again. With a single token, the refused one was replaced: the provider leaves the incident, which is
+   * over once no provider is left in it.
+   */
+  private def release(providerId: String, served: Account)(using env: Env): Unit = {
+    episodes.foreach {
+      case (account, episode) if account != served && account.providerKind == served.providerKind && account.endpoint == served.endpoint && episode.providerIds.contains(providerId) =>
+        if (!hasSingleToken(providerId)) episodes.updateWith(account)(_.map(e => e.copy(servedElsewhere = e.servedElsewhere + providerId)))
+        else if (episode.providerIds.size == 1) close(account)
+        else episodes.updateWith(account)(_.map(e => e.copy(providerIds = e.providerIds - providerId)))
+      case _ => ()
+    }
+  }
+
+  private def hasSingleToken(providerId: String)(using env: Env): Boolean = {
+    env.adminExtensions.extension[AiExtension].flatMap(ext => ModelEntityTypes.find(ext, providerId))
+      .exists(entity => !entity.connection.select("token").asOpt[String].exists(_.contains(",")))
+  }
+
+  private def close(account: Account)(using env: Env): Unit = {
+    import account.{endpoint, providerKind}
+    episodes.remove(account).foreach { episode =>
       AiExtension.logger.info(s"provider '${providerKind}' on ${endpoint} serves again after ${episode.durationMs}ms and ${episode.hits.get()} refused calls")
       if (alertsEnabled) {
         Alerts.send(AlertEvent.generic(recoveredAlert, providerKind, endpoint)(
@@ -264,16 +324,16 @@ object ProviderQuotas {
 extension (f: Future[WSResponse]) {
 
   /** for materialized responses: the body can be read, so the incident can be qualified precisely */
-  def observeQuotas(providerKind: String, url: String, providerId: Option[String] = None)(using ec: ExecutionContext, env: Env): Future[WSResponse] = {
+  def observeQuotas(providerKind: String, url: String, credential: String, providerId: Option[String])(using ec: ExecutionContext, env: Env): Future[WSResponse] = {
     f.andThen {
-      case Success(resp) => ProviderQuotas.record(providerKind, url, resp.status, Option(resp.body).map(_.take(2048)), name => resp.header(name), providerId)
+      case Success(resp) => ProviderQuotas.record(providerKind, url, resp.status, Option(resp.body).map(_.take(2048)), name => resp.header(name), providerId, credential)
     }
   }
 
   /** for streamed responses: the body belongs to the stream and must not be consumed here, headers are fine */
-  def observeStreamQuotas(providerKind: String, url: String, providerId: Option[String] = None)(using ec: ExecutionContext, env: Env): Future[WSResponse] = {
+  def observeStreamQuotas(providerKind: String, url: String, credential: String, providerId: Option[String])(using ec: ExecutionContext, env: Env): Future[WSResponse] = {
     f.andThen {
-      case Success(resp) => ProviderQuotas.record(providerKind, url, resp.status, None, name => resp.header(name), providerId)
+      case Success(resp) => ProviderQuotas.record(providerKind, url, resp.status, None, name => resp.header(name), providerId, credential)
     }
   }
 }

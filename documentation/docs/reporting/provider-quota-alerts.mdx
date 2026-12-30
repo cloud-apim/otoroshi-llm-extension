@@ -8,7 +8,7 @@ When a provider starts refusing your calls because you hit a rate limit or ran o
 right away — and you want to know when it is over.
 
 The gateway watches every call it makes to every provider, on every modality, raises **two Otoroshi alerts per
-incident** — one when a provider endpoint starts refusing calls, one when it serves again — and stops walking
+incident** — one when a provider account starts refusing calls, one when it serves again — and stops walking
 into a provider it knows is refusing.
 
 ## Why only two alerts
@@ -16,12 +16,12 @@ into a provider it knows is refusing.
 A throttled provider answers with an error to *every* call until its rate limit window resets. Alerting per call
 would bury the useful signal under hundreds of identical copies of it.
 
-Instead, the gateway keeps an **episode** in memory per provider endpoint:
+Instead, the gateway keeps an **episode** in memory per provider account:
 
 1. the first refused call opens the episode and raises one alert, which one depending on the problem (see below)
 2. every subsequent refusal is silently counted into that episode
-3. the first successful call closes it and raises `LLMProviderQuotaRecoveredAlert`, telling you how long the
-   incident lasted and how many calls were refused
+3. the first successful call on that account closes it and raises `LLMProviderQuotaRecoveredAlert`, telling you
+   how long the incident lasted and how many calls were refused
 
 An episode that starts as throttling and turns out to be an empty account is re-qualified on the spot, and the
 louder alert is raised then — you are not left with a "just throttling" diagnosis on a problem that needs you.
@@ -167,10 +167,17 @@ it knows is refusing calls.
 
 ## Good to know
 
-Episodes are tracked per **provider endpoint** — the provider kind plus `scheme://host:port`. Two providers of
-the same kind pointing at the same endpoint share an episode, which is usually what you want since they
-typically share the same upstream quota. Each episode also records which provider entities were seen hitting
-that endpoint, which is what the backoff uses to decide whether *your* provider should be skipped.
+Episodes are tracked per **account** — the provider kind, the endpoint (`scheme://host:port`) and the credential
+the call was made with. Two providers of the same kind using the same token share an episode, so an empty account is
+one alert however many providers are built on it. Two providers with tokens of their own never see each other's
+incidents, even on the same endpoint: one running out of credit says nothing about the other. The `provider_ids` of
+an alert tell which of your providers were refused, which is also what the backoff uses to decide whether *your*
+provider should be skipped.
+
+A provider with several tokens uses them in turn, and each of them is an account of its own. The provider can be used
+again as soon as one of its tokens is served, while the incident of the refused one goes on until it serves too.
+
+The credential itself is never part of an alert.
 
 The state lives in memory, per node. Each node alerts on what it observes, and a restart starts from a clean
 slate: the next refused call opens a fresh episode.

@@ -2,7 +2,7 @@ package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
 import com.cloud.apim.otoroshi.extensions.aigateway.LlmExtensionOneOtoroshiServerPerSuite
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
-import com.cloud.apim.otoroshi.extensions.aigateway.providers.{ProviderQuotas, QuotaIncidentKind}
+import com.cloud.apim.otoroshi.extensions.aigateway.providers.{ProviderHealthchecks, ProviderQuotas, QuotaIncidentKind}
 import otoroshi.env.Env
 import otoroshi.models.{DataExporterConfig, DataExporterConfigFiltering, DataExporterConfigTypeWebhook, EntityLocation, Webhook}
 import otoroshi.next.models.*
@@ -12,7 +12,7 @@ import play.api.libs.json.{JsObject, Json}
 import reactor.core.publisher.Mono
 
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.concurrent.duration.DurationInt
 
 // A throttled provider answers 429 to every call until its window resets, so the alert must be raised once per
@@ -54,6 +54,29 @@ class QuotaAlertsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
       response.status(200).addHeader("Content-Type", "application/json").sendString(Mono.just("""{"done":true}"""))
     }
   }))
+
+  // one endpoint, two accounts: only the calls of `throttledToken` are refused
+  val throttledToken = new AtomicReference[String]("")
+
+  val (accountsPort, _) = createTestServerWithRoutes("ollama-accounts", routes => routes
+    .post("/api/chat", (req, response) => {
+      req.receiveContent().ignoreElements().subscribe()
+      if (req.requestHeaders().get("Authorization") == s"Bearer ${throttledToken.get()}") {
+        response.status(429).addHeader("Content-Type", "application/json").sendString(Mono.just("""{"error":"rate limit reached"}"""))
+      } else {
+        response.status(200).addHeader("Content-Type", "application/json").sendString(Mono.just(
+          """{"model":"llama2","created_at":"2023-12-12T14:13:43.416799Z","message":{"role":"assistant","content":"hello"},"done":true,"prompt_eval_count":26,"eval_count":298}"""))
+      }
+    })
+  )
+
+  def accountProvider(name: String, token: String): AiProvider = AiProvider(
+    id = UUID.randomUUID().toString,
+    name = name,
+    provider = "ollama",
+    connection = Json.obj("base_url" -> s"http://localhost:${accountsPort}", "token" -> token, "timeout" -> 30000),
+    options = Json.obj("model" -> "llama2"),
+  )
 
   def alertsNamed(name: String): Seq[JsObject] = alerts.filter(_.select("alert").asOptString.contains(name))
 
@@ -163,6 +186,19 @@ class QuotaAlertsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assertNotEquals(ProviderQuotas.endpointOf("http://localhost:8080/x"), ProviderQuotas.endpointOf("http://localhost:9090/x"))
   }
 
+  test("an account is told by its token, and by the headers written without it") {
+    // the clients of a kind send the same token in the same header, whether it is configurable or not
+    assertEquals(ProviderQuotas.credentialOf("sk-1", Map.empty), "sk-1")
+    assertEquals(ProviderQuotas.credentialOf("sk-1", Map("Authorization" -> "Bearer {api_key}")), "sk-1")
+    assertEquals(ProviderQuotas.credentialOf("sk-1", Map("api-key" -> "{token}")), "sk-1")
+    // a key written in a header, with no token configured
+    val written = Seq("sk-1", "sk-2").map(key => ProviderQuotas.credentialOf("xxx", Map("Authorization" -> s"Bearer ${key}")))
+    assertNotEquals(written.head, written.last)
+    // two organizations behind one token
+    val organizations = Seq("org-1", "org-2").map(org => ProviderQuotas.credentialOf("sk-1", Map("Authorization" -> "Bearer {api_key}", "OpenAI-Organization" -> org)))
+    assertNotEquals(organizations.head, organizations.last)
+  }
+
   test("an episode counts the refused calls and closes on the first success") {
     given env: Env = otoroshi.env
     ProviderQuotas.reset()
@@ -206,5 +242,28 @@ class QuotaAlertsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assertEquals(recovered.select("refused_calls").asOpt[Long], 4L.some, s"the recovery alert should report the refused calls: ${recovered}")
     assertEquals(recovered.select("endpoint").asOptString, endpoint.some)
     assert(recovered.select("duration_ms").asOpt[Long].exists(_ >= 0L), "the recovery alert should report how long it lasted")
+  }
+
+  test("a provider served on another account of the same endpoint announces no recovery") {
+    setup
+    ProviderQuotas.reset()
+    alerts = Seq.empty
+    val a = accountProvider("account a", "sk-account-a")
+    val b = accountProvider("account b", "sk-account-b")
+    def probe(provider: AiProvider): Unit = ProviderHealthchecks.probe(provider)(using ec, otoroshi.env).awaitf(30.seconds)
+
+    throttledToken.set("sk-account-a")
+    probe(a)
+    probe(b)
+    await(8.seconds)
+    assertEquals(alertsNamed(ProviderQuotas.throttledAlert).size, 1)
+    assertEquals(alertsNamed(ProviderQuotas.recoveredAlert).size, 0, s"account a is still throttled: ${alerts}")
+
+    throttledToken.set("")
+    probe(a)
+    await(8.seconds)
+    assertEquals(alertsNamed(ProviderQuotas.recoveredAlert).size, 1)
+    assertEquals(alertsNamed(ProviderQuotas.recoveredAlert).head.select("provider_ids").asOpt[Seq[String]], Seq(a.id).some)
+    assert(!alerts.exists(_.stringify.contains("sk-account")), s"no token in an alert: ${alerts}")
   }
 }

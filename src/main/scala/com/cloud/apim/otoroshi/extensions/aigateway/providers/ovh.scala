@@ -207,7 +207,7 @@ class OVHAiEndpointsApi(baseDomain: String = OVHAiEndpointsApi.baseDomain, token
           }
           .withMethod(method)
           .withRequestTimeout(timeout)
-          .execute().observeQuotas("OVH", furl, providerId)(using ec, env)
+          .execute().observeQuotas("OVH", furl, token, providerId)(using ec, env)
           .map(_.right)
       }
     }

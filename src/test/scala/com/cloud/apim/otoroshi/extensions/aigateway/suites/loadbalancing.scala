@@ -1,6 +1,6 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
-import com.cloud.apim.otoroshi.extensions.aigateway.LlmExtensionOneOtoroshiServerPerSuite
+import com.cloud.apim.otoroshi.extensions.aigateway.{ChatMessage, ChatPrompt, LlmExtensionOneOtoroshiServerPerSuite}
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
 import otoroshi.models.EntityLocation
 import otoroshi.next.models.*
@@ -376,5 +376,45 @@ class LoadBalancerSuite extends LlmExtensionOneOtoroshiServerPerSuite {
 
     providers.foreach(p => client.forEntity("ai-gateway.extensions.cloud-apim.com", "v1", "providers").deleteEntity(p).awaitf(10.seconds))
     await(2.seconds)
+  }
+
+  test("a target gets exactly its weight of the calls") {
+    val llmProvider1 = ollamaProvider("ollama 1", "foo", ollama1Port)
+    val llmProvider2 = ollamaProvider("ollama 2", "foo", ollama2Port)
+    val providers = Seq(llmProvider1, llmProvider2)
+    providers.foreach(p => client.forEntity("ai-gateway.extensions.cloud-apim.com", "v1", "providers").upsertEntity(p).awaitf(10.seconds))
+    await(2.seconds)
+
+    // how many of `calls` calls each target gets, in round robin
+    def share(weight1: Int, weight2: Int, calls: Int): (Int, Int) = {
+      val lb = AiProvider(
+        id = UUID.randomUUID().toString,
+        name = "lb",
+        provider = "loadbalancer",
+        connection = Json.obj(),
+        options = Json.obj("loadbalancing" -> "round_robin", "refs" -> Json.arr(
+          Json.obj("ref" -> llmProvider1.id, "weight" -> weight1),
+          Json.obj("ref" -> llmProvider2.id, "weight" -> weight2),
+        )),
+      )
+      val prompt = ChatPrompt(Seq(ChatMessage.input("user", "hey", None, Json.obj())))
+      val answers = (1 to calls).map { _ =>
+        lb.getChatClient()(using otoroshi.env).get.call(prompt, TypedMap.empty, Json.obj())(using ec, otoroshi.env).awaitf(30.seconds) match {
+          case Left(err) => fail(s"the call should have been served: $err")
+          case Right(resp) => resp.generations.head.message.content
+        }
+      }
+      (answers.count(_.contains("ollama1")), answers.count(_.contains("ollama2")))
+    }
+
+    // two full cycles each time
+    assertEquals(share(3, 1, 8), (6, 2), "3/1 is 75% / 25%")
+    assertEquals(share(2, 1, 6), (4, 2), "2/1 is two thirds / one third")
+    assertEquals(share(2, 2, 8), (4, 4))
+    // 1 and below: one share, 0 does not take a target out
+    assertEquals(share(1, 1, 4), (2, 2))
+    assertEquals(share(0, 1, 4), (2, 2))
+
+    providers.foreach(p => client.forEntity("ai-gateway.extensions.cloud-apim.com", "v1", "providers").deleteEntity(p).awaitf(10.seconds))
   }
 }
