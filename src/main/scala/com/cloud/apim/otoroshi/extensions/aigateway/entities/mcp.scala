@@ -3,7 +3,7 @@ package com.cloud.apim.otoroshi.extensions.aigateway.entities
 import org.apache.pekko.stream.scaladsl.{Sink, Source}
 import com.cloud.apim.otoroshi.extensions.aigateway.agents.InlineFunctions
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.McpConnectorTransportKind.Stdio
-import com.cloud.apim.otoroshi.extensions.aigateway.mcp.{McpProtocol, McpStatelessHttpClient, McpStatelessHttpTransport, MetaMcpClient, OpenApiMcpClient, WsMcpTransport}
+import com.cloud.apim.otoroshi.extensions.aigateway.mcp.{McpClientKey, McpClientPools, McpProtocol, McpStatelessHttpClient, McpStatelessHttpTransport, MetaMcpClient, OpenApiMcpClient, WsMcpTransport}
 import com.google.gson.Gson
 import dev.langchain4j.agent.tool.{ToolExecutionRequest, ToolSpecification}
 import dev.langchain4j.mcp.client.transport.http.{HttpMcpTransport, StreamableHttpMcpTransport}
@@ -26,11 +26,9 @@ import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.Mcp
 import play.api.libs.json.*
 
 import java.util.UUID
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.duration.{Duration, DurationLong, FiniteDuration}
-import scala.concurrent.{Await, ExecutionContext, Future, Promise}
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Success, Try}
 import play.api.libs.ws.WSBodyWritables.given
@@ -139,6 +137,9 @@ case class McpConnectorTransport(kind: McpConnectorTransportKind = McpConnectorT
   lazy val sseOptions: McpConnectorTransportSseOption = McpConnectorTransportSseOption(options)
   lazy val metaOptions: McpConnectorTransportMetaOption = McpConnectorTransportMetaOption(options)
   lazy val openapiOptions: McpConnectorTransportOpenApiOption = McpConnectorTransportOpenApiOption(options)
+  // the copies a server makes of its connectors share their transport: both are read once for all of them
+  lazy val sha: String = json.stringify.sha256
+  lazy val hasExpressions: Boolean = options.stringify.contains("${")
 
   def json: JsValue = McpConnectorTransport.format.writes(this)
 }
@@ -536,49 +537,33 @@ case class McpConnector(
 
   override def theMetadata: Map[String, String] = metadata
 
-  def isClientInCache(): Boolean = {
-    McpConnector.connectorsCache.contains(id)
-  }
-
-  def hasClientChanged(): Boolean = {
-    McpConnector.connectorsCache.get(id) match {
-      case Some((_, _, hash, _)) if hash != json.stringify.sha256 => true
-      case _ => false
-    }
-  }
-
-  def restartIfNeeded(): Unit = {
-    if (enabled) {
-      // clientPool(attrs)
-    } else {
-      McpConnector.connectorsCache.get(id).foreach { cli =>
-        AiExtension.logger.debug(s"closing mcp connector: ${id}")
-        cli._1.asScala.map(_.close())
-        McpConnector.connectorsCache.remove(id)
-      }
-    }
-  }
-
-  private def clientPool(attrs: TypedMap)(using ec: ExecutionContext, env: Env): ConcurrentLinkedQueue[McpClient] = synchronized {
-    val transportSha = transport.json.stringify.sha256
-    McpConnector.connectorsCache.get(id) match {
-      case Some((cli, _, hash, _)) if hash == transportSha => cli
-      case e => try {
-        val cli = buildClient(attrs)
-        val pool = new ConcurrentLinkedQueue[McpClient]()
-        pool.add(cli)
-        McpConnector.connectorsCache.put(id, (pool, new AtomicInteger(1), transportSha, System.currentTimeMillis()))
-        e.foreach(_._1.asScala.foreach(_.close()))
-        pool
-      } catch {
-        case e: Throwable =>
-          e.printStackTrace()
-          new ConcurrentLinkedQueue[McpClient]()
-      }
-    }
-  }
-
   override def json: JsValue = McpConnector.format.writes(this)
+
+  // what the clients are made with, whoever calls: when it changes, the ones that are kept are not used anymore
+  def clientSettings: String = Seq(
+    transport.sha, name, pool.size, forwardAuth, metadata.getOrElse("version", "1.0"), legacyProtocolVersion, metadata.getOrElse("timeout", ""),
+  ).mkString("\n").sha256
+
+  // the transports whose clients send headers with what they are asked
+  private lazy val clientHeaders: Boolean = transport.kind match {
+    case McpConnectorTransportKind.Stdio | McpConnectorTransportKind.Meta | McpConnectorTransportKind.Openapi => false
+    case _                                                                                                    => true
+  }
+
+  private def clientDependsOnCaller: Boolean = transport.kind match {
+    case McpConnectorTransportKind.Meta | McpConnectorTransportKind.Openapi => false
+    case _                                                                  => forwardAuth || transport.hasExpressions
+  }
+
+  // what a client is made with for a caller, and whether it would be the same without one
+  private def clientTarget(resolved: (McpConnectorTransport, Map[String, String]))(using env: Env): (String, Boolean) = {
+    def hash(target: (McpConnectorTransport, Map[String, String])): String = {
+      val headers = if (clientHeaders) target._2.toSeq.sorted else Seq.empty
+      Json.stringify(Json.obj("options" -> (target._1.options - "headers"), "headers" -> headers.map { case (k, v) => Json.arr(k, v) })).sha256
+    }
+    val target = hash(resolved)
+    (target, target == hash(resolvedTransportAndHeaders(TypedMap.empty)))
+  }
 
   // EL-evaluated transport + computed headers (incl. forwardAuth / {input_token} substitution).
   // Shared by buildClient (langchain4j path) and the raw JSON-RPC passthrough (Http kind).
@@ -756,7 +741,7 @@ case class McpConnector(
     }
   }
 
-  private def buildClient(attrs: TypedMap)(using ec: ExecutionContext, env: Env): McpClient = {
+  private def buildClient(resolved: => (McpConnectorTransport, Map[String, String]))(using ec: ExecutionContext, env: Env): McpClient = {
     AiExtension.logger.debug(s"building McpClient for ${name}")
     if (transport.kind == McpConnectorTransportKind.Meta) {
       return new MetaMcpClient(this, env, ec)
@@ -764,7 +749,7 @@ case class McpConnector(
     if (transport.kind == McpConnectorTransportKind.Openapi) {
       return new OpenApiMcpClient(this, env, ec)
     }
-    val (finaltransport, headers) = resolvedTransportAndHeaders(attrs)
+    val (finaltransport, headers) = resolved
     val trsprt = finaltransport.kind match {
       case McpConnectorTransportKind.Stdio => {
         val opts = finaltransport.stdioOptions
@@ -828,13 +813,19 @@ case class McpConnector(
       case McpConnectorTransportKind.Meta => throw new IllegalStateException("unreachable")
       case McpConnectorTransportKind.Openapi => throw new IllegalStateException("unreachable")
     }
-    new DefaultMcpClient.Builder()
+    try new DefaultMcpClient.Builder()
       .transport(trsprt)
       .clientName(name)
       .clientVersion(metadata.getOrElse("version", "1.0"))
       .protocolVersion(legacyProtocolVersion)
       .toolExecutionTimeout(java.time.Duration.ofMillis(Duration.apply(metadata.get("timeout").getOrElse("180s")).toMillis))
       .build()
+    catch {
+      // the client talks to its server when it is made: the transport is already started
+      case t: Throwable =>
+        Try(trsprt.close())
+        throw t
+    }
   }
 
   // its own filters, then the ones of the server serving it
@@ -974,72 +965,21 @@ case class McpConnector(
   }
 
   private def withClient[T](attrs: TypedMap)(f: McpClient => T)(using ec: ExecutionContext, env: Env): Future[T] = {
+    lazy val resolved = resolvedTransportAndHeaders(attrs)
     if (!enabled) {
       Future.failed(new RuntimeException("Mcp client is not enabled"))
-    } else if (pool.size <= 0) {
-      // pool.size == 0 → one-shot mode: build a fresh client, run f, close it. Nothing is cached.
-      Future {
-        val cli = buildClient(attrs)
-        try {
-          f(cli)
-        } finally {
-          try cli.close() catch {
-            case t: Throwable => AiExtension.logger.warn(s"failed to close one-shot mcp client '${id}': ${t.getMessage}")
-          }
-        }
-      }
+    } else if (pool.size <= 0 || (forwardClientHints && clientHeaders)) {
+      // pool.size == 0 → one-shot mode: build a fresh client, run f, close it. Nothing is cached. The hints of the client
+      // hold the id of the request: their headers are the ones of a single call
+      McpClientPools.once(buildClient(resolved))(f)
     } else {
-      //f(McpConnector.connectorsCache.get(id).get._1.peek()).vfuture
-      val promise = Promise.apply[T]()
-      McpConnector.connectorsCache.get(id) match {
-        case None => {
-          clientPool(attrs)
-          withClient(attrs)(f).andThen {
-            case Failure(e) => promise.tryFailure(e)
-            case Success(e) => promise.trySuccess(e)
-          }
-        }
-        case Some((queue, counter, _, _)) => {
-          val item = queue.poll()
-          if (item == null) {
-            if (counter.get() < pool.size) {
-              counter.incrementAndGet()
-              val cli = buildClient(attrs)
-              try {
-                val r = f(cli)
-                promise.trySuccess(r)
-              } catch {
-                case e: Throwable => promise.tryFailure(e)
-              } finally {
-                queue.add(cli)
-              }
-            } else {
-              env.otoroshiScheduler.scheduleOnce(100.millis) {
-                withClient(attrs)(f).andThen {
-                  case Failure(e) => promise.tryFailure(e)
-                  case Success(e) => promise.trySuccess(e)
-                }
-              }
-            }
-          } else {
-            try {
-              val r = f(item)
-              promise.trySuccess(r)
-            } catch {
-              case e: Throwable => promise.tryFailure(e)
-            } finally {
-              queue.add(item)
-            }
-          }
-        }
-      }
-      promise.future
+      val (target, shared) = if (clientDependsOnCaller) clientTarget(resolved) else ("", true)
+      McpClientPools.use(McpClientKey(id, clientSettings, target), shared, pool.size)(buildClient(resolved))(f)
     }
   }
 }
 
 object McpConnector {
-  val connectorsCache = new TrieMap[String, (ConcurrentLinkedQueue[McpClient], AtomicInteger, String, Long)]()
   val format = new Format[McpConnector] {
     override def writes(o: McpConnector): JsValue = o.location.jsonWithKey ++ Json.obj(
       "id" -> o.id,
@@ -1216,21 +1156,10 @@ object McpSupport {
 
   private val gson = new Gson()
 
-  def restartConnectorsIfNeeded()(using env: Env): Unit = {
+  // called when the connectors are read again: the clients that are no use anymore are closed
+  def closeUnusedClients()(using env: Env): Unit = {
     val ext = env.adminExtensions.extension[AiExtension].get
-    ext.states.allMcpConnectors().foreach { connector =>
-      connector.restartIfNeeded()
-    }
-  }
-
-  def stopConnectorsIfNeeded()(using env: Env): Unit = {
-    val ext = env.adminExtensions.extension[AiExtension].get
-    McpConnector.connectorsCache.keySet.foreach { key =>
-      ext.states.mcpConnector(key) match {
-        case None => McpConnector.connectorsCache.remove(key).foreach(_._1.asScala.foreach(_.close()))
-        case Some(_) => ()
-      }
-    }
+    McpClientPools.sweep()(id => ext.states.mcpConnector(id).filter(_.enabled).map(_.clientSettings))(using env.otoroshiExecutionContext)
   }
 
   def promptContentToJson(c: McpPromptContent): JsObject = {

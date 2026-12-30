@@ -819,8 +819,7 @@ trait McpStudioServers extends McpStudioApiCore {
       extension.states.updateToolFunctions(functions)
       extension.states.updateMcpConnectors(connectors)
       extension.states.updateMcpVirtualServers(servers)
-      McpSupport.restartConnectorsIfNeeded()
-      McpSupport.stopConnectorsIfNeeded()
+      McpSupport.closeUnusedClients()
     }
   }
 

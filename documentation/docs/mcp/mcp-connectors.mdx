@@ -525,6 +525,14 @@ In this example:
 - `create_repository` is only available to consumers with `github_role: maintainer` in their apikey metadata
 - `delete_repository` is only available to consumers with `github_role: admin`, and is always blocked in production environments
 
+## Client pool
+
+A connector keeps its MCP clients (a session, a connection or a process, depending on the transport) from a call to the next one. `pool.size` (default `1`) is the number of clients that are used at the same time; with `0`, nothing is kept and each call has a client of its own.
+
+- When the transport gives the same thing for every caller, they all share the clients. They are kept until the connector is changed, disabled or deleted.
+- When it depends on the caller (`forward_auth`, or expressions such as `${apikey.metadata.tenant}` in the url, the environment of a process…), the callers for whom it gives something else have clients of their own, `pool.size` for each of them. They are closed when they were not used for 5 minutes, and a connector keeps the ones of its last 20 callers. For a `stdio` connector, that is up to 20 × `pool.size` processes.
+- With `forward_client_hints`, the headers are not the same from a call to the next one: the transports that send headers have a new client for each call.
+
 ## Authentication passthrough
 
 MCP connectors can forward the consumer's authentication token to the MCP server. This is useful when the MCP server needs to authenticate the consumer or apply its own authorization logic.
