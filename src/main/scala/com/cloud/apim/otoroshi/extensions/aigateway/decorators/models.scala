@@ -75,6 +75,11 @@ object ModelConstraints {
   def allows(target: ModelTarget, model: Option[String], attrs: TypedMap): Boolean =
     target.settings.matchesAny(target.names(model)) && consumersAllow(target, model, attrs)
 
+  // whether `provider` takes this call, said before it is made: a cache only answers for the calls it takes, the
+  // others go on to `ChatClientWithModelConstraints`, which refuses them
+  def takes(provider: AiProvider, client: ChatClient, body: JsValue, attrs: TypedMap): Boolean =
+    allows(ModelTarget.of(provider), requestedModel(client, body), attrs)
+
   // `from` hands the call it received for `fromModel` over to `to`, with `toBody`. Only a call its consumers
   // were allowed to make is handed over: otherwise `to` checks them as for any call
   def delegate(attrs: TypedMap, from: ModelTarget, fromModel: Option[String], to: AiProvider, toClient: ChatClient, toBody: JsValue): Unit = {

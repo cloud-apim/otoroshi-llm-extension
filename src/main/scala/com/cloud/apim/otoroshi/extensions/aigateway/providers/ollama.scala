@@ -247,7 +247,7 @@ object OllamaAiChatClientOptions {
   def fromJson(json: JsValue): OllamaAiChatClientOptions = {
     OllamaAiChatClientOptions(
       model = json.select("model").asOpt[String].getOrElse("llama3.2"),
-      num_predict = json.select("num_predict").asOpt[Int],
+      num_predict = ChatOptions.int(json, "num_predict"),
       tfs_z = json.select("tfs_z").asOpt[Double],
       seed = json.select("seed").asOpt[Int],
       temper = json.select("temperature").asOpt[Double].getOrElse(0.7),

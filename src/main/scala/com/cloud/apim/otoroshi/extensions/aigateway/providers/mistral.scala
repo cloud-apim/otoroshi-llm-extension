@@ -245,7 +245,7 @@ object MistralAiChatClientOptions {
   def fromJson(json: JsValue): MistralAiChatClientOptions = {
     MistralAiChatClientOptions(
       model = json.select("model").asOpt[String].getOrElse(MistralAiModels.TINY),
-      max_tokens = json.select("max_tokens").asOpt[Int],
+      max_tokens = ChatOptions.int(json, "max_tokens"),
       safe_prompt = json.select("safe_prompt").asOpt[Boolean],
       random_seed = json.select("random_seed").asOpt[Int],
       temperature = json.select("temperature").asOpt[Float],

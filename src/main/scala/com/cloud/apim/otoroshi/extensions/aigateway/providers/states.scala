@@ -486,10 +486,12 @@ class ProviderStatesApi(env: Env, ext: AiExtension) {
     )
   }
 
-  // what a leader gives its workers: every state it knows, with what is left of its ttl
+  // what a leader gives its workers: every state it knows, with what is left of its ttl. It is about the entities of
+  // every organization: for a key without limited rights, as the one of a cluster is
   def handleCluster(ctx: AdminExtensionRouterContext[AdminExtensionAdminApiRoute], req: RequestHeader, apikey: ApiKey, body: Option[Source[ByteString, ?]]): Future[Result] = {
     val now = System.currentTimeMillis()
-    Results.Ok(Json.obj("states" -> JsArray(ProviderStates.all(now).map(_.wire(now))))).vfuture
+    if (!ProviderStatesApiRequest(req, apikey).userIsSuperAdmin) Results.Forbidden(Json.obj("error" -> "forbidden")).vfuture
+    else Results.Ok(Json.obj("states" -> JsArray(ProviderStates.all(now).map(_.wire(now))))).vfuture
   }
 
   def routes: Seq[AdminExtensionAdminApiRoute] = {

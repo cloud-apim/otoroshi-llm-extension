@@ -55,7 +55,7 @@ object CloudflareChatClientOptions {
   def fromJson(json: JsValue): CloudflareChatClientOptions = {
     CloudflareChatClientOptions(
       frequency_penalty = json.select("frequency_penalty").asOpt[Float],
-      max_tokens = json.select("max_tokens").asOpt[Int],
+      max_tokens = ChatOptions.int(json, "max_tokens"),
       prompt = json.select("prompt").as[String],
       seed = json.select("seed").asOpt[Int],
       stream = json.select("stream").asOpt[Boolean],

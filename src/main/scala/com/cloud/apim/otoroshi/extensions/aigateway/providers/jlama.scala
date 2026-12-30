@@ -22,7 +22,7 @@ import scala.concurrent.{ExecutionContext, Future}
 case class JlamaChatClientOptions(raw: JsObject) {
   lazy val model: String = raw.select("model").asString
   lazy val temperature: Float = raw.select("temperature").asOpt[Float].getOrElse(1.0f)
-  lazy val max_completion_tokens: Option[Int] = raw.select("max_completion_tokens").asOptInt
+  lazy val max_completion_tokens: Option[Int] = ChatOptions.int(raw, "max_completion_tokens")
   lazy val kind: String = raw.select("kind").asOptString.getOrElse("file")
   lazy val filePath: String = raw.select("file_path").asOptString.getOrElse("./jlama-models")
 }

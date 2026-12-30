@@ -985,11 +985,11 @@ class AiProvidersPage extends Component {
       props: { label: 'PDF password', placeholder: 'password for protected PDFs (optional)' },
     },
     'options.max_tokens': {
-      type: 'string',
+      type: 'number',
       props: { label: 'Max. tokens' },
     },
     'options.max_completion_tokens': {
-      type: 'string',
+      type: 'number',
       props: { label: 'Max. tokens' },
     },
     'options.kind': {

@@ -187,7 +187,11 @@ class OpenAiCompletionProxy extends NgBackendCall {
           }
         }
 
-        if (validate(requestMessages, ctx)) {
+        // the text the completion comes before, when there is one: written by the caller, as the prompt is
+        val suffix = jsonBody.select("suffix").asOpt[JsValue].filterNot(_ == JsNull)
+        if (suffix.exists(_.asOpt[String].isEmpty)) {
+          Left(NgProxyEngineError.NgResultProxyEngineError(Results.BadRequest(Json.obj("error" -> "bad_request", "error_description" -> "'suffix' must be a text")))).vfuture
+        } else if (validate(requestMessages ++ suffix.filterNot(_.asString.isEmpty).map(s => Json.obj("role" -> "user", "content" -> s)), ctx)) {
           val messages = requestMessages.map { obj =>
             val role = obj.select("role").asOpt[String].getOrElse("user")
             val content = obj.select("content").asOpt[String].getOrElse("")

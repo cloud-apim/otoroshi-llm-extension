@@ -254,12 +254,26 @@ class ChatClientWithGuardrailsValidation(originalProvider: AiProvider, val chatC
     Json.obj(),
   )
 
+  // the text a text completion comes before (`suffix`): the providers read it in the body, not in the prompt
+  private def suffixOf(kind: ChatCallKind, body: JsValue): Option[String] = kind match {
+    case ChatCallKind.Completion => body.select("suffix").asOpt[String].filter(_.nonEmpty)
+    case _ => None
+  }
+
   // resolves the Before phase: Left = short-circuit result to render (deny/error),
-  // Right = the effective prompt to forward (original on pass, rewritten on transform)
-  private def resolveBefore(originalPrompt: ChatPrompt, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Either[GuardrailResult, ChatPrompt]] = {
-    originalProvider.guardrails.call(GuardrailsCallPhase.Before, originalPrompt.messages, originalProvider, chatClient, attrs).map {
-      case GuardrailResult.GuardrailPass => Right(originalPrompt)
-      case GuardrailResult.GuardrailTransform(newMessages) => Right(originalPrompt.copy(messages = newMessages.collect { case i: InputChatMessage => i }))
+  // Right = the effective prompt and body to forward (original on pass, rewritten on transform)
+  private def resolveBefore(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[GuardrailResult, (ChatPrompt, JsValue)]] = {
+    val suffix = suffixOf(kind, originalBody)
+    // judged as one more message of the caller, the last one
+    val messages = originalPrompt.messages ++ suffix.map(s => ChatMessage.userStrInput(s))
+    originalProvider.guardrails.call(GuardrailsCallPhase.Before, messages, originalProvider, chatClient, attrs).map {
+      case GuardrailResult.GuardrailPass => Right((originalPrompt, originalBody))
+      case GuardrailResult.GuardrailTransform(newMessages) =>
+        val inputs = newMessages.collect { case i: InputChatMessage => i }
+        if (suffix.isEmpty) Right((originalPrompt.copy(messages = inputs), originalBody))
+        // which one is the suffix can not be told anymore
+        else if (inputs.size != messages.size) Left(GuardrailResult.GuardrailError("the prompt and its suffix can not be told apart once rewritten"))
+        else Right((originalPrompt.copy(messages = inputs.init), originalBody.asObject ++ Json.obj("suffix" -> inputs.last.content)))
       case other => Left(other)
     }
   }
@@ -282,12 +296,12 @@ class ChatClientWithGuardrailsValidation(originalProvider: AiProvider, val chatC
   }
 
   override def invoke(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
-    resolveBefore(originalPrompt, attrs).flatMap {
+    resolveBefore(kind, originalPrompt, attrs, originalBody).flatMap {
       case Left(GuardrailResult.GuardrailError(err)) => Left(Json.obj("error" -> "bad_request", "error_description" -> err, "phase" -> "before")).vfuture
       case Left(GuardrailResult.GuardrailDenied(msg)) if originalProvider.guardrailsFailOnDeny => Left(Json.obj("error" -> "guardrail_denied", "error_description" -> msg, "phase" -> "before")).vfuture
       case Left(GuardrailResult.GuardrailDenied(msg)) => Right(deniedResponse(msg)).vfuture
       case Left(_) => Left(Json.obj("error" -> "bad_request", "error_description" -> "unexpected guardrail result", "phase" -> "before")).vfuture
-      case Right(effectivePrompt) => chatClient.invoke(kind, effectivePrompt, attrs, originalBody).flatMap {
+      case Right((effectivePrompt, effectiveBody)) => chatClient.invoke(kind, effectivePrompt, attrs, effectiveBody).flatMap {
         case Left(err) => Left(err).vfuture
         case Right(r) => runAfter(r, attrs)
       }
@@ -295,11 +309,11 @@ class ChatClientWithGuardrailsValidation(originalProvider: AiProvider, val chatC
   }
 
   override def invokeStream(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
-    resolveBefore(originalPrompt, attrs).flatMap {
+    resolveBefore(kind, originalPrompt, attrs, originalBody).flatMap {
       case Left(GuardrailResult.GuardrailError(err)) => Left(Json.obj("error" -> "bad_request", "error_description" -> err, "phase" -> "before")).vfuture
       case Left(GuardrailResult.GuardrailDenied(msg)) => Right(deniedResponse(msg).toSource(originalBody.select("model").asOpt[String].getOrElse("model"))).vfuture
       case Left(_) => Left(Json.obj("error" -> "bad_request", "error_description" -> "unexpected guardrail result", "phase" -> "before")).vfuture
-      case Right(effectivePrompt) => chatClient.invokeStream(kind, effectivePrompt, attrs, originalBody)
+      case Right((effectivePrompt, effectiveBody)) => chatClient.invokeStream(kind, effectivePrompt, attrs, effectiveBody)
     }
   }
 }

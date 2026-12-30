@@ -1,8 +1,8 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
-import com.cloud.apim.otoroshi.extensions.aigateway.providers.AzureOpenAiApi
-import com.cloud.apim.otoroshi.extensions.aigateway.{ChatMessage, ChatPrompt, LlmExtensionOneOtoroshiServerPerSuite}
+import com.cloud.apim.otoroshi.extensions.aigateway.providers.*
+import com.cloud.apim.otoroshi.extensions.aigateway.{ChatMessage, ChatOptions, ChatPrompt, LlmExtensionOneOtoroshiServerPerSuite}
 import otoroshi.env.Env
 import otoroshi.models.EntityLocation
 import otoroshi.next.models.*
@@ -53,6 +53,9 @@ class MaxTokensSuite extends LlmExtensionOneOtoroshiServerPerSuite {
   // the limit set on the provider itself, the way an operator caps what a provider may answer
   lazy val capped = provider("deepseek", Json.obj("max_tokens" -> 64))
 
+  // the same limit, written as a text
+  lazy val cappedText = provider("deepseek", Json.obj("max_tokens" -> " 64 "))
+
   lazy val mistral = provider("mistral")
 
   // the same providers behind the Anthropic messages api
@@ -76,7 +79,7 @@ class MaxTokensSuite extends LlmExtensionOneOtoroshiServerPerSuite {
   )
 
   lazy val setup: Unit = {
-    Seq(openai, compatible, deepseek, scaleway, capped, mistral).foreach { p =>
+    Seq(openai, compatible, deepseek, scaleway, capped, cappedText, mistral).foreach { p =>
       assert(client.forLlmEntity("providers").upsertEntity(p).awaitf(10.seconds).createdOrUpdated, s"${p.name} should be saved")
     }
     Seq(openai, compatible, deepseek, mistral).foreach { p =>
@@ -128,6 +131,26 @@ class MaxTokensSuite extends LlmExtensionOneOtoroshiServerPerSuite {
   test("the limit set on a provider reaches it under the name it was given") {
     setup
     assertEquals(limitsSent(capped, Json.obj()), Json.obj("max_tokens" -> 64))
+    assertEquals(limitsSent(cappedText, Json.obj()), Json.obj("max_tokens" -> 64))
+  }
+
+  test("a limit written as a text is read by every provider") {
+    val asText = Json.obj("model" -> "a-model", "prompt" -> "", "max_tokens" -> "256", "num_predict" -> "256", "max_completion_tokens" -> "256")
+    assertEquals(OpenAiChatClientOptions.fromJson(asText).max_tokens, Some(256))
+    assertEquals(AzureOpenAiChatClientOptions.fromJson(asText).max_tokens, Some(256))
+    assertEquals(MistralAiChatClientOptions.fromJson(asText).max_tokens, Some(256))
+    assertEquals(GroqChatClientOptions.fromJson(asText).max_tokens, Some(256))
+    assertEquals(CohereAiChatClientOptions.fromJson(asText).max_tokens, Some(256))
+    assertEquals(CloudflareChatClientOptions.fromJson(asText).max_tokens, Some(256))
+    assertEquals(OVHAiEndpointsChatClientOptions.fromJson(asText).max_tokens, Some(256))
+    assertEquals(XAiChatClientOptions.fromJson(asText).max_tokens, Some(256))
+    assertEquals(AnthropicChatClientOptions.fromJson(asText).max_tokens, 256)
+    assertEquals(OllamaAiChatClientOptions.fromJson(asText).num_predict, Some(256))
+    assertEquals(JlamaChatClientOptions.fromJson(asText).max_completion_tokens, Some(256))
+    // nothing to read is no limit
+    Seq(JsString(""), JsString("a lot"), JsNull, Json.obj()).foreach { v =>
+      assertEquals(ChatOptions.int(Json.obj("max_tokens" -> v), "max_tokens"), None, v.toString)
+    }
   }
 
   test("a request in the Anthropic format reaches each provider with the limit under the name it knows") {
