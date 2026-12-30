@@ -22,8 +22,8 @@ object WsMcpTransport {
 /**
  * MCP `Streamable HTTP` transport that uses Otoroshi's `env.Ws` (Play WS) as the HTTP
  * client. Behaviour mirrors `dev.langchain4j.mcp.client.transport.http.StreamableHttpMcpTransport`
- * but every request and response is traced (via `play.api.Logger` and, when `log = true`,
- * also via `println`) so it's easy to debug from inside Otoroshi.
+ * but every request and response is traced (via `play.api.Logger`, in debug, or in info
+ * when `log = true`) so it's easy to debug from inside Otoroshi.
  *
  * Only the main POST channel is supported — there is no subsidiary GET-SSE listener.
  *
@@ -52,8 +52,8 @@ class WsMcpTransport(
   private val closed = new AtomicBoolean(false)
 
   private def trace(msg: => String): Unit = {
-    if (log) println(s"[$name] $msg")
-    if (logger.isDebugEnabled) logger.debug(s"[$name] $msg")
+    if (log) logger.info(s"[$name] $msg")
+    else if (logger.isDebugEnabled) logger.debug(s"[$name] $msg")
   }
 
   override def start(handler: McpOperationHandler): Unit = {

@@ -612,38 +612,6 @@ class AgentRunner(env: Env) {
       }
     }
   }
-
-  def test(): Unit = {
-
-    val math_tutor_agent = AgentConfig(
-      name = "Math Tutor",
-      description = "Specialist agent for math questions",
-      instructions = Seq("You provide help with math problems. Explain your reasoning at each step and include examples"),
-      mcpConnectors = Seq.empty,
-    )
-
-    val history_tutor_agent = AgentConfig(
-      name = "History Tutor",
-      description = "Specialist agent for historical questions",
-      instructions = Seq("You provide assistance with historical queries. Explain important events and context clearly."),
-      mcpConnectors = Seq.empty,
-    )
-
-    val triage_agent = AgentConfig(
-      name = "Triage Agent",
-      instructions = Seq("You determine which agent to use based on the user's homework question"),
-      handoffs = Seq(
-        math_tutor_agent.toHandoff(),
-        history_tutor_agent.toHandoff(),
-      ),
-      mcpConnectors = Seq.empty,
-    )
-
-    run(triage_agent, AgentInput.from("who was the first president of the united states?"), AgentRunConfig(provider = "provider_10bbc76d-7cd8-4cb7-b760-61e749a1b691".some), wfr = None).map {
-      case Left(err) => println(s"test error: ${err.prettify}")
-      case Right(resp) => println(s"resp: ${resp}")
-    }
-  }
 }
 
 // One of the paths the agent router chooses from, offered to the model as a tool

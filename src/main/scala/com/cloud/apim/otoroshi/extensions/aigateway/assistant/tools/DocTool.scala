@@ -37,16 +37,10 @@ class DocTool extends AssistantTool {
     val topic = arguments.select("topic").asOpt[String].map(_.trim).filter(_.nonEmpty)
     val url = arguments.select("url").asOpt[String].map(_.trim).filter(_.nonEmpty)
 
-    println(s"call tool 'doc': ${url} - ${topic}")
-
-    val resultF = if (topic.isDefined && url.isDefined) Future.successful("Error: provide either 'topic' or 'url', not both.")
+    if (topic.isDefined && url.isDefined) Future.successful("Error: provide either 'topic' or 'url', not both.")
     else url match {
       case Some(u) => fetchUrl(u)(using ec, ctx.env)
       case None => Future.successful(renderStartingPoints(topic))
-    }
-    resultF.map { response =>
-      println(s"call tool 'doc' response: ${response}\n\n----------------------------------\n\n")
-      response
     }
   }
 

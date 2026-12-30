@@ -37,12 +37,12 @@ Beyond audit events, every AI and MCP operation also feeds Otoroshi's always-on 
 | `usage` | object | Token usage (`prompt_tokens`, `generation_tokens`, `reasoning_tokens`) |
 | `error` | object/null | Error details if the request failed, `null` on success |
 | `consumed_using` | string | The type of operation (see below) |
-| `user` | object/null | The authenticated user, if any |
-| `apikey` | object/null | The API key used, if any |
-| `route` | object/null | The Otoroshi route that handled the request |
+| `user` | object/null | The authenticated user, if any: `name`, `email`, `profile`, `tags`, and in `metadata` the data Otoroshi holds on it |
+| `apikey` | object/null | The API key used, if any: `clientId`, `clientName`, `metadata`, `tags` and its location (`_loc`) |
+| `route` | object/null | The Otoroshi route that handled the request, its credentials masked |
 | `input_prompt` | array/object | The input prompt or request body |
 | `output` | object/array | The LLM response |
-| `provider_details` | object | Full provider configuration |
+| `provider_details` | object | Full provider configuration, its credentials masked |
 | `impacts` | object/null | Ecological impact data (if [enabled](/docs/reporting/ecological)) |
 | `costs` | object/null | Cost tracking data (if [enabled](/docs/cost-optimizations/cost-tracking)) |
 | `budgets` | object/null | Budget consumption data (if [enabled](/docs/cost-optimizations/budgets)) |

@@ -45,6 +45,8 @@ LLM-specific data is also added to the standard Otoroshi `GatewayEvent` (see [Re
 
 `LLMUsageAudit`, `McpAudit` and `McpClientAudit` all carry a `request_id` field (the Otoroshi request snowflake, also exposed as the `GatewayEvent` `@id`). Within a single request you can therefore correlate the chat completion (`LLMUsageAudit`), the MCP tool calls made to upstream servers (`McpClientAudit`), and any call served by an exposed MCP server (`McpAudit`) — all by joining on `request_id`.
 
+They also name the caller and the route the same way, in `user`, `apikey` and `route`. The user and the API key are described by what identifies them, their metadata and their tags, not by the whole entity. The credentials found in the route and in the provider are replaced by `**redacted**`; in a URL, only the user and password part and the query parameters that hold a credential are.
+
 ## Real-time MCP metrics
 
 In addition to audit events, MCP calls feed Otoroshi's real-time metrics (exposed via Otoroshi's metrics endpoint — Prometheus / JSON export). Unlike audit events, **metrics are always on** when Otoroshi metrics are enabled — they do **not** require the `emit_audit_events` / `audit_events` opt-in flags (those only control the detailed audit events).

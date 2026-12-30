@@ -19,7 +19,6 @@ object WasmGuardrail {
       GuardrailResult.GuardrailError(err.stringify)
     case Right(output) => {
       val out = output._1
-      println(s"the guardrail ${from} function output is: '${out}'")
       out match {
         case "pass" => GuardrailResult.GuardrailPass
         case "true" => GuardrailResult.GuardrailPass

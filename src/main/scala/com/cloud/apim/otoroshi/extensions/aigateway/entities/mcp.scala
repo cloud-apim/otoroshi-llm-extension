@@ -266,9 +266,9 @@ object McpClientAudit {
         "duration" -> duration,
         "status" -> (if (error.isEmpty) "success" else "error"),
         "error" -> error.map(_.json).getOrElse(JsNull).asValue,
-        "user" -> user.map(_.json).getOrElse(JsNull).asValue,
-        "apikey" -> apikey.map(_.json).getOrElse(JsNull).asValue,
-        "route" -> route.map(_.json).getOrElse(JsNull).asValue,
+        "user" -> EventCaller.user(user),
+        "apikey" -> EventCaller.apikey(apikey),
+        "route" -> EventCaller.route(route),
       )
     }.toAnalytics()
   }
@@ -361,7 +361,7 @@ case class McpConnector(
       // clientPool(attrs)
     } else {
       McpConnector.connectorsCache.get(id).foreach { cli =>
-        println(s"closing mcp connector: ${id}")
+        AiExtension.logger.debug(s"closing mcp connector: ${id}")
         cli._1.asScala.map(_.close())
         McpConnector.connectorsCache.remove(id)
       }
@@ -567,7 +567,7 @@ case class McpConnector(
   }
 
   private def buildClient(attrs: TypedMap)(using ec: ExecutionContext, env: Env): McpClient = {
-    println(s"building McpClient for ${name}")
+    AiExtension.logger.debug(s"building McpClient for ${name}")
     if (transport.kind == McpConnectorTransportKind.Meta) {
       return new MetaMcpClient(this, env, ec)
     }
@@ -607,7 +607,6 @@ case class McpConnector(
       }
       case McpConnectorTransportKind.HttpLangchain => {
         val opts = finaltransport.sseOptions
-        println(s"targeting url: ${opts.url}")
         new StreamableHttpMcpTransport.Builder()
           .url(opts.url)
           .customHeaders(headers.asJava)
@@ -797,7 +796,7 @@ case class McpConnector(
           f(cli)
         } finally {
           try cli.close() catch {
-            case t: Throwable => println(s"failed to close one-shot mcp client '${id}': ${t.getMessage}")
+            case t: Throwable => AiExtension.logger.warn(s"failed to close one-shot mcp client '${id}': ${t.getMessage}")
           }
         }
       }
@@ -1282,7 +1281,7 @@ object McpSupport {
         ext.states.mcpConnector(connectorId) match {
           case None => (s"undefined mcp connector ${connectorId}", toolCall).some.vfuture
           case Some(function) => {
-            println(s"calling mcp function '${functionName}' with args: '${toolCall.function.arguments}'")
+            AiExtension.logger.debug(s"calling mcp function '${functionName}'")
             function.call(functionName, toolCall.function.arguments, attrs).map { r =>
               (r, _toolCall).some
             }
@@ -1326,7 +1325,7 @@ object McpSupport {
         ext.states.mcpConnector(connectorId) match {
           case None => (s"undefined mcp connector ${connectorId}", toolCall).some.vfuture
           case Some(function) => {
-            println(s"calling mcp function '${functionName}' with args: '${args}'")
+            AiExtension.logger.debug(s"calling mcp function '${functionName}'")
             function.call(functionName, args, attrs).map { r =>
               (r, toolCall).some
             }
@@ -1361,7 +1360,7 @@ object McpSupport {
         ext.states.mcpConnector(connectorId) match {
           case None => (s"undefined mcp connector ${connectorId}", toolCall).some.vfuture
           case Some(function) => {
-            println(s"calling mcp function '${functionName}' with args: '${toolCall.function.arguments}'")
+            AiExtension.logger.debug(s"calling mcp function '${functionName}'")
             function.call(functionName, toolCall.function.arguments, attrs).map { r =>
               (r, toolCall).some
             }

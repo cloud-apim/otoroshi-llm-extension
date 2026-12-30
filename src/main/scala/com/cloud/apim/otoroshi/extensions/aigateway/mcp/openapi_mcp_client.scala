@@ -12,6 +12,7 @@ import dev.langchain4j.service.tool.ToolExecutionResult
 import otoroshi.env.Env
 import otoroshi.utils.RegexPool
 import otoroshi.utils.syntax.implicits.*
+import otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension
 import play.api.libs.json.*
 
 import java.{util => ju}
@@ -264,7 +265,7 @@ class OpenApiMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) 
       }
     } catch {
       case t: Throwable =>
-        println(s"[openapi-mcp ${connector.id}] failed to list tools: ${t.getMessage}")
+        AiExtension.logger.warn(s"[openapi-mcp ${connector.id}] failed to list tools: ${t.getMessage}")
         ju.Collections.emptyList()
     }
   }
