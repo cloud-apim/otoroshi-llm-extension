@@ -260,9 +260,15 @@ class AzureOpenAiApi(val resourceName: String, val deploymentId: String, val ver
       })
   }
 
+  // the last round of a call with tools: the model has to answer with what it has, none of its tools would be run
+  private def lastRound(body: Option[JsValue]): Option[JsValue] = body.map {
+    case obj: JsObject if obj.select("tools").asOpt[JsArray].exists(_.value.nonEmpty) => obj ++ Json.obj("tool_choice" -> "none")
+    case other => other
+  }
+
   override def callWithToolSupport(method: String, path: String, body: Option[JsValue], mcpConnectors: Seq[String], attrs: TypedMap, nameToFunction: Map[String, String], maxCalls: Int, currentCallCounter: Int, acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, AzureOpenAiApiResponse]] = {
     if (currentCallCounter >= maxCalls) {
-      return call(method, path, body, acc)
+      return call(method, path, lastRound(body), acc)
     }
     // TODO: accumulate consumptions ???
     if (body.flatMap(_.select("tools").asOpt[JsArray]).exists(_.value.nonEmpty)) {
@@ -279,7 +285,7 @@ class AzureOpenAiApi(val resourceName: String, val deploymentId: String, val ver
                   // val newMessages: Seq[JsValue] = messages.map(_.json) ++ callResps
                   val newMessages: Seq[JsValue] = messages ++ callResps
                   val newBody = body.asObject ++ Json.obj("messages" -> JsArray(newMessages))
-                  callWithToolSupport(method, path, newBody.some, mcpConnectors, attrs, nameToFunction, maxCalls, currentCallCounter, acc)
+                  callWithToolSupport(method, path, newBody.some, mcpConnectors, attrs, nameToFunction, maxCalls, currentCallCounter + 1, acc)
                 }
             }
           }
@@ -336,7 +342,7 @@ class AzureOpenAiApi(val resourceName: String, val deploymentId: String, val ver
 
   override def streamWithToolSupport(method: String, path: String, body: Option[JsValue], mcpConnectors: Seq[String], attrs: TypedMap, nameToFunction: Map[String, String], maxCalls: Int, currentCallCounter: Int, acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, (Source[AzureOpenAiChatResponseChunk, ?], WSResponse)]] = {
     if (currentCallCounter >= maxCalls) {
-      return stream(method, path, body, acc)
+      return stream(method, path, lastRound(body), acc)
     }
     if (body.flatMap(_.select("tools").asOpt[JsArray]).exists(_.value.nonEmpty)) {
       val messages = body.get.select("messages").asOpt[Seq[JsObject]].getOrElse(Seq.empty) //.map(v => v.flatMap(o => ChatMessage.format.reads(o).asOpt)).getOrElse(Seq.empty)
@@ -381,7 +387,7 @@ class AzureOpenAiApi(val resourceName: String, val deploymentId: String, val ver
                   // val newMessages: Seq[JsValue] = messages.map(_.json) ++ callResps
                   val newMessages: Seq[JsValue] = messages ++ callResps
                   val newBody = body.get.asObject ++ Json.obj("messages" -> JsArray(newMessages))
-                  streamWithToolSupport(method, path, newBody.some, mcpConnectors, attrs, nameToFunction, maxCalls, currentCallCounter, acc)
+                  streamWithToolSupport(method, path, newBody.some, mcpConnectors, attrs, nameToFunction, maxCalls, currentCallCounter + 1, acc)
                 }
               Source.future(a)
                 .flatMapConcat {
@@ -421,6 +427,7 @@ object AzureOpenAiChatClientOptions {
       allowConfigOverride = json.select("allow_config_override").asOptBoolean.getOrElse(true),
       mcpIncludeFunctions = json.select("mcp_include_functions").asOpt[Seq[String]].getOrElse(Seq.empty),
       mcpExcludeFunctions = json.select("mcp_exclude_functions").asOpt[Seq[String]].getOrElse(Seq.empty),
+      maxFunctionCalls = json.select("max_function_calls").asOpt[Int].getOrElse(10),
       responses = json.select("responses").asOpt[Boolean].getOrElse(false),
     )
   }
