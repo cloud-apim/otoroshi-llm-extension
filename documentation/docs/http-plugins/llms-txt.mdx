@@ -20,6 +20,9 @@ The **LLMs.txt Accept Markdown** plugin implements the [llms.txt standard](https
 
 Variant path resolutions are **cached** to avoid repeated lookups.
 
+The variants are requested the way Otoroshi sends the page itself: with the headers and the cookies of the request,
+except the session cookies of Otoroshi, and with the TLS settings of the target of the route.
+
 ## Plugin configuration
 
 ```js
