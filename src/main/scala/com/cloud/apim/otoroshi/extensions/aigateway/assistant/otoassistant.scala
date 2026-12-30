@@ -153,6 +153,7 @@ object OtoroshiAssistant {
       |    KEY.allow_api_usage`,
       |    KEY.allow_api_write`,
       |    KEY.allow_api_delete`,
+      |    KEY.mcp_endpoint_apikeys`,
       |  ],
       |  schema: {
       |    [KEY.enabled`]: {
@@ -196,6 +197,15 @@ object OtoroshiAssistant {
       |    [KEY.allow_api_delete`]: {
       |      type: 'bool',
       |      props: { label: 'Allow admin. api delete' },
+      |    },
+      |    [KEY.mcp_endpoint_apikeys`]: {
+      |      type: 'array',
+      |      props: {
+      |        label: 'MCP endpoint apikeys',
+      |        help: 'The apikeys that the routes with the plugin "Otoroshi Assistant MCP Endpoint" can use whatever their rights, in the organization and the teams of the apikey. Without it, a route only uses an apikey that gives no right outside of its own organization and teams',
+      |        valuesFrom: "/bo/api/proxy/apis/apim.otoroshi.io/v1/apikeys",
+      |        transformer: (item) => ({ label: item.clientName, value: item.clientId }),
+      |      },
       |    },
       |  }
       |}""".stripMargin.replace("KEY", "`extensions.${extensionId.replace(/\\./g, '_')}.otoroshiassistant")
@@ -256,9 +266,12 @@ class OtoroshiAssistant(env: Env, ext: AiExtension) {
   private def gc = {
     env.datastores.globalConfigDataStore.latest()(using env.otoroshiExecutionContext, env)
   }
-  private def config: AssistantConfiguration = {
-    AssistantConfiguration.fromJson(gc.extensions.get("cloud-apim_extensions_LlmExtension").flatMap(_.select("otoroshiassistant").asOpt[JsObject]).getOrElse(Json.obj()))
-  }
+  private def settings: JsObject =
+    gc.extensions.get("cloud-apim_extensions_LlmExtension").flatMap(_.select("otoroshiassistant").asOpt[JsObject]).getOrElse(Json.obj())
+  private def config: AssistantConfiguration = AssistantConfiguration.fromJson(settings)
+
+  // the api keys the routes with the mcp endpoint of the assistant can use whatever their rights
+  def mcpEndpointApikeys: Seq[String] = settings.select("mcp_endpoint_apikeys").asOpt[Seq[String]].getOrElse(Seq.empty)
 
   // only the one named in the settings: what it answers is run with the rights of whoever talks to the assistant
   def assistantProvider: Option[AiProvider] = {

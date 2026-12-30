@@ -56,6 +56,7 @@ The assistant is configured in the global Otoroshi configuration (Danger Zone), 
 | **Allow admin. api usage** | Master switch for the `execute` tool. When off, the model can still answer with `search` and `doc`, but cannot call the admin API. |
 | **Allow admin. api write** | When off, the assistant cannot perform `POST` / `PUT` / `PATCH` calls. |
 | **Allow admin. api delete** | When off, the assistant cannot perform `DELETE` calls. |
+| **MCP endpoint apikeys** | The api keys that routes can use in the [MCP endpoint](#mcp-endpoint) whatever their rights. Empty by default. |
 
 Once enabled, save the configuration and refresh any backoffice page. The floating button appears in the bottom-right corner.
 
@@ -70,6 +71,19 @@ The `execute` tool calls the admin API with the api key of the settings, for the
 - the calls work in the organization selected in the backoffice. A super admin, who has none to select, sees every organization with an api key without limits, and works in the organization `default` with an api key that has some.
 
 The events of the admin API name the user, as for a change made in a page of the backoffice. The calls to the LLM provider are the ones of the user too: they count in the budgets of the user, and a persistent memory set on the provider keeps the conversations of each user apart.
+
+## MCP endpoint
+
+The plugin **Cloud APIM - Otoroshi Assistant MCP Endpoint** exposes the tools of the assistant (`search`, `doc`, `doc_search`, `execute`) on a route, as an MCP server over Streamable HTTP. It has its own settings: the three *allow admin. api* switches, off by default, and the id of the api key used by `execute`.
+
+There is no backoffice user behind such a call: whoever can call the route gets the rights of its api key, so protect the route like the admin API itself. As the api key is chosen by whoever writes the route, `execute` only uses one that:
+
+- is in the organization of the route (or in every organization, `*`) and in all the teams of the route (or in every team);
+- gives no right outside of this organization and of these teams, once its `otoroshi-access-rights` metadata is read. For a route of the team `billing` of the organization `acme`, that is `[{"tenant": "acme:rw", "teams": ["billing:rw"]}]` or less.
+
+An api key with more rights (one without the `otoroshi-access-rights` metadata has all of them), a route of every organization or of every team, and the personal admin api key of a user need a super admin to add the api key to **MCP endpoint apikeys** in the danger zone. The first rule still applies to these api keys. Without an api key, or with one that cannot be used, `execute` answers with an error and the other tools keep working.
+
+The calls work in the organization of the route.
 
 ## How to use
 
@@ -99,7 +113,7 @@ Examples of prompts that work well:
 
 ## Limitations
 
-- The assistant runs inside the Otoroshi backoffice and is meant for interactive use; there is no programmatic API exposed to other consumers (use the [LLM gateway](/docs/llm-gateway/philosophy) for that).
+- The assistant runs inside the Otoroshi backoffice and is meant for interactive use; there is no programmatic API to talk to it (use the [LLM gateway](/docs/llm-gateway/philosophy) for that). Its tools can be exposed to your own agents with the [MCP endpoint](#mcp-endpoint).
 - The OpenAPI catalog is cached for 10 minutes. If you install a new extension, the assistant's `search` tool will pick it up after the cache expires (or restart the instance to force-refresh).
 - The `execute` tool runs requests **sequentially**, not in parallel. Each tool turn can run a batch of requests, but inside a batch they are pipelined to keep `${...}` references deterministic.
 - Conversations are not persisted server-side — clearing the chat or refreshing the page resets the context.

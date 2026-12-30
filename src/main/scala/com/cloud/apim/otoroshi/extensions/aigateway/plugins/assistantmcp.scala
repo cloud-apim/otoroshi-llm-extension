@@ -114,7 +114,11 @@ object AssistantMcpEndpointConfig {
     ),
     "cache_ttl_ms" -> Json.obj("type" -> "number", "label" -> "Cacheable results TTL in ms (2026-07-28)"),
     "provider" -> Json.obj("type" -> "string", "label" -> "LLM provider ref (unused by tools but kept for parity with the assistant config)"),
-    "apikey" -> Json.obj("type" -> "string", "label" -> "Admin API key id (used by the 'execute' tool to call Otoroshi admin API)"),
+    "apikey" -> Json.obj(
+      "type" -> "string",
+      "label" -> "Admin API key id (used by the 'execute' tool to call Otoroshi admin API)",
+      "props" -> Json.obj("help" -> "in the organization and the teams of the route, with no right outside of them. A super admin can allow other ones in the danger zone (Otoroshi Assistant)"),
+    ),
     "max_tool_calls" -> Json.obj("type" -> "number", "label" -> "Max tool calls"),
     "allow_api_usage" -> Json.obj("type" -> "bool", "label" -> "Allow admin API usage (gate the 'execute' tool)"),
     "allow_api_write" -> Json.obj("type" -> "bool", "label" -> "Allow admin API writes (POST/PUT/PATCH)"),
