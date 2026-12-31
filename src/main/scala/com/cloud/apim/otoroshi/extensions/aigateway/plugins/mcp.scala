@@ -7,8 +7,8 @@ import org.apache.pekko.stream.{Materializer, OverflowStrategy}
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.ChatMessage
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.{GuardrailItem, GuardrailResult, Guardrails}
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{EventCaller, McpApp, McpConnector, McpConnectorRules, McpConnectorTransport, McpConnectorTransportKind, McpSupport, McpVirtualServer}
-import com.cloud.apim.otoroshi.extensions.aigateway.mcp.McpProtocol
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{EventCaller, LlmToolFunction, McpApp, McpConnector, McpConnectorRules, McpSupport, McpVirtualServer}
+import com.cloud.apim.otoroshi.extensions.aigateway.mcp.{McpProtocol, MetaMcpClient, MetaMcpTools, MetaServer, MetaTool}
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.{McpItemFilters, McpRestrictions}
 import dev.langchain4j.agent.tool.ToolSpecification
 import dev.langchain4j.mcp.client.McpResourceContents
@@ -1794,6 +1794,20 @@ object McpAuditHelper {
       ) ++ extra
     }.toAnalytics()
   }
+
+  // `execute` (meta mode) is one message for the calls of several tools: each of them leaves the events a message of its
+  // own would have left, `meta` being its transport
+  def emitMetaCall(config: McpProxyEndpointConfig, tool: String, arguments: JsObject, result: Try[Either[String, JsObject]], duration: Long, attrs: TypedMap)(using env: Env): Unit = if (config.emitAuditEvents) {
+    val message = Json.obj("method" -> "tools/call", "params" -> Json.obj("name" -> tool, "arguments" -> arguments))
+    val outcome = result.toEither.left.map(_.getMessage).flatten
+    val response = outcome match {
+      case Left(reason)   => McpProtocol.jsonRpcError(JsNull, McpProtocol.ErrorCodes.InternalError, reason)
+      case Right(payload) => McpProtocol.jsonRpcResult(JsNull, payload)
+    }
+    val error = outcome.left.toOption
+    emit("tools/call", JsNull, message, duration, "meta", error, attrs, response, extra = identityOf(message, attrs) ++ ClientHints.current(attrs) ++ clientIpOf(attrs))
+    if (config.capturePayloads) emitPayload("tools/call", message, response, duration, error, config, attrs)
+  }
 }
 
 /**
@@ -2037,34 +2051,55 @@ object McpProxyLogic {
 
   private def textPayload(res: String): JsObject = Json.obj("content" -> Json.arr(Json.obj("type" -> "text", "text" -> res)))
 
-  // Full "tools" array: local tool functions + every mcp connector's tools.
-  // Tool-surface connectors. In meta mode the referenced connectors are folded into a single synthetic
-  // Meta connector exposing the 5 virtualization tools (list_servers / list_tools / get_tool_schema /
-  // search_tools / execute) - same behavior as a Meta connector. Local functions stay listed directly,
-  // and resources/prompts are not affected.
-  private def toolConnectors(config: McpProxyEndpointConfig)(using env: Env): Seq[McpConnector] = {
+  // the local tool functions of the server the caller can see
+  private def ownFunctions(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env): Seq[LlmToolFunction] = {
     val ext = env.adminExtensions.extension[AiExtension].get
-    if (config.exposeAsMeta) {
-      Seq(McpConnector(
-        id = s"vs-meta-${(config.mcpRefs.mkString("|") + config.metaSemanticSearch).sha256}",
-        enabled = true,
-        name = "meta",
-        transport = McpConnectorTransport(
-          kind = McpConnectorTransportKind.Meta,
-          options = Json.obj("connectors" -> config.mcpRefs, "semantic_search_enabled" -> config.metaSemanticSearch)
-        )
-      ))
-    } else {
-      config.mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(config.applyFiltersTo)
+    lazy val ctx = McpConnectorRules.context(attrs)
+    config.functionRefs.flatMap(r => ext.states.toolFunction(r)).filter(f => config.exposesFunction(f.name, ctx))
+  }
+
+  // In meta mode, the tools of the connectors are behind the 5 virtualization tools (list_servers / list_tools /
+  // get_tool_schema / search_tools / execute), as the ones of a Meta connector. Local functions stay listed directly,
+  // and resources/prompts are not affected.
+  private def isMetaTool(config: McpProxyEndpointConfig, name: String, attrs: TypedMap)(using env: Env): Boolean =
+    config.exposeAsMeta && MetaMcpClient.toolSpecsByName.contains(name) && !ownFunctions(config, attrs).exists(_.name == name)
+
+  private def metaTools(config: McpProxyEndpointConfig)(using env: Env, ec: ExecutionContext): MetaMcpTools = {
+    val ext = env.adminExtensions.extension[AiExtension].get
+    val connectors = config.mcpRefs.flatMap(r => ext.states.mcpConnector(r)).filter(_.enabled)
+    new MetaMcpTools(connectors.map(c => new MetaConnector(config, c)), config.metaSemanticSearch)
+  }
+
+  // A connector of a server in meta mode. Its tools are the ones of this server with nothing but the connector, out of the
+  // meta mode: they have the names, the restrictions, the limits, the cache and the controls the server gives them.
+  private class MetaConnector(config: McpProxyEndpointConfig, connector: McpConnector)(using env: Env, ec: ExecutionContext) extends MetaServer {
+    private val alone = config.copy(exposeAsMeta = false, functionRefs = Seq.empty, mcpRefs = Seq(connector.id))
+    override def name: String = connector.name
+    override def description: String = connector.description
+    // not told to a caller who can use none of its tools. When they can not be listed, `list_tools` says why
+    override def listed(attrs: TypedMap): Future[Boolean] = toolsList(alone, attrs).map(_.nonEmpty).recover { case _ => true }
+    override def tools(attrs: TypedMap): Future[Seq[MetaTool]] = toolsList(alone, attrs).map(_.map { t =>
+      new MetaTool((t \ "name").asOpt[String].getOrElse(""), (t \ "description").asOpt[String].getOrElse(""), (t \ "inputSchema").asOpt[JsValue].getOrElse(Json.obj()))
+    })
+    override def call(tool: String, arguments: JsValue, attrs: TypedMap): Future[Either[String, JsValue]] = {
+      val args = arguments.asOpt[JsObject].getOrElse(Json.obj())
+      val start = System.currentTimeMillis()
+      callTool(alone, tool, args, attrs).map {
+        case Left(unknown) if unknown == tool => Left(s"unknown tool '$tool'")
+        case other                            => other
+      }.andThen {
+        case result => McpAuditHelper.emitMetaCall(config, tool, args, result, System.currentTimeMillis() - start, attrs)
+      }.map(_.flatMap { payload =>
+        val text = resultText(payload)
+        if ((payload \ "isError").asOpt[Boolean].contains(true)) Left(text)
+        else Right((payload \ "structuredContent").asOpt[JsObject].getOrElse(if (text.isEmpty) payload else MetaMcpClient.resultOf(text)))
+      })
     }
   }
 
+  // Full "tools" array: local tool functions + every mcp connector's tools.
   def toolsList(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Seq[JsValue]] = {
-    val ext = env.adminExtensions.extension[AiExtension].get
-    lazy val ctx = McpConnectorRules.context(attrs)
-    val functions = config.functionRefs.flatMap(r => ext.states.toolFunction(r)).filter(f => config.exposesFunction(f.name, ctx))
-    val mcpConnectors = toolConnectors(config)
-    val localThunks: Seq[JsValue] = functions.map { wf =>
+    val localThunks: Seq[JsValue] = ownFunctions(config, attrs).map { wf =>
       val required: JsArray = wf.required.map(v => JsArray(v.map(_.json))).getOrElse(JsArray(wf.parameters.value.keySet.toSeq.map(_.json)))
       Json.obj(
         "name" -> wf.name,
@@ -2075,7 +2110,8 @@ object McpProxyLogic {
         wf.annotations.map(v => Json.obj("annotations" -> v)).getOrElse(Json.obj()) ++
         wf.meta.map(v => Json.obj("_meta" -> v)).getOrElse(Json.obj())
     }
-    Future.sequence(mcpConnectors.map { c =>
+    val connectorTools: Future[Seq[Seq[JsValue]]] = if (config.exposeAsMeta) Future.successful(Seq(MetaMcpClient.toolSpecs.map(McpSupport.toolSpecToJson)))
+    else Future.sequence(itemConnectors(config).map { c =>
       val listed = if (c.isRawHttpTransport) {
         c.rawListTools(attrs).map(_.map(_.asInstanceOf[JsValue])).recoverWith { case _ => c.listTools(attrs).map(_.map(McpSupport.toolSpecToJson)) }
       } else {
@@ -2086,8 +2122,8 @@ object McpProxyLogic {
         case None           => listed
         case Some(exposure) => listed.map(exposure.expose)
       }
-    }).flatMap { perConnector =>
-      val granted = config.grantedScopes(attrs)
+    })
+    connectorTools.flatMap { perConnector =>
       // for ChatGPT, every tool is listed with the scopes it needs: calling one without them asks for them
       // a tool the api key of the caller may not use is not listed at all: no scope would open it
       val afterScope = (localThunks ++ perConnector.flatten).filter {
@@ -2156,8 +2192,9 @@ object McpProxyLogic {
       .getOrElse("anon")
   }
 
-  // The server a tool is counted for: the virtual server, else what tells the config of a plugin from another
-  private def rateLimitIdent(config: McpProxyEndpointConfig): String =
+  // The server the calls of a tool are counted for, and their results kept for: the virtual server, else what tells the
+  // config of a plugin from another
+  private def serverIdent(config: McpProxyEndpointConfig): String =
     config.resolvedFrom.getOrElse(s"${ztIdent(config)}|${config.name.getOrElse("")}").sha256.take(16)
 
   // Per-tool, per-consumer fixed-window (60s) rate limit of a server, backed by the shared datastore (cluster-wide).
@@ -2167,7 +2204,7 @@ object McpProxyLogic {
     else if (limit <= 0L) Future.successful(true)
     else {
       val window = System.currentTimeMillis() / 60000L
-      val key = s"${env.storageRoot}:llmext:mcp:rl:${rateLimitIdent(config)}:${consumerKey(attrs)}:$name:$window"
+      val key = s"${env.storageRoot}:llmext:mcp:rl:${serverIdent(config)}:${consumerKey(attrs)}:$name:$window"
       env.datastores.rawDataStore.incrby(key, 1L).flatMap { count =>
         (if (count == 1L) env.datastores.rawDataStore.pexpire(key, 60000L) else Future.successful(true)).map(_ => count <= limit)
       }
@@ -2180,9 +2217,10 @@ object McpProxyLogic {
   // guardrails don't re-run on every hit.
   private def cachedCallTool(config: McpProxyEndpointConfig, name: String, arguments: JsObject, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Either[String, JsObject]] = {
     val ttl = config.toolCacheTtls.get(name).orElse(config.toolCacheTtls.get("*")).getOrElse(0L)
-    if (ttl <= 0L) securedCallTool(config, name, arguments, attrs)
+    // what a meta tool answers depends on the caller
+    if (ttl <= 0L || isMetaTool(config, name, attrs)) securedCallTool(config, name, arguments, attrs)
     else {
-      val ident = ztIdent(config)
+      val ident = s"${serverIdent(config)}|${ztIdent(config)}"
       val key = s"${env.storageRoot}:llmext:mcp:cache:${(ident + "|" + name + "|" + arguments.stringify).sha256}"
       def computeAndStore(): Future[Either[String, JsObject]] =
         securedCallTool(config, name, arguments, attrs).flatMap {
@@ -2202,7 +2240,7 @@ object McpProxyLogic {
   // The cache is shared by the callers, and a rule can refuse a tool to some of them: with rules, a cached result is only
   // given to a caller the tool is listed to
   private def rulesAllowCached(config: McpProxyEndpointConfig, name: String, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Boolean] = {
-    val ruled = (config.filters ++ toolConnectors(config).flatMap(_.filters)).exists(_.hasToolRules)
+    val ruled = (config.filters ++ itemConnectors(config).flatMap(_.filters)).exists(_.hasToolRules)
     if (!ruled) Future.successful(true)
     else toolsList(config, attrs).map(_.exists(t => (t \ "name").asOpt[String].contains(name)))
   }
@@ -2253,7 +2291,6 @@ object McpProxyLogic {
   // → per-tool result cache (wrapping execution + result scan + result redaction).
   def callTool(config: McpProxyEndpointConfig, name: String, arguments: JsObject, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Either[String, JsObject]] = {
     val z = config.zeroTrust
-    val granted = config.grantedScopes(attrs)
     // a tool the api key may not use is unknown to it, as a tool hidden by scopes is
     if (!config.keyAllowsTool(name, attrs)) Future.successful(Left(name))
     else if (!config.toolAllowedFor(name, attrs)) Future.successful(if (config.chatgptCompat) Right(config.copy(authPrmUrl = config.authPrmUrl.map(u =>
@@ -2264,6 +2301,8 @@ object McpProxyLogic {
         val redactedArgs = if (z.redactArguments && z.redactionActive) McpRedaction.redactJson(arguments, z).asOpt[JsObject].getOrElse(arguments) else arguments
         rateLimitAllows(config, name, attrs).flatMap {
           case false => Future.successful(Left(s"rate limit exceeded for tool '$name'"))
+          // the calls it carries come here one by one, and are counted, cached and scanned then
+          case true if name == "execute" && isMetaTool(config, name, attrs) => callToolInternal(config, name, redactedArgs, attrs)
           // the quotas of the tool calls of the consumer, when a plugin of the route says them (McpToolsQuota)
           case true  => McpToolsQuota.allows(attrs).flatMap {
             case Some(reason) => Future.successful(Left(reason))
@@ -2311,16 +2350,17 @@ object McpProxyLogic {
   }
 
   private def callToolInternal(config: McpProxyEndpointConfig, name: String, arguments: JsObject, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Either[String, JsObject]] = {
-    val ext = env.adminExtensions.extension[AiExtension].get
-    lazy val ctx = McpConnectorRules.context(attrs)
-    val functions = config.functionRefs.flatMap(r => ext.states.toolFunction(r)).filter(f => config.exposesFunction(f.name, ctx))
-    val functionsMap = functions.map(f => (f.name, f)).toMap
+    val functionsMap = ownFunctions(config, attrs).map(f => (f.name, f)).toMap
     functionsMap.get(name) match {
       case Some(function) if config.structuredResults => function.callDetailed(arguments.stringify, attrs).map(res => Right(structuredPayload(res)))
       case Some(function) => function.call(arguments.stringify, attrs).map(res => Right(textPayload(res)))
+      case None if isMetaTool(config, name, attrs) => metaTools(config).call(name, arguments, attrs).map { case (isError, text) =>
+        Right(textPayload(text) ++ (if (isError) Json.obj("isError" -> true) else Json.obj()))
+      }
+      case None if config.exposeAsMeta => Future.successful(Left(name))
       case None =>
-        val mcpConnectors = toolConnectors(config)
-        if (config.connectorOptions.nonEmpty && !config.exposeAsMeta) {
+        val mcpConnectors = itemConnectors(config)
+        if (config.connectorOptions.nonEmpty) {
           resolveExposedTool(config, mcpConnectors, name, attrs).flatMap {
             case None                  => Future.successful(Left(name))
             case Some((c, upstream))   => callOnConnector(c, upstream, arguments, attrs)

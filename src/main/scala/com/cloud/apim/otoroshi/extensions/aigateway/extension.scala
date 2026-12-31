@@ -2393,8 +2393,7 @@ class AiExtension(val env: Env) extends AdminExtension {
       states.updateA2AServers(a2aServers)
       states.updateA2AConnectors(a2aConnectors)
       Future {
-        McpSupport.restartConnectorsIfNeeded()
-        McpSupport.stopConnectorsIfNeeded()
+        McpSupport.closeUnusedClients()
       }
       com.cloud.apim.otoroshi.extensions.aigateway.analytics.DashboardSeeding.seedIfMissing(
         com.cloud.apim.otoroshi.extensions.aigateway.analytics.AiGatewayDashboards.all

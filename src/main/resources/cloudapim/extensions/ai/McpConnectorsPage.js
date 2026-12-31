@@ -34,7 +34,7 @@ class McpConnectorsPage extends Component {
       props: {
         label: 'Pool size',
         placeholder: 'Connector pool size',
-        help: 'Max number of underlying MCP clients kept around for this connector. Set to 0 for one-shot mode: a fresh client is built for every call and closed right after (useful for short-lived sub-processes or when you want a clean state per request).',
+        help: 'Max number of underlying MCP clients kept around for this connector. When its transport depends on the caller (forwarded token, expressions), each caller has its own ones: they are closed after 5 minutes without a call, and the ones of the last 20 callers are kept. Set to 0 for one-shot mode: a fresh client is built for every call and closed right after (useful for short-lived sub-processes or when you want a clean state per request).',
       },
     },
     'transport.kind': {

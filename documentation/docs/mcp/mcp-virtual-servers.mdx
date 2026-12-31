@@ -168,6 +168,12 @@ When a server aggregates many connectors, exposing the full tool list bloats the
 
 The model discovers and calls tools dynamically through these, keeping the context small. Local tool functions (`refs`) stay listed directly; resources and prompts are unaffected.
 
+The tools behind the meta tools are the ones the server would list without `expose_as_meta`, for the same caller and under the same names: its filters and rules, the scopes, the [open tools](#servers-open-to-callers-that-did-not-sign-in), the tools allowed to the API key, the options of each connector (`connector_options`: selection, prefix, names) and the [zero-trust checks](#zero-trust-controls) decide what `list_tools`, `get_tool_schema` and `search_tools` show. `list_servers` only has the connectors with at least one tool for the caller.
+
+Each call of an `execute` is a tool call of its own: it goes through the same checks, the rate limits, the quotas and the cache under the name of its tool, and leaves its own [audit event](/docs/mcp/mcp-plugins#audit-events) when they are enabled. A call that is refused answers an `error` in its entry, the others are still made. An `execute` has 100 calls at most.
+
+The meta tools are tools of the server too: `public_tools` and the `mcp_tools_include` of an API key have to name the ones the caller needs, next to the tools behind them, and the scopes of `*` in `tool_scopes` are asked for them as well.
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `expose_as_meta` | boolean | `false` | Expose the referenced connectors through the 5 meta tools instead of the full tool list. |

@@ -158,7 +158,7 @@ class McpVirtualServersPage extends Component {
     },
     'config.expose_as_meta': {
       type: 'bool',
-      props: { label: 'Expose as meta (tool virtualization)', help: 'Expose the referenced connectors via 5 virtualization tools (list_servers, list_tools, get_tool_schema, search_tools, execute) instead of the full tool list - like the meta connector. Local functions stay listed directly.' },
+      props: { label: 'Expose as meta (tool virtualization)', help: 'Expose the referenced connectors via 5 virtualization tools (list_servers, list_tools, get_tool_schema, search_tools, execute) instead of the full tool list - like the meta connector. The filters, rules, scopes, rate limits and zero-trust checks of the server apply to each tool behind them. Local functions stay listed directly.' },
     },
     'config.meta_semantic_search': {
       type: 'bool',
