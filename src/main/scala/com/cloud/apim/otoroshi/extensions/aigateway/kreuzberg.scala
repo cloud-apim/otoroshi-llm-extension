@@ -124,6 +124,48 @@ object DocumentConverter {
       .limitWeighted(maxSize)(_.size.toLong)
       .runFold(ByteString.empty)(_ ++ _)
       .recoverWith { case _: StreamLimitReachedException => Future.failed(new TooLarge(maxSize)) }
+
+  // a document that was fetched: the status of the answer, what it holds and its content type
+  case class Fetched(status: Int, bytes: ByteString, mimeType: String)
+
+  private[aigateway] def fetched(resp: WSResponse, maxSize: Long, timeout: FiniteDuration = FetchTimeout)(using ec: ExecutionContext, env: Env): Future[Fetched] = {
+    given mat: Materializer = env.otoroshiMaterializer
+    if (resp.header("Content-Length").flatMap(_.toLongOption).exists(_ > maxSize)) {
+      resp.bodyAsSource.runWith(Sink.cancelled)
+      Future.failed(new TooLarge(maxSize))
+    } else {
+      val body = resp.bodyAsSource.completionTimeout(timeout)
+      // some servers compress without being asked, and not every client unzips
+      val document = if (resp.header("Content-Encoding").exists(_.equalsIgnoreCase("gzip"))) body.via(Compression.gzipDecompress()) else body
+      read(document, maxSize).map(bytes => Fetched(resp.status, bytes, resp.header("Content-Type").getOrElse("application/octet-stream").split(";").head.trim))
+    }
+  }
+
+  /**
+   * Fetches a document whose url is chosen by a caller or by a model, see `PublicUrls`: where a redirect leads is checked
+   * as well, and another server does not get the headers that were for the first one.
+   */
+  def fetchPublic(url: String, headers: Map[String, String] = Map.empty, allowedHosts: Seq[String] = Seq.empty, maxSize: Long)(using ec: ExecutionContext, env: Env): Future[Fetched] = {
+    given mat: Materializer = env.otoroshiMaterializer
+    val deadline = FetchTimeout.fromNow
+    def fetch(url: String, headers: Map[String, String], redirects: Int): Future[WSResponse] = PublicUrls.destinationOf(url, allowedHosts).flatMap {
+      case Left(reason) => Future.failed(new Refused(reason))
+      case Right(destination) =>
+        // one of the clients ends a body that is over this timeout as if it was complete: `fetched` fails before
+        destination.request.withRequestTimeout(deadline.timeLeft.max(0.seconds) + 1.second).withHttpHeaders(headers.toSeq*).withMethod("GET").stream().flatMap { resp =>
+          resp.header("Location").filter(_ => Redirects.contains(resp.status)) match {
+            case None => resp.vfuture
+            case Some(location) =>
+              resp.bodyAsSource.runWith(Sink.cancelled)
+              Try(destination.uri.resolve(new URI(PublicUrls.escaped(location)))).toOption.filter(_ => redirects < MaxRedirects) match {
+                case None => Future.failed(new Refused("the redirects of the url lead nowhere"))
+                case Some(next) => fetch(next.toString, if (sameServer(destination.uri, next)) headers else headers.filter { case (name, _) => HeadersForAnyServer.contains(name.toLowerCase) }, redirects + 1)
+              }
+          }
+        }
+    }
+    fetch(url, headers, 0).flatMap(resp => fetched(resp, maxSize, deadline.timeLeft.max(0.seconds)))
+  }
 }
 
 /**
@@ -175,43 +217,12 @@ class DocumentConverter(settings: DocumentConverterSettings)(extract: (Array[Byt
       .stream()
       .flatMap(resp => fromResponse(resp, maxSize))
 
-  /**
-   * The same for a url chosen by a caller or by a model, see `PublicUrls`: where a redirect leads is checked as well, and
-   * another server does not get the headers that were for the first one.
-   */
-  def fromPublicUrl(url: String, headers: Map[String, String] = Map.empty, allowedHosts: Seq[String] = Seq.empty, maxSize: Long = settings.maxSize)(using ec: ExecutionContext): Future[(String, String)] = {
-    given mat: Materializer = env.otoroshiMaterializer
-    val deadline = FetchTimeout.fromNow
-    def fetch(url: String, headers: Map[String, String], redirects: Int): Future[WSResponse] = PublicUrls.destinationOf(url, allowedHosts).flatMap {
-      case Left(reason) => Future.failed(new Refused(reason))
-      case Right(destination) =>
-        // one of the clients ends a body that is over this timeout as if it was complete: `fromResponse` fails before
-        destination.request.withRequestTimeout(deadline.timeLeft.max(0.seconds) + 1.second).withHttpHeaders(headers.toSeq*).withMethod("GET").stream().flatMap { resp =>
-          resp.header("Location").filter(_ => Redirects.contains(resp.status)) match {
-            case None => resp.vfuture
-            case Some(location) =>
-              resp.bodyAsSource.runWith(Sink.cancelled)
-              Try(destination.uri.resolve(new URI(PublicUrls.escaped(location)))).toOption.filter(_ => redirects < MaxRedirects) match {
-                case None => Future.failed(new Refused("the redirects of the url lead nowhere"))
-                case Some(next) => fetch(next.toString, if (sameServer(destination.uri, next)) headers else headers.filter { case (name, _) => HeadersForAnyServer.contains(name.toLowerCase) }, redirects + 1)
-              }
-          }
-        }
-    }
-    fetch(url, headers, 0).flatMap(resp => fromResponse(resp, maxSize, deadline.timeLeft.max(0.seconds)))
-  }
+  /** The same for a url chosen by a caller or by a model, see `DocumentConverter.fetchPublic` */
+  def fromPublicUrl(url: String, headers: Map[String, String] = Map.empty, allowedHosts: Seq[String] = Seq.empty, maxSize: Long = settings.maxSize)(using ec: ExecutionContext): Future[(String, String)] =
+    fetchPublic(url, headers, allowedHosts, maxSize).flatMap(converted)
 
-  private[aigateway] def fromResponse(resp: WSResponse, maxSize: Long, timeout: FiniteDuration = FetchTimeout)(using ec: ExecutionContext): Future[(String, String)] = {
-    given mat: Materializer = env.otoroshiMaterializer
-    val mimeType = resp.header("Content-Type").getOrElse("application/octet-stream").split(";").head.trim
-    if (resp.header("Content-Length").flatMap(_.toLongOption).exists(_ > maxSize)) {
-      resp.bodyAsSource.runWith(Sink.cancelled)
-      Future.failed(new TooLarge(maxSize))
-    } else {
-      val body = resp.bodyAsSource.completionTimeout(timeout)
-      // some servers compress without being asked, and not every client unzips
-      val document = if (resp.header("Content-Encoding").exists(_.equalsIgnoreCase("gzip"))) body.via(Compression.gzipDecompress()) else body
-      read(document, maxSize).flatMap(bytes => fromBytes(bytes.toArray, mimeType)).map(md => (md, mimeType))
-    }
-  }
+  private[aigateway] def fromResponse(resp: WSResponse, maxSize: Long)(using ec: ExecutionContext): Future[(String, String)] = fetched(resp, maxSize).flatMap(converted)
+
+  private def converted(document: Fetched)(using ec: ExecutionContext): Future[(String, String)] =
+    fromBytes(document.bytes.toArray, document.mimeType).map(md => (md, document.mimeType))
 }
