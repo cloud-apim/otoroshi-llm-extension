@@ -22,6 +22,13 @@ object ChatClientWithPersistentMemory {
   }
 }
 
+/**
+ * What the caller gets of an answer the guardrails judged, and what is remembered in its place when it is not as it came
+ * from the provider: the message the caller got instead of a refused one, nothing when it got an error, the texts a
+ * guardrail rewrote. The values a guardrail put back in an answer are not remembered.
+ */
+case class JudgedAnswer[T](sent: Either[JsValue, T], instead: Option[Seq[ChatMessage]] = None)
+
 class ChatClientWithPersistentMemory(originalProvider: AiProvider, val chatClient: ChatClient) extends DecoratorChatClient {
 
   // resolves the memory client and the session id, then hands them to `f`
@@ -66,14 +73,29 @@ class ChatClientWithPersistentMemory(originalProvider: AiProvider, val chatClien
     }
   }
 
-  override def invoke(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
+  // the messages of a call to remember: what the guardrails around the memory left of them
+  private def remembered(prompt: ChatPrompt): Seq[PersistedChatMessage] = prompt.messages.map(m => PersistedChatMessage(m.persisted))
+
+  private def remembered(messages: Seq[ChatMessage]): Seq[PersistedChatMessage] = messages.collect {
+    case m: OutputChatMessage => PersistedChatMessage.from(m.json.asObject)
+    case m: InputChatMessage => PersistedChatMessage(m.persisted)
+  }
+
+  override def invoke(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] =
+    invokeJudged(kind, originalPrompt, attrs, originalBody)(response => JudgedAnswer(response.right).vfuture)
+
+  // the answer is remembered once `judge` told what the caller gets of it
+  def invokeJudged(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(judge: ChatResponse => Future[JudgedAnswer[ChatResponse]])(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     // a call counting the tokens of a request reads the memory, and leaves it as it is
     if (TokenCounting.is(attrs)) return withMemory[ChatResponse](attrs) { (memClient, sessionId) =>
       memClient.getMessages(sessionId).flatMap {
         case Left(error) => error.leftf
         case Right(memoryMessages) =>
           val memoryMessagesForClient = memoryMessages.map(m => InputChatMessage.fromJson(m.raw))
-          chatClient.invoke(kind, originalPrompt.copy(messages = memoryMessagesForClient ++ originalPrompt.messages), attrs, originalBody)
+          chatClient.invoke(kind, originalPrompt.copy(messages = memoryMessagesForClient ++ originalPrompt.messages), attrs, originalBody).flatMap {
+            case Left(error) => error.leftf
+            case Right(response) => judge(response).map(_.sent)
+          }
       }
     }
     withMemory[ChatResponse](attrs) { (memClient, sessionId) =>
@@ -81,18 +103,17 @@ class ChatClientWithPersistentMemory(originalProvider: AiProvider, val chatClien
         case Left(error) => error.leftf
         case Right(memoryMessages) => {
           val memoryMessagesForClient = memoryMessages.map(m => InputChatMessage.fromJson(m.raw))
-          val addedMessagesForMemory = originalPrompt.messages.map(m => PersistedChatMessage.from(m.raw))
+          val addedMessagesForMemory = remembered(originalPrompt)
           chatClient.invoke(kind, originalPrompt.copy(messages = memoryMessagesForClient ++ originalPrompt.messages), attrs, originalBody).flatMap {
             case Left(error) => {
               memClient.addMessages(sessionId, addedMessagesForMemory)
               error.leftf
             }
-            case Right(response) => {
+            case Right(response) => judge(response).map { judged =>
               // the answer as the gateway reads it back: its text, its tool calls and its reasoning, whatever the
               // shape the provider answered in
-              val responseMessages = response.generations.map(m => PersistedChatMessage.from(m.message.json.asObject))
-              memClient.addMessages(sessionId, addedMessagesForMemory ++ responseMessages)
-              response.rightf
+              memClient.addMessages(sessionId, addedMessagesForMemory ++ remembered(judged.instead.getOrElse(response.generations.map(_.message))))
+              judged.sent
             }
           }
         }
@@ -106,7 +127,7 @@ class ChatClientWithPersistentMemory(originalProvider: AiProvider, val chatClien
         case Left(error) => error.leftf
         case Right(memoryMessages) => {
           val memoryMessagesForClient = memoryMessages.map(m => InputChatMessage.fromJson(m.raw))
-          val addedMessagesForMemory = originalPrompt.messages.map(m => PersistedChatMessage.from(m.raw))
+          val addedMessagesForMemory = remembered(originalPrompt)
           chatClient.invokeStream(kind, originalPrompt.copy(messages = memoryMessagesForClient ++ originalPrompt.messages), attrs, originalBody).map {
             case Left(error) => {
               memClient.addMessages(sessionId, addedMessagesForMemory)
@@ -127,6 +148,32 @@ class ChatClientWithPersistentMemory(originalProvider: AiProvider, val chatClien
             }
           }
         }
+      }
+    }
+  }
+
+  // the same for an answer that is judged once it is whole: `judge` reads the source until its end
+  def invokeStreamJudged(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(judge: Source[ChatResponseChunk, ?] => Future[JudgedAnswer[Source[ChatResponseChunk, ?]]])(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
+    withMemory[Source[ChatResponseChunk, ?]](attrs) { (memClient, sessionId) =>
+      memClient.getMessages(sessionId).flatMap {
+        case Left(error) => error.leftf
+        case Right(memoryMessages) =>
+          val memoryMessagesForClient = memoryMessages.map(m => InputChatMessage.fromJson(m.raw))
+          val addedMessagesForMemory = remembered(originalPrompt)
+          chatClient.invokeStream(kind, originalPrompt.copy(messages = memoryMessagesForClient ++ originalPrompt.messages), attrs, originalBody).flatMap {
+            case Left(error) =>
+              memClient.addMessages(sessionId, addedMessagesForMemory)
+              error.leftf
+            case Right(source) =>
+              val answer = new ResponsesStreamAccumulator()
+              judge(source.map { chunk =>
+                answer.accumulate(chunk)
+                chunk
+              }).map { judged =>
+                memClient.addMessages(sessionId, addedMessagesForMemory ++ judged.instead.map(remembered(_)).getOrElse(Seq(PersistedChatMessage.from(answer.chatMessage))))
+                judged.sent
+              }
+          }
       }
     }
   }

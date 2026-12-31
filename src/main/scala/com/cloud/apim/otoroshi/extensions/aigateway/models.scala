@@ -517,6 +517,18 @@ case class InputChatMessage(role: String, contentParts: Seq[ChatMessageContent],
     }.mkString(". ")
   }
 
+  /**
+   * The message as a memory keeps it, and gives it back to the next calls: as it came, unless it says something else
+   * now. A guardrail can have rewritten its texts, the gateway can have made it, or read it in another way than
+   * `InputChatMessage.fromJson` does.
+   */
+  def persisted: JsObject = {
+    val received = raw - "message"
+    val same = received.value.contains("role") && InputChatMessage.fromJsonSafe(received).exists(m => m.role == role && m.contentParts == contentParts)
+    if (same) received
+    else (Reasoning.replaceIn(received, reasoning) - "content") ++ json(ChatMessageContentFlavor.Common).asObject
+  }
+
   // a guardrail that rewrites the messages (PII redaction) rewrites their readable reasoning too. A signed reasoning
   // can not change without being refused by the provider: it is left out when its text would change
   def transformContent(f: String => String): InputChatMessage = {

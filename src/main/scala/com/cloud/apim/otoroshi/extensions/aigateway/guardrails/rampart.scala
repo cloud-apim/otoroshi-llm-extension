@@ -480,6 +480,8 @@ class RampartPiiGuardrail extends Guardrail {
   override def isBefore: Boolean = true
   override def isAfter: Boolean = true
   override def manyMessages: Boolean = true // sees the whole conversation at once -> stable placeholders across turns
+  // it only rewrites an answer to re-inflate it, then
+  override def putsBack(config: JsObject): Boolean = config.select("reinflate").asOpt[Boolean].getOrElse(false)
 
   override def pass(messages: Seq[ChatMessage], config: JsObject, provider: Option[AiProvider], chatClient: Option[ChatClient], attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[GuardrailResult] = {
     val action = config.select("action").asOpt[String].getOrElse("redact").toLowerCase.trim

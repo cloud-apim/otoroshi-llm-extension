@@ -1,7 +1,7 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.decorators
 
 import org.apache.pekko.stream.scaladsl.Source
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, ToolsSelection}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, BudgetPartition, ToolsSelection}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.LettuceRedisClientManager
 import com.cloud.apim.otoroshi.extensions.aigateway.*
 import com.github.blemale.scaffeine.Scaffeine
@@ -114,12 +114,17 @@ object CacheScope {
     if (tools.exists(_.startsWith("__inline_")) || behind.tail.exists(_.memory.isDefined)) None
     else {
       val caller: Option[JsValue] = provider.cache.caller match {
-        case Some(expression) => JsString(GlobalExpressionLanguage.apply(expression, attrs, env)).some
+        case Some(expression) => sharedBy(expression, attrs).map(JsString(_)).orElse(callerOf(attrs).some)
         case None => Option.when(tools.nonEmpty || behind.tail.exists(_.guardrails.items.exists(readsCaller)))(callerOf(attrs))
       }
       Json.obj("provider" -> provider.id, "options" -> provider.options, "caller" -> caller).some
     }
   }
+
+  // who `expression` shares the answers between. Nothing when the call does not have one of the values it reads: this
+  // caller has answers of its own, it does not share them with all those who miss the same value
+  private def sharedBy(expression: String, attrs: TypedMap)(using env: Env): Option[String] =
+    BudgetPartition.evaluate(expression, attrs).map(_ => GlobalExpressionLanguage.apply(expression, attrs, env))
 
   // the provider, then the ones that may answer in its place: its fallback, the targets of a load balancer, the
   // candidates of a router, and what is behind them

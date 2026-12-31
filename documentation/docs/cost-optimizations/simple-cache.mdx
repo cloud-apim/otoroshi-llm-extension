@@ -46,6 +46,8 @@ Set `caller` to choose who shares the cached responses, with the [expression lan
 | `${apikey.id} ${req.headers.x-user}` | the same user of an application: needed when a tool reads something else than the api key, the user or the token, such as a header |
 | `everyone` | everyone, whatever the tools: any text without expression gives the same value for all. Only for tools that answer the same thing to all of them |
 
+A caller that does not have a value the expression reads (an api key without a `team`, a call without a user) does not share its responses: they are kept for this caller only, as when `caller` is not set and the response can depend on who asks.
+
 ### Calls that are not cached
 
 - the calls of an agent with inline tools or built-in tools: they belong to the run of the agent
