@@ -474,7 +474,7 @@ object RampartPiiGuardrail {
 
 // Local, fast, deterministic PII guardrail backed by the Rampart ONNX model. Depending on `action` it can
 // redact (rewrite the prompt with stable placeholders), block (deny when PII is found), or flag (log only).
-// With `reinflate=true` and the After phase enabled, placeholders are restored in the (non-streamed) response.
+// With `reinflate=true` and the After phase enabled, placeholders are restored in the response.
 class RampartPiiGuardrail extends Guardrail {
 
   override def isBefore: Boolean = true

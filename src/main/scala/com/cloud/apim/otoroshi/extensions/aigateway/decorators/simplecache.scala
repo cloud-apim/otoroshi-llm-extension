@@ -1,13 +1,16 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.decorators
 
-import org.apache.pekko.stream.scaladsl.{Sink, Source}
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
+import org.apache.pekko.stream.scaladsl.Source
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, ToolsSelection}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.LettuceRedisClientManager
 import com.cloud.apim.otoroshi.extensions.aigateway.*
 import com.github.blemale.scaffeine.Scaffeine
+import otoroshi.el.GlobalExpressionLanguage
 import otoroshi.env.Env
 import otoroshi.utils.TypedMap
+import otoroshi.utils.http.RequestImplicits.*
 import otoroshi.utils.syntax.implicits.*
+import otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension
 import play.api.libs.json.*
 
 import scala.concurrent.duration.*
@@ -36,7 +39,6 @@ object ChatClientWithSimpleCache {
 // ---------------------------------------------------------------------------
 object CacheKeys {
 
-  // the endpoint is part of the key: a /responses answer is not interchangeable with a chat one
   def forPrompt(kind: ChatCallKind, prompt: ChatPrompt): String = {
     forQuery(kind, prompt.messages.map(forMessage).mkString(","))
   }
@@ -52,7 +54,124 @@ object CacheKeys {
       (if (m.hasReasoning) s"|reasoning:${JsArray(m.reasoning).stringify.sha256}" else "")
   }
 
+  // the endpoint is part of the key: a /responses answer is not interchangeable with a chat one
   def forQuery(kind: ChatCallKind, query: String): String = s"${kind.name}|${query}".sha512
+}
+
+// `key` is the one of the very same call. A call that is only close, by the `text` of its last user message, gets the
+// answer of another one when everything else is the same: that is their `partition`
+case class CacheQuery(key: String, partition: String, text: String)
+
+object CacheQuery {
+
+  // the fields of a body that are read from the messages of the prompt, and those the answer does not depend on
+  private val notParameters = Set("messages", "input", "prompt", "model", "stream", "stream_options", "user", "metadata", "session_id", "safety_identifier", "prompt_cache_key")
+
+  // nothing when the call goes on to `client` without the cache
+  def of(kind: ChatCallKind, prompt: ChatPrompt, provider: AiProvider, client: ChatClient, body: JsValue, attrs: TypedMap)(using env: Env): Option[CacheQuery] = {
+    // its one token answer is no answer to cache, and a cached answer would not count what is sent now
+    if (TokenCounting.is(attrs)) None
+    // what was answered for a model is only for the ones who may use it
+    else if (!ModelConstraints.takes(provider, client, body, attrs)) None
+    else CacheScope.of(provider, attrs).map { scope =>
+      val question = prompt.messages.lastIndexWhere(_.role.toLowerCase().trim == "user")
+      val conversation = prompt.messages.zipWithIndex.map {
+        // its place, and what it holds besides its text (images, files)
+        case (message, `question`) => json(message.copy(contentParts = message.contentParts.filterNot(isText)))
+        case (message, _) => json(message)
+      }
+      val parameters = body.asOpt[JsObject].getOrElse(Json.obj()).fields.filterNot(f => notParameters.contains(f._1)).sortBy(_._1)
+      // starts with a letter: it is a tag in the queries sent to redis
+      val partition = "p" + (scope ++ Json.obj(
+        "kind" -> kind.name,
+        "model" -> ModelConstraints.requestedModel(client, body),
+        "parameters" -> JsObject(parameters),
+        "conversation" -> JsArray(conversation),
+      )).stringify.sha256
+      val text = prompt.messages.lift(question).map(_.wholeTextContent).filterNot(_.isBlank).getOrElse("no content")
+      CacheQuery(CacheKeys.forQuery(kind, s"$partition|${CacheKeys.forPrompt(kind, prompt)}"), partition, text)
+    }
+  }
+
+  private def isText(content: ChatMessageContent): Boolean = content match {
+    case _: ChatMessageContent.TextContent => true
+    case _ => false
+  }
+
+  private def json(message: InputChatMessage): JsObject =
+    message.json(ChatMessageContentFlavor.Common).asObject ++ Json.obj("reasoning" -> JsArray(message.reasoning))
+}
+
+// Who shares the answers of a provider: everybody, unless its answers depend on who asks
+object CacheScope {
+
+  // nothing when an answer depends on more than the call and its caller: it is not to be given again
+  def of(provider: AiProvider, attrs: TypedMap)(using env: Env): Option[JsObject] = {
+    val behind = answering(provider)
+    val tools = behind.flatMap(ToolsSelection.attached)
+    // the inline functions of an agent are the ones of its run, and the messages a provider behind this one remembers
+    // are not in the prompt
+    if (tools.exists(_.startsWith("__inline_")) || behind.tail.exists(_.memory.isDefined)) None
+    else {
+      val caller: Option[JsValue] = provider.cache.caller match {
+        case Some(expression) => JsString(GlobalExpressionLanguage.apply(expression, attrs, env)).some
+        case None => Option.when(tools.nonEmpty || behind.tail.exists(_.guardrails.items.exists(readsCaller)))(callerOf(attrs))
+      }
+      Json.obj("provider" -> provider.id, "options" -> provider.options, "caller" -> caller).some
+    }
+  }
+
+  // the provider, then the ones that may answer in its place: its fallback, the targets of a load balancer, the
+  // candidates of a router, and what is behind them
+  private def answering(provider: AiProvider)(using env: Env): Seq[AiProvider] = {
+    val states = env.adminExtensions.extension[AiExtension].map(_.states)
+    def next(p: AiProvider): Seq[AiProvider] = {
+      val named = if (AiProvider.routingProviders.contains(p.provider.toLowerCase)) strings(p.options) else Seq.empty
+      (p.providerFallback.toSeq ++ named).distinct.flatMap(id => states.flatMap(_.provider(id)))
+    }
+    @scala.annotation.tailrec
+    def walk(todo: Seq[AiProvider], found: Seq[AiProvider]): Seq[AiProvider] = {
+      val others = todo.flatMap(next).distinctBy(_.id).filterNot(p => found.exists(_.id == p.id))
+      if (others.isEmpty) found else walk(others, found ++ others)
+    }
+    walk(Seq(provider), Seq(provider))
+  }
+
+  private def strings(json: JsValue): Seq[String] = json match {
+    case JsString(value) => Seq(value)
+    case JsArray(values) => values.toSeq.flatMap(strings)
+    case JsObject(fields) => fields.values.toSeq.flatMap(strings)
+    case _ => Seq.empty
+  }
+
+  private def readsCaller(item: GuardrailItem): Boolean = item.enabled && (item.filters.nonEmpty || Guardrails.programmable.contains(item.guardrailId))
+
+  // who a tool is called for: the api key, the user and the token of the call, its address when it has none of them
+  private def callerOf(attrs: TypedMap)(using env: Env): JsObject = {
+    val known = Seq(
+      "apikey" -> attrs.get(otoroshi.plugins.Keys.ApiKeyKey).map(_.clientId),
+      "user" -> attrs.get(otoroshi.plugins.Keys.UserKey).map(user => s"${user.realm}|${user.email}"),
+      "token" -> attrs.get(otoroshi.plugins.Keys.ElCtxKey).flatMap(_.get("sub")),
+      "authorization" -> attrs.get(otoroshi.plugins.Keys.RequestKey).flatMap(_.headers.get("Authorization")),
+    ).collect { case (name, Some(value)) => name -> JsString(value) }
+    if (known.nonEmpty) JsObject(known) else Json.obj("ip" -> attrs.get(otoroshi.plugins.Keys.RequestKey).map(_.theIpAddress))
+  }
+}
+
+object CachedStream {
+
+  // the chunks as they come, all given to `keep` once the answer is over. One that failed or that nobody read until its
+  // end is not kept, and what the others consumed was counted once
+  def keeping(source: Source[ChatResponseChunk, ?])(keep: Seq[ChatResponseChunk] => Unit): Source[ChatResponseChunk, ?] = {
+    val chunks = Seq.newBuilder[ChatResponseChunk]
+    source.map { chunk =>
+      if (chunk.choices.nonEmpty) chunks += chunk.copy(usage = None, costs = None, impacts = None, budget = None)
+      chunk
+    }.concatLazy(Source.lazySource { () =>
+      keep(chunks.result())
+      Source.empty[ChatResponseChunk]
+    })
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -164,12 +283,10 @@ class ChatClientWithSimpleCacheMemory(originalProvider: AiProvider, val chatClie
   private val ttl = originalProvider.cache.ttl
 
   override def invoke(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
-    // its one token answer is no answer to cache, and a cached answer would not count what is sent now
-    if (TokenCounting.is(attrs)) return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
-    // what was answered for a model is only for the ones who may use it
-    if (!ModelConstraints.takes(originalProvider, chatClient, originalBody, attrs)) return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
-    // the endpoint is part of the key: a /responses answer is not interchangeable with a chat one
-    val key = CacheKeys.forPrompt(kind, originalPrompt)
+    val key = CacheQuery.of(kind, originalPrompt, originalProvider, chatClient, originalBody, attrs) match {
+      case None => return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
+      case Some(query) => query.key
+    }
     ChatClientWithSimpleCacheMemory.cache.getIfPresent(key) match {
       case Some((_, response, at)) =>
         val age = (System.currentTimeMillis() - at).millis
@@ -190,21 +307,19 @@ class ChatClientWithSimpleCacheMemory(originalProvider: AiProvider, val chatClie
   }
 
   override def invokeStream(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
-    if (!ModelConstraints.takes(originalProvider, chatClient, originalBody, attrs)) return chatClient.invokeStream(kind, originalPrompt, attrs, originalBody)
-    val key = CacheKeys.forPrompt(kind, originalPrompt)
+    val key = CacheQuery.of(kind, originalPrompt, originalProvider, chatClient, originalBody, attrs) match {
+      case None => return chatClient.invokeStream(kind, originalPrompt, attrs, originalBody)
+      case Some(query) => query.key
+    }
     ChatClientWithSimpleCacheMemory.stream_cache.getIfPresent(key) match {
       case Some((_, response, _)) => Source(response.toList).rightf
       case None =>
         chatClient.invokeStream(kind, originalPrompt, attrs, originalBody).map {
           case Left(err) => err.left
           case Right(resp) =>
-            var chunks = Seq.empty[ChatResponseChunk]
-            resp
-              .alsoTo(Sink.foreach { chunk => chunks = chunks :+ chunk })
-              .alsoTo(Sink.onComplete { _ =>
-                ChatClientWithSimpleCacheMemory.stream_cache.put(key, (ttl, chunks, System.currentTimeMillis()))
-              })
-            resp.right
+            CachedStream.keeping(resp) { chunks =>
+              ChatClientWithSimpleCacheMemory.stream_cache.put(key, (ttl, chunks, System.currentTimeMillis()))
+            }.right
         }
     }
   }
@@ -239,11 +354,10 @@ class ChatClientWithSimpleCacheRedis(originalProvider: AiProvider, val chatClien
   }
 
   override def invoke(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
-    // its one token answer is no answer to cache, and a cached answer would not count what is sent now
-    if (TokenCounting.is(attrs)) return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
-    // what was answered for a model is only for the ones who may use it
-    if (!ModelConstraints.takes(originalProvider, chatClient, originalBody, attrs)) return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
-    val key = CacheKeys.forPrompt(kind, originalPrompt)
+    val key = CacheQuery.of(kind, originalPrompt, originalProvider, chatClient, originalBody, attrs) match {
+      case None => return chatClient.invoke(kind, originalPrompt, attrs, originalBody)
+      case Some(query) => query.key
+    }
     redisGet(s"simple-cache:call:$key").flatMap {
       case Some(value) =>
         scala.util.Try(SimpleCacheSerialization.deserializeResponse(value)).toOption match {
@@ -271,8 +385,10 @@ class ChatClientWithSimpleCacheRedis(originalProvider: AiProvider, val chatClien
   }
 
   override def invokeStream(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
-    if (!ModelConstraints.takes(originalProvider, chatClient, originalBody, attrs)) return chatClient.invokeStream(kind, originalPrompt, attrs, originalBody)
-    val key = CacheKeys.forPrompt(kind, originalPrompt)
+    val key = CacheQuery.of(kind, originalPrompt, originalProvider, chatClient, originalBody, attrs) match {
+      case None => return chatClient.invokeStream(kind, originalPrompt, attrs, originalBody)
+      case Some(query) => query.key
+    }
     redisGet(s"simple-cache:stream:$key").flatMap {
       case Some(value) =>
         scala.util.Try(SimpleCacheSerialization.deserializeChunks(value)).toOption match {
@@ -287,13 +403,9 @@ class ChatClientWithSimpleCacheRedis(originalProvider: AiProvider, val chatClien
     chatClient.invokeStream(kind, originalPrompt, attrs, originalBody).map {
       case Left(err) => err.left
       case Right(resp) =>
-        var chunks = Seq.empty[ChatResponseChunk]
-        resp
-          .alsoTo(Sink.foreach { chunk => chunks = chunks :+ chunk })
-          .alsoTo(Sink.onComplete { _ =>
-            redisPut(s"simple-cache:stream:$key", SimpleCacheSerialization.serializeChunks(chunks, System.currentTimeMillis()))
-          })
-        resp.right
+        CachedStream.keeping(resp) { chunks =>
+          redisPut(s"simple-cache:stream:$key", SimpleCacheSerialization.serializeChunks(chunks, System.currentTimeMillis()))
+        }.right
     }
   }
 }

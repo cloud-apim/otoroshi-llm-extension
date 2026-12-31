@@ -6,18 +6,50 @@ import Terminal from '@site/src/components/Terminal';
 
 # Simple cache
 
-The simple cache provides exact-match caching for LLM prompts. When an identical prompt (same messages, same roles, same content) is sent again within the TTL window, the cached response is returned instantly without calling the LLM provider.
+The simple cache provides exact-match caching for LLM calls. When an identical call (same provider, same model, same messages, same parameters) is made again within the TTL window, the cached response is returned instantly without calling the LLM provider.
 
 ![simple-cache](../../static/img/simple-cache.png)
 
 ## How it works
 
-1. The cache key is computed as a **SHA-512 hash** of all messages (`role:content` pairs concatenated)
+1. The cache key is computed as a **SHA-512 hash** of the call, see [what separates two entries](#what-separates-two-entries)
 2. On a **cache hit**: the stored response is returned with zero token usage (no cost incurred)
 3. On a **cache miss**: the LLM is called, and the response is stored in memory for future lookups
 4. Both blocking and streaming responses are cached
 
-The cache is an in-memory Caffeine cache with a maximum of **5000 entries**. Entries are evicted automatically when the TTL expires or when the cache is full.
+The cache is an in-memory Caffeine cache with a maximum of **5000 entries**, for all the providers of the instance. Entries are evicted automatically when the TTL expires or when the cache is full.
+
+A streamed response is cached once it was read until its end: a stream that failed, or that its client stopped reading, is not. A streamed call and a blocking one have entries of their own.
+
+## What separates two entries
+
+A cached response is returned to a call that is the same in all of this:
+
+- the provider, its options and the model
+- the messages, with their images, their files, their tool calls and their results. With a [persistent memory](/docs/llm-gateway/setup-provider#memory), the messages it remembers for the session are part of them: two sessions with a different history do not share a response, and a cached response is remembered like any other
+- the parameters of the request (`temperature`, `tools`, `response_format`, etc.). `stream`, `user`, `metadata` and `session_id` are not compared, as they do not change the response
+- the endpoint: chat completions, completions or responses
+- the caller, when the response can depend on who asks
+
+### The caller
+
+The response of a provider that only calls its model does not depend on who asks: all its callers share its cached responses.
+
+The response can depend on the caller when the provider has tools (functions, MCP connectors, A2A connectors, search engines), or when one of the providers that may answer in its place (its fallback, the targets of a load balancer, the candidates of a router) has some, or has a guardrail with consumer filters or a `wasm`, `quickjs` or `workflow` guardrail. A cached response is then only returned to the caller it was made for: the same api key, the same user, the same token (`sub`) and the same `Authorization` header, or the same IP address for a call that has none of them.
+
+Set `caller` to choose who shares the cached responses, with the [expression language](https://maif.github.io/otoroshi/manual/topics/expression-language.html). The callers it gives the same value for share them:
+
+| `caller` | Who shares the cached responses |
+|----------|---------------------------------|
+| *(not set)* | everyone, or only the same caller when the response can depend on who asks |
+| `${apikey.metadata.team}` | the api keys of a team |
+| `${apikey.id} ${req.headers.x-user}` | the same user of an application: needed when a tool reads something else than the api key, the user or the token, such as a header |
+| `everyone` | everyone, whatever the tools: any text without expression gives the same value for all. Only for tools that answer the same thing to all of them |
+
+### Calls that are not cached
+
+- the calls of an agent with inline tools or built-in tools: they belong to the run of the agent
+- the calls of a provider when one that may answer in its place (fallback, load balancer target, router candidate) has a persistent memory: the messages it adds are not known to the cache. Enable the cache on that provider instead
 
 ## Configuration
 
@@ -37,6 +69,7 @@ The cache is configured on the **LLM Provider entity** in the `cache` section:
 | `strategy` | string | `"none"` | Set to `"simple"` to enable simple cache |
 | `ttl` | number (ms) | `86400000` (24h) | Time-to-live for cached entries in milliseconds |
 | `redis_url` | string | — | Optional Redis URL to use Redis as cache backend instead of in-memory |
+| `caller` | string | — | Who shares the cached responses, see [the caller](#the-caller) |
 
 Set `strategy` to `"none"` to disable caching entirely.
 
@@ -58,19 +91,19 @@ To share the cache across a cluster, set `redis_url` to a Redis connection URI:
 
 When Redis is configured:
 - Cache entries are stored in Redis with automatic TTL expiration via `PSETEX`
-- The cache is shared across all Otoroshi instances connected to the same Redis
+- The cache is shared across all Otoroshi instances connected to the same Redis, provider by provider
 - Redis connections are pooled and shared — if multiple providers use the same Redis URL, they share the same connection
 - Responses and streaming chunks are serialized to JSON for storage
 
 ## Response headers
 
-When the cache is active, the following headers are added to responses:
+When the cache is active, the following headers are added to blocking responses:
 
 | Header | Description |
 |--------|-------------|
 | `X-Cache-Status` | `Hit` or `Miss` |
 | `X-Cache-Key` | The SHA-512 cache key |
-| `X-Cache-Ttl` | Configured TTL in milliseconds |
+| `X-Cache-Ttl` | Configured TTL in seconds |
 | `Age` | Time elapsed since the entry was cached (in seconds) |
 
 ## Response metadata

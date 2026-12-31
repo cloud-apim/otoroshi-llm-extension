@@ -456,7 +456,9 @@ class AgentRunner(env: Env) {
             provider.copy(
               options = provider.options.deepMerge(over),
               memory = agent.memory,
-              guardrailsFailOnDeny = true,
+              // a refusal is a message of the stream: the caller takes an error for an agent that can not stream, and runs
+              // it again
+              guardrailsFailOnDeny = false,
               guardrails = guardrailsOf(agent, provider, agent.model.orElse(rcfg.model)),
             ).getChatClient() match {
               case None => Json.obj("error" -> "no client").leftf

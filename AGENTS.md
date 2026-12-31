@@ -65,7 +65,7 @@ All source code lives under `src/main/scala/com/cloud/apim/otoroshi/extensions/a
 ### Key Patterns
 
 **Decorator Chain** (`decorators/decorators.scala`): Chat clients are wrapped with decorators for cross-cutting concerns. The chain is applied in `ChatClientDecorators.withDecorators()`:
-1. Model Constraints → 2. Provider Fallback → 3. Persistent Memory → 4. Semantic Cache → 5. Simple Cache → 6. Guardrails → 7. Costs → 8. Auditing
+1. Model Constraints → 2. Provider Fallback → 3. Semantic Cache → 4. Simple Cache → 5. Persistent Memory → 6. Guardrails → 7. Costs → 8. Auditing
 
 **Provider Implementation**: Each provider in `providers/` follows this pattern:
 - Options class (e.g., `OpenAiChatClientOptions`) extending `ChatOptions`

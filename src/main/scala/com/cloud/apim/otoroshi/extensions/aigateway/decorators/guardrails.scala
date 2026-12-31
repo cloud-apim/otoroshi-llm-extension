@@ -1,14 +1,16 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.decorators
 
-import org.apache.pekko.stream.scaladsl.Source
+import org.apache.pekko.stream.Materializer
+import org.apache.pekko.stream.scaladsl.{Sink, Source}
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.AiProvider
-import com.cloud.apim.otoroshi.extensions.aigateway.{AiMetrics, ChatCallKind, ChatClient, ChatGeneration, ChatMessage, ChatPrompt, ChatResponse, ChatResponseChunk, ChatResponseMetadata, InputChatMessage, OutputChatMessage}
+import com.cloud.apim.otoroshi.extensions.aigateway.{AiMetrics, ChatCallKind, ChatClient, ChatGeneration, ChatMessage, ChatPrompt, ChatResponse, ChatResponseChunk, ChatResponseMetadata, InputChatMessage, OutputChatMessage, ResponsesStreamAccumulator}
 import com.cloud.apim.otoroshi.extensions.aigateway.guardrails.*
 import otoroshi.env.Env
 import otoroshi.utils.{JsonPathValidator, TypedMap}
 import otoroshi.utils.syntax.implicits.*
 import play.api.libs.json.{Format, JsArray, JsBoolean, JsError, JsNull, JsObject, JsResult, JsString, JsSuccess, JsValue, Json}
 
+import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success, Try}
 
@@ -16,6 +18,27 @@ sealed trait GuardrailsCallPhase
 object GuardrailsCallPhase {
   case object Before extends GuardrailsCallPhase
   case object After extends GuardrailsCallPhase
+}
+
+// What a provider does of a streamed answer its guardrails have to judge
+object GuardrailsStream {
+  val Buffer = "buffer" // read until its end, judged as a blocking one, then sent. The same for a value nobody knows
+  val Refuse = "refuse" // the caller has to ask for it without a stream
+  val Skip = "skip"     // sent as it comes, nothing judges it
+  private val modes = Seq(Buffer, Refuse, Skip)
+
+  def validateJson(json: Option[JsValue]): Either[String, Unit] = json match {
+    case None | Some(JsNull) => Right(())
+    case Some(JsString(mode)) if modes.contains(mode) => Right(())
+    case Some(_) => Left(s"guardrails_stream must be one of ${modes.mkString(", ")}")
+  }
+
+  private val logger = play.api.Logger("cloud-apim-llm-extension-guardrails")
+  private val skipped = new TrieMap[String, Unit]()
+  // once per provider
+  def warnSkipped(provider: AiProvider): Unit = if (skipped.putIfAbsent(provider.id, ()).isEmpty) {
+    logger.warn(s"the provider '${provider.name}' (${provider.id}) has guardrails on its answers and 'guardrails_stream' set to '$Skip': the ones it streams are not judged")
+  }
 }
 
 object Guardrails {
@@ -61,6 +84,8 @@ object Guardrails {
   }
   // the guardrails asking a chat model to judge the messages: `provider` (`ref` for faithfulness) and `model` in their config
   val llmJudged: Set[String] = Set("llm", "gibberish", "pif", "moderation", "secrets_leakage", "prompt_injection", "auto_secrets_leakage", "toxic_language", "racial_bias", "gender_bias", "personal_health_information", "faithfulness")
+  // the guardrails running the code of somebody, which is given the whole call
+  val programmable: Set[String] = Set("wasm", "quickjs", "workflow")
   val possibleGuardrails: Map[String, Guardrail] = Map(
     "regex" -> new RegexGuardrail(),
     "webhook" -> new WebhookGuardrail(),
@@ -108,9 +133,9 @@ case class Guardrails(items: Seq[GuardrailItem]) {
   def isEmpty: Boolean = items.isEmpty
   def json: JsValue = Guardrails.format.writes(this)
 
-  def call(callPhase: GuardrailsCallPhase, messages: Seq[ChatMessage], originalProvider: AiProvider, chatClient: ChatClient, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[GuardrailResult] = {
-
-    val allGuardrails = originalProvider.guardrails.items.filter(_.enabled).map { item =>
+  // the guardrails of a phase that apply to a call, with the ones nobody knows, which refuse it
+  private def applying(callPhase: GuardrailsCallPhase, attrs: TypedMap)(using env: Env): Seq[(GuardrailItem, Option[Guardrail])] = {
+    items.filter(_.enabled).map { item =>
       (item, Guardrails.get(item.guardrailId))
     }.filter { guardrail =>
       callPhase match {
@@ -118,6 +143,13 @@ case class Guardrails(items: Seq[GuardrailItem]) {
         case GuardrailsCallPhase.After => guardrail._1.after && guardrail._2.forall(_.isAfter)
       }
     }.filter(_._1.appliesTo(attrs))
+  }
+
+  def judges(callPhase: GuardrailsCallPhase, attrs: TypedMap)(using env: Env): Boolean = applying(callPhase, attrs).nonEmpty
+
+  def call(callPhase: GuardrailsCallPhase, messages: Seq[ChatMessage], originalProvider: AiProvider, chatClient: ChatClient, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[GuardrailResult] = {
+
+    val allGuardrails = originalProvider.guardrails.applying(callPhase, attrs)
 
     // runs a single guardrail over the current messages, returning either a terminal result
     // (deny/error) or the resulting messages (possibly rewritten through GuardrailTransform)
@@ -308,42 +340,89 @@ class ChatClientWithGuardrailsValidation(originalProvider: AiProvider, val chatC
     }
   }
 
-  // runs the After phase on a (non-streamed) response, re-inflating placeholders when a guardrail transforms the output
-  private def runAfter(r: ChatResponse, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
-    originalProvider.guardrails.call(GuardrailsCallPhase.After, r.generations.map(_.message), originalProvider, chatClient, attrs).map {
-      case GuardrailResult.GuardrailError(err) => Left(Json.obj("error" -> "bad_request", "error_description" -> err, "phase" -> "after"))
-      case GuardrailResult.GuardrailDenied(msg) if originalProvider.guardrailsFailOnDeny => Left(Json.obj("error" -> "guardrail_denied", "error_description" -> msg, "phase" -> "after"))
-      case GuardrailResult.GuardrailDenied(msg) => Right(deniedResponse(msg))
+  // what the caller gets when the guardrails do not let the prompt or the answer go through
+  private def refused(result: GuardrailResult, phase: String): Either[JsValue, ChatResponse] = result match {
+    case GuardrailResult.GuardrailDenied(msg) if originalProvider.guardrailsFailOnDeny => Left(Json.obj("error" -> "guardrail_denied", "error_description" -> msg, "phase" -> phase))
+    case GuardrailResult.GuardrailDenied(msg) => Right(deniedResponse(msg))
+    case GuardrailResult.GuardrailError(err) => Left(Json.obj("error" -> "bad_request", "error_description" -> err, "phase" -> phase))
+    case _ => Left(Json.obj("error" -> "bad_request", "error_description" -> "unexpected guardrail result", "phase" -> phase))
+  }
+
+  // runs the After phase on the messages of an answer, and gives them back as the guardrails leave them (re-inflated
+  // placeholders...)
+  private def judge(messages: Seq[OutputChatMessage], attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Either[GuardrailResult, Seq[OutputChatMessage]]] = {
+    originalProvider.guardrails.call(GuardrailsCallPhase.After, messages, originalProvider, chatClient, attrs).map {
+      case GuardrailResult.GuardrailPass => Right(messages)
       case GuardrailResult.GuardrailTransform(newMessages) =>
-        val newOutputs = newMessages.collect { case o: OutputChatMessage => o }
-        if (newOutputs.size == r.generations.size) {
-          Right(r.copy(generations = r.generations.zip(newOutputs).map { case (g, m) => g.copy(message = m) }))
-        } else {
-          Right(r) // size mismatch: skip re-inflation rather than drop generations
+        val outputs = newMessages.collect { case o: OutputChatMessage => o }
+        // size mismatch: skip re-inflation rather than drop generations
+        Right(if (outputs.size == messages.size) outputs else messages)
+      case other => Left(other)
+    }
+  }
+
+  // a streamed answer is judged as a blocking one, once it is whole, then sent chunk by chunk as it came
+  private def judgeStream(source: Source[ChatResponseChunk, ?], model: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
+    given Materializer = env.otoroshiMaterializer
+    source.runWith(Sink.seq).transformWith {
+      case Failure(e) => Left(FirstTokenWatch.errorOf(e)).vfuture
+      case Success(chunks) =>
+        val answers = chunks.flatMap(_.choices).groupBy(_.index).toSeq.sortBy(_._1).map { case (index, choices) =>
+          val answer = new ResponsesStreamAccumulator()
+          answer.accumulate(ChatResponseChunk("", 0L, model, choices))
+          (index, OutputChatMessage("assistant", answer.wholeText, None, Json.obj("message" -> answer.chatMessage)))
         }
-      case GuardrailResult.GuardrailPass => Right(r)
+        judge(answers.map(_._2), attrs).map {
+          case Left(result) => refused(result, "after").map { response =>
+            // what the answer consumed was consumed
+            val consumed = chunks.map(_.copy(choices = Seq.empty)).filter(c => c.usage.isDefined || c.costs.isDefined || c.impacts.isDefined || c.budget.isDefined)
+            response.toSource(model).concat(Source(consumed))
+          }
+          case Right(messages) =>
+            val rewritten = answers.zip(messages).collect { case ((index, before), after) if after.content != before.content => index -> after.content }.toMap
+            Right(Source(withTexts(chunks, rewritten)))
+        }
+    }
+  }
+
+  // the new text of a choice goes out in one piece, where its text started
+  private def withTexts(chunks: Seq[ChatResponseChunk], texts: Map[Long, String]): Seq[ChatResponseChunk] = {
+    val sent = scala.collection.mutable.Set.empty[Long]
+    chunks.map { chunk =>
+      chunk.copy(choices = chunk.choices.map { choice =>
+        if (!texts.contains(choice.index) || choice.delta.content.forall(_.isEmpty)) choice
+        else choice.copy(delta = choice.delta.copy(content = if (sent.add(choice.index)) texts.get(choice.index) else None))
+      })
     }
   }
 
   override def invoke(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     resolveBefore(kind, originalPrompt, attrs, originalBody).flatMap {
-      case Left(GuardrailResult.GuardrailError(err)) => Left(Json.obj("error" -> "bad_request", "error_description" -> err, "phase" -> "before")).vfuture
-      case Left(GuardrailResult.GuardrailDenied(msg)) if originalProvider.guardrailsFailOnDeny => Left(Json.obj("error" -> "guardrail_denied", "error_description" -> msg, "phase" -> "before")).vfuture
-      case Left(GuardrailResult.GuardrailDenied(msg)) => Right(deniedResponse(msg)).vfuture
-      case Left(_) => Left(Json.obj("error" -> "bad_request", "error_description" -> "unexpected guardrail result", "phase" -> "before")).vfuture
+      case Left(result) => refused(result, "before").vfuture
       case Right((effectivePrompt, effectiveBody)) => chatClient.invoke(kind, effectivePrompt, attrs, effectiveBody).flatMap {
         case Left(err) => Left(err).vfuture
-        case Right(r) => runAfter(r, attrs)
+        case Right(r) => judge(r.generations.map(_.message), attrs).map {
+          case Left(result) => refused(result, "after")
+          case Right(messages) => Right(r.copy(generations = r.generations.zip(messages).map { case (g, m) => g.copy(message = m) }))
+        }
       }
     }
   }
 
   override def invokeStream(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
+    val model = originalBody.select("model").asOpt[String].getOrElse("model")
+    val judged = originalProvider.guardrails.judges(GuardrailsCallPhase.After, attrs)
+    val mode = originalProvider.guardrailsStream
+    if (judged && mode == GuardrailsStream.Refuse) {
+      return Left(Json.obj("error" -> "bad_request", "error_description" -> "the answers of this provider are judged by guardrails before they are sent, they can not be streamed", "phase" -> "before")).vfuture
+    }
+    if (judged && mode == GuardrailsStream.Skip) GuardrailsStream.warnSkipped(originalProvider)
     resolveBefore(kind, originalPrompt, attrs, originalBody).flatMap {
-      case Left(GuardrailResult.GuardrailError(err)) => Left(Json.obj("error" -> "bad_request", "error_description" -> err, "phase" -> "before")).vfuture
-      case Left(GuardrailResult.GuardrailDenied(msg)) => Right(deniedResponse(msg).toSource(originalBody.select("model").asOpt[String].getOrElse("model"))).vfuture
-      case Left(_) => Left(Json.obj("error" -> "bad_request", "error_description" -> "unexpected guardrail result", "phase" -> "before")).vfuture
-      case Right((effectivePrompt, effectiveBody)) => chatClient.invokeStream(kind, effectivePrompt, attrs, effectiveBody)
+      case Left(result) => refused(result, "before").map(_.toSource(model)).vfuture
+      case Right((effectivePrompt, effectiveBody)) => chatClient.invokeStream(kind, effectivePrompt, attrs, effectiveBody).flatMap {
+        case Right(source) if judged && mode != GuardrailsStream.Skip => judgeStream(source, model, attrs)
+        case result => result.vfuture
+      }
     }
   }
 }

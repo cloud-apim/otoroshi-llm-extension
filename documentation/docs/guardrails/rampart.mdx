@@ -48,10 +48,11 @@ across the whole conversation, so multi-turn context stays coherent.
 ### Re-inflation (optional round-trip)
 
 With `reinflate: true` and `after: true`, the placeholders are restored to their original
-values in the (non-streamed) response. The mapping is kept per-request, in memory only.
+values in the response. The mapping is kept per-request, in memory only.
 The upstream LLM never sees the real values; the end user gets them back.
 
-> Re-inflation is **not** applied to streamed responses (SSE).
+> A streamed response is read until its end before its placeholders are restored, then sent as a stream. See
+> [streamed responses](/docs/guardrails/overview#streamed-responses).
 
 ## Configuration
 
@@ -159,7 +160,7 @@ containing PII is rejected:
   Recall on non-Latin scripts (e.g. CJK, Arabic, Cyrillic) is significantly lower.
 - Not a defense against motivated adversaries (e.g. zero-width / homoglyph obfuscation); pair it
   with the deterministic validators it already includes and with other guardrails as needed.
-- Re-inflation does not apply to streamed responses.
+- Re-inflation needs the whole response: with `guardrails_stream` set to `skip`, the streamed responses keep their placeholders.
 
 ## See also
 

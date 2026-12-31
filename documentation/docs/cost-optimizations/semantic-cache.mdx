@@ -16,7 +16,7 @@ The semantic cache uses a two-stage lookup:
 
 ### 1. Exact match (fast path)
 
-First, a SHA-512 hash of the call (all its messages, its model and its parameters) is checked against the cache. If an exact match is found, the response is returned immediately.
+First, a SHA-512 hash of the call (its provider, all its messages, its model and its parameters) is checked against the cache. If an exact match is found, the response is returned immediately.
 
 ### 2. Semantic similarity (vector search)
 
@@ -28,9 +28,10 @@ If a stored entry has a similarity score above the configured `score` threshold,
 
 Only the text of the last user message can be close. A cached response is used when the rest of the call is identical:
 
-- the system prompt, and the messages before and after the last user message (assistant messages, tool calls and their results)
+- the system prompt, and the messages before and after the last user message (assistant messages, tool calls and their results), with the ones a persistent memory adds for the session
 - the images and the files of the last user message
-- the model, and the parameters of the request (`temperature`, `tools`, `response_format`, etc.)
+- the provider, its options, the model, and the parameters of the request (`temperature`, `tools`, `response_format`, etc.)
+- the caller, when the response can depend on who asks. The `caller` option chooses who shares the cached responses, exactly as for the [simple cache](/docs/cost-optimizations/simple-cache#the-caller), and the [same calls](/docs/cost-optimizations/simple-cache#calls-that-are-not-cached) are not cached
 
 `stream`, `user`, `metadata` and `session_id` are not compared, as they do not change the response.
 
@@ -58,6 +59,7 @@ The cache is configured on the **LLM Provider entity** in the `cache` section:
 | `embedding_ref` | string | — | Optional reference to an Embedding Model entity to use instead of the built-in AllMiniLmL6V2 |
 | `embedding_model` | string | default model of the embedding model | Model of that Embedding Model entity to use |
 | `redis_url` | string | — | Optional Redis URL to use Redis Stack as cache and vector search backend |
+| `caller` | string | — | Who shares the cached responses, see [the caller](/docs/cost-optimizations/simple-cache#the-caller) |
 
 ### Score tuning
 
@@ -126,10 +128,10 @@ Requires **Redis Stack** (the `redis-stack` or `redis-stack-server` Docker image
 
 ## Cache behavior
 
-- **In-memory mode**: Maximum **5000 entries** per provider. When a cached entry expires, its embedding is automatically cleaned up from the vector store.
+- **In-memory mode**: Maximum **5000 entries**, for all the providers of the instance. When a cached entry expires, its embedding is automatically cleaned up from the vector store.
 - **Redis mode**: No entry limit (limited by Redis memory). TTL is managed by Redis natively.
 - Cached responses return **zero token usage** (no cost incurred)
-- Both blocking and streaming responses are cached
+- Both blocking and streaming responses are cached. A streamed response is cached once it was read until its end
 
 ## Response headers and metadata
 
