@@ -5,7 +5,7 @@ import org.apache.pekko.http.scaladsl.model.{ContentType, HttpEntity, MediaTypes
 import org.apache.pekko.stream.scaladsl.{Framing, Source}
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.*
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{GenericApiResponseChoiceMessageToolCall, LlmFunctions}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{GenericApiResponseChoiceMessageToolCall, LlmFunctions, ProviderMcpTools}
 import io.azam.ulidj.ULID
 import otoroshi.env.Env
 import otoroshi.utils.TypedMap
@@ -280,12 +280,12 @@ class OpenAiApi(
 
   private def defaultReasoningInput(body: Option[JsValue]): ReasoningInput = ReasoningInput.forOpenAiApi(providerName, baseUrl, body.flatMap(_.select("model").asOptString))
 
-  override def callWithToolSupport(method: String, path: String, body: Option[JsValue], mcpConnectors: Seq[String], attrs: TypedMap, nameToFunction: Map[String, String], maxCalls: Int, currentCallCounter: Int, acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, OpenAiApiResponse]] = {
-    callWithToolSupport(method, path, body, mcpConnectors, attrs, nameToFunction, maxCalls, currentCallCounter, acc, defaultReasoningInput(body))
+  override def callWithToolSupport(method: String, path: String, body: Option[JsValue], mcpTools: ProviderMcpTools, attrs: TypedMap, nameToFunction: Map[String, String], maxCalls: Int, currentCallCounter: Int, acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, OpenAiApiResponse]] = {
+    callWithToolSupport(method, path, body, mcpTools, attrs, nameToFunction, maxCalls, currentCallCounter, acc, defaultReasoningInput(body))
   }
 
   // `reasoning`: how the provider takes back the reasoning that led to the tool calls
-  def callWithToolSupport(method: String, path: String, body: Option[JsValue], mcpConnectors: Seq[String], attrs: TypedMap, nameToFunction: Map[String, String], maxCalls: Int, currentCallCounter: Int, acc: UsageAccumulator, reasoning: ReasoningInput)(using ec: ExecutionContext): Future[Either[JsValue, OpenAiApiResponse]] = {
+  def callWithToolSupport(method: String, path: String, body: Option[JsValue], mcpTools: ProviderMcpTools, attrs: TypedMap, nameToFunction: Map[String, String], maxCalls: Int, currentCallCounter: Int, acc: UsageAccumulator, reasoning: ReasoningInput)(using ec: ExecutionContext): Future[Either[JsValue, OpenAiApiResponse]] = {
     // TODO: accumulate consumptions ???
     if (currentCallCounter >= maxCalls) {
       return call(method, path, body, acc)
@@ -301,12 +301,12 @@ class OpenAiApi(
               val toolCalls = resp.toolCalls
               // the reasoning that led to the calls goes back with them, the way the provider takes it
               val reasoningFields = Reasoning.write(Json.obj(), resp.choices.find(_.message.toolCalls.nonEmpty).map(c => Reasoning.of(c.message.raw)).getOrElse(Seq.empty), reasoning)
-              LlmFunctions.callToolsOpenai(toolCalls.map(tc => GenericApiResponseChoiceMessageToolCall(tc.raw)), mcpConnectors, providerName, attrs, nameToFunction)(using ec, env)
+              LlmFunctions.callToolsOpenai(toolCalls.map(tc => GenericApiResponseChoiceMessageToolCall(tc.raw)), mcpTools, providerName, attrs, nameToFunction)(using ec, env)
                 .flatMap { callResps =>
                   // val newMessages: Seq[JsValue] = messages.map(_.json) ++ callResps
                   val newMessages: Seq[JsValue] = messages ++ ReasoningToolLoop.openAi(callResps, reasoningFields)
                   val newBody = body.asObject ++ Json.obj("messages" -> JsArray(newMessages))
-                  callWithToolSupport(method, path, newBody.some, mcpConnectors, attrs, nameToFunction, maxCalls, currentCallCounter + 1, acc, reasoning)
+                  callWithToolSupport(method, path, newBody.some, mcpTools, attrs, nameToFunction, maxCalls, currentCallCounter + 1, acc, reasoning)
                 }
             }
           }
@@ -386,12 +386,12 @@ class OpenAiApi(
       .stream().observeStreamQuotas(providerName, url, quotaCredential, providerId)(using ec, env)
   }
 
-  override def streamWithToolSupport(method: String, path: String, body: Option[JsValue], mcpConnectors: Seq[String], attrs: TypedMap, nameToFunction: Map[String, String], maxCalls: Int, currentCallCounter: Int, acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, (Source[OpenAiChatResponseChunk, ?], WSResponse)]] = {
-    streamWithToolSupport(method, path, body, mcpConnectors, attrs, nameToFunction, maxCalls, currentCallCounter, acc, defaultReasoningInput(body))
+  override def streamWithToolSupport(method: String, path: String, body: Option[JsValue], mcpTools: ProviderMcpTools, attrs: TypedMap, nameToFunction: Map[String, String], maxCalls: Int, currentCallCounter: Int, acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, (Source[OpenAiChatResponseChunk, ?], WSResponse)]] = {
+    streamWithToolSupport(method, path, body, mcpTools, attrs, nameToFunction, maxCalls, currentCallCounter, acc, defaultReasoningInput(body))
   }
 
   // `reasoning`: how the provider takes back the reasoning that led to the tool calls
-  def streamWithToolSupport(method: String, path: String, body: Option[JsValue], mcpConnectors: Seq[String], attrs: TypedMap, nameToFunction: Map[String, String], maxCalls: Int, currentCallCounter: Int, acc: UsageAccumulator, reasoning: ReasoningInput)(using ec: ExecutionContext): Future[Either[JsValue, (Source[OpenAiChatResponseChunk, ?], WSResponse)]] = {
+  def streamWithToolSupport(method: String, path: String, body: Option[JsValue], mcpTools: ProviderMcpTools, attrs: TypedMap, nameToFunction: Map[String, String], maxCalls: Int, currentCallCounter: Int, acc: UsageAccumulator, reasoning: ReasoningInput)(using ec: ExecutionContext): Future[Either[JsValue, (Source[OpenAiChatResponseChunk, ?], WSResponse)]] = {
     if (currentCallCounter >= maxCalls) {
       return stream(method, path, body, acc)
     }
@@ -445,7 +445,7 @@ class OpenAiApi(
                 case (toolCall, idx) =>
                   GenericApiResponseChoiceMessageToolCall(toolCall.raw.asObject.deepMerge(Json.obj("function" -> Json.obj("arguments" -> toolCallArgs(idx)))))
               }
-              val a: Future[Either[JsValue, (Source[OpenAiChatResponseChunk, ?], WSResponse)]] = LlmFunctions.callToolsOpenai(calls, mcpConnectors, providerName, attrs, nameToFunction)(using ec, env)
+              val a: Future[Either[JsValue, (Source[OpenAiChatResponseChunk, ?], WSResponse)]] = LlmFunctions.callToolsOpenai(calls, mcpTools, providerName, attrs, nameToFunction)(using ec, env)
                 .flatMap { callResps =>
                   // val newMessages: Seq[JsValue] = messages.map(_.json) ++ callResps
                   val newMessages: Seq[JsValue] = messages ++ ReasoningToolLoop.openAi(callResps.map { resp =>
@@ -480,7 +480,7 @@ class OpenAiApi(
                     }
                   }, Reasoning.write(Json.obj(), streamedReasoning.result, reasoning))
                   val newBody = body.get.asObject ++ Json.obj("messages" -> JsArray(newMessages))
-                  streamWithToolSupport(method, path, newBody.some, mcpConnectors, attrs, nameToFunction, maxCalls, currentCallCounter + 1, acc, reasoning)
+                  streamWithToolSupport(method, path, newBody.some, mcpTools, attrs, nameToFunction, maxCalls, currentCallCounter + 1, acc, reasoning)
                 }
               Source.future(a).flatMapConcat {
                 case Left(err) => Source.failed(new Throwable(err.stringify))
@@ -562,6 +562,7 @@ case class OpenAiChatClientOptions(
   reasoningInput: Option[String] = None,
 ) extends ChatOptions {
 
+  lazy val mcpTools: ProviderMcpTools = ProviderMcpTools(mcpConnectors, mcpIncludeFunctions, mcpExcludeFunctions)
   lazy val wasmToolsNoInline: Seq[String] = wasmTools.filterNot(_.startsWith("__inline_"))
 
   lazy val wasmToolsInline: Seq[String] = wasmTools.filter(_.startsWith("__inline_"))
@@ -614,7 +615,7 @@ class OpenAiChatClient(val api: OpenAiApi, val options: OpenAiChatClientOptions,
       val reasoning = reasoningInput(finalModel.some)
       val tools = mergedOptions.select("tools").asOpt[JsArray].filter(_.value.nonEmpty).map(t => Json.obj("tools" -> t)).getOrElse {
         if (api.supportsTools && (options.wasmTools.nonEmpty || options.mcpConnectors.nonEmpty || options.searchEngines.nonEmpty)) {
-          LlmFunctions.toolsWithInline(options.wasmToolsNoInline, options.wasmToolsInline, options.mcpConnectors, options.mcpIncludeFunctions, options.mcpExcludeFunctions, attrs, options.searchEngines)
+          LlmFunctions.toolsWithInline(options.wasmToolsNoInline, options.wasmToolsInline, options.mcpTools, attrs, options.searchEngines)
         } else Json.obj()
       }
       val payload = Json.obj("model" -> finalModel, "messages" -> prompt.jsonWithFlavor(ChatMessageContentFlavor.OpenAi, reasoning), "add_generation_prompt" -> true) ++ tools
@@ -662,9 +663,9 @@ class OpenAiChatClient(val api: OpenAiApi, val options: OpenAiChatClientOptions,
     val streamSlugWritten = new java.util.concurrent.atomic.AtomicBoolean(false)
     val callF = if (!hasToolsInRequest && api.supportsTools && (options.wasmTools.nonEmpty || options.mcpConnectors.nonEmpty || options.a2aConnectors.nonEmpty || options.searchEngines.nonEmpty)) {
       attrs.put(com.cloud.apim.otoroshi.extensions.aigateway.entities.A2ASupport.A2AConnectorsKey -> options.a2aConnectors)
-      val tools = LlmFunctions.tools(options.wasmTools, options.mcpConnectors, options.mcpIncludeFunctions, options.mcpExcludeFunctions, attrs, options.searchEngines)
+      val tools = LlmFunctions.tools(options.wasmTools, options.mcpTools, attrs, options.searchEngines)
       val nameToFunction = LlmFunctions.nameToFunction(options.wasmToolsNoInline)
-      api.streamWithToolSupport("POST", "/chat/completions", Some(mergedOptions ++ tools ++ Json.obj("messages" -> prompt.jsonWithFlavor(ChatMessageContentFlavor.OpenAi, reasoning))), options.mcpConnectors, attrs, nameToFunction, options.maxFunctionCalls, 0, acc, reasoning)
+      api.streamWithToolSupport("POST", "/chat/completions", Some(mergedOptions ++ tools ++ Json.obj("messages" -> prompt.jsonWithFlavor(ChatMessageContentFlavor.OpenAi, reasoning))), options.mcpTools, attrs, nameToFunction, options.maxFunctionCalls, 0, acc, reasoning)
     } else {
       api.stream("POST", "/chat/completions", Some(mergedOptions ++ Json.obj("messages" -> prompt.jsonWithFlavor(ChatMessageContentFlavor.OpenAi, reasoning))), acc)
     }
@@ -793,10 +794,10 @@ class OpenAiChatClient(val api: OpenAiApi, val options: OpenAiChatClientOptions,
     val acc = new UsageAccumulator()
     val callF = if (!hasToolsInRequest && api.supportsTools && (options.wasmTools.nonEmpty || options.mcpConnectors.nonEmpty || options.a2aConnectors.nonEmpty || options.searchEngines.nonEmpty)) {
       attrs.put(com.cloud.apim.otoroshi.extensions.aigateway.entities.A2ASupport.A2AConnectorsKey -> options.a2aConnectors)
-      val tools = LlmFunctions.toolsWithInline(options.wasmToolsNoInline, options.wasmToolsInline, options.mcpConnectors, options.mcpIncludeFunctions, options.mcpExcludeFunctions, attrs, options.searchEngines)
+      val tools = LlmFunctions.toolsWithInline(options.wasmToolsNoInline, options.wasmToolsInline, options.mcpTools, attrs, options.searchEngines)
       val nameToFunction = LlmFunctions.nameToFunction(options.wasmToolsNoInline)
       // println(s"tools added: ${tools.prettify}")
-      api.callWithToolSupport("POST", "/chat/completions", Some(mergedOptions ++ tools ++ Json.obj("messages" -> prompt.jsonWithFlavor(ChatMessageContentFlavor.OpenAi, reasoning))), options.mcpConnectors, attrs, nameToFunction, options.maxFunctionCalls, 0, acc, reasoning)
+      api.callWithToolSupport("POST", "/chat/completions", Some(mergedOptions ++ tools ++ Json.obj("messages" -> prompt.jsonWithFlavor(ChatMessageContentFlavor.OpenAi, reasoning))), options.mcpTools, attrs, nameToFunction, options.maxFunctionCalls, 0, acc, reasoning)
     } else {
       api.call("POST", "/chat/completions", Some(mergedOptions ++ Json.obj("messages" -> prompt.jsonWithFlavor(ChatMessageContentFlavor.OpenAi, reasoning))), acc)
     }

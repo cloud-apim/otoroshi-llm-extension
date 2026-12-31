@@ -4,6 +4,7 @@ import com.cloud.apim.otoroshi.extensions.aigateway.LlmExtensionOneOtoroshiServe
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.*
 import com.cloud.apim.otoroshi.extensions.aigateway.*
 import org.apache.pekko.stream.scaladsl.{Sink, Source}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.ProviderMcpTools
 import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
 import play.api.libs.json.*
@@ -56,14 +57,14 @@ class AzureToolRoundsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
 
   test("a call runs the tools of the model for max_function_calls rounds, then asks for its answer") {
     val api = new AlwaysCallingTools
-    val resp = api.callWithToolSupport("POST", "/chat/completions", Some(body), Seq.empty, TypedMap.empty, Map.empty, 3, 0, new UsageAccumulator())(using ec).awaitf(30.seconds)
+    val resp = api.callWithToolSupport("POST", "/chat/completions", Some(body), ProviderMcpTools.none, TypedMap.empty, Map.empty, 3, 0, new UsageAccumulator())(using ec).awaitf(30.seconds)
     assertEquals(resp.toOption.get.body.at("choices.0.message.content").asOptString, Some("done"))
     check(api, 3)
   }
 
   test("a stream does the same") {
     val api = new AlwaysCallingTools
-    val chunks = api.streamWithToolSupport("POST", "/chat/completions", Some(body), Seq.empty, TypedMap.empty, Map.empty, 3, 0, new UsageAccumulator())(using ec)
+    val chunks = api.streamWithToolSupport("POST", "/chat/completions", Some(body), ProviderMcpTools.none, TypedMap.empty, Map.empty, 3, 0, new UsageAccumulator())(using ec)
       .awaitf(30.seconds).toOption.get._1.runWith(Sink.seq)(using mat).awaitf(30.seconds)
     assertEquals(chunks.flatMap(_.choices.flatMap(_.delta).flatMap(_.content)).mkString, "done")
     check(api, 3)
@@ -71,7 +72,7 @@ class AzureToolRoundsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
 
   test("a call without tools is sent as it is") {
     val api = new AlwaysCallingTools
-    api.callWithToolSupport("POST", "/chat/completions", Some(body - "tools"), Seq.empty, TypedMap.empty, Map.empty, 0, 0, new UsageAccumulator())(using ec).awaitf(30.seconds)
+    api.callWithToolSupport("POST", "/chat/completions", Some(body - "tools"), ProviderMcpTools.none, TypedMap.empty, Map.empty, 0, 0, new UsageAccumulator())(using ec).awaitf(30.seconds)
     assertEquals(api.bodies.asScala.toSeq, Seq[JsValue](body - "tools"))
   }
 

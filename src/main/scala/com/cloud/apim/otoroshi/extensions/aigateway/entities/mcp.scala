@@ -3,7 +3,7 @@ package com.cloud.apim.otoroshi.extensions.aigateway.entities
 import org.apache.pekko.stream.scaladsl.{Sink, Source}
 import com.cloud.apim.otoroshi.extensions.aigateway.agents.InlineFunctions
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.McpConnectorTransportKind.Stdio
-import com.cloud.apim.otoroshi.extensions.aigateway.mcp.{McpClientKey, McpClientPools, McpProtocol, McpStatelessHttpClient, McpStatelessHttpTransport, MetaMcpClient, OpenApiMcpClient, WsMcpTransport}
+import com.cloud.apim.otoroshi.extensions.aigateway.mcp.{McpClientKey, McpClientPools, McpProtocol, McpStatelessHttpClient, McpStatelessHttpTransport, MetaMcpClient, MetaServer, OpenApiMcpClient, WsMcpTransport}
 import com.google.gson.Gson
 import dev.langchain4j.agent.tool.{ToolExecutionRequest, ToolSpecification}
 import dev.langchain4j.mcp.client.transport.http.{HttpMcpTransport, StreamableHttpMcpTransport}
@@ -22,7 +22,7 @@ import otoroshi.storage.{BasicStore, RedisLike, RedisLikeStore}
 import otoroshi.utils.syntax.implicits.*
 import otoroshi.utils.{JsonPathValidator, RegexPool, TypedMap}
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.{AiExtension, AiGatewayExtensionDatastores, AiGatewayExtensionState}
-import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.McpOAuthFilterUtils
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{ClientHints, McpOAuthFilterUtils}
 import play.api.libs.json.*
 
 import java.util.UUID
@@ -408,6 +408,11 @@ case class McpItemFilters(
   private def rulesAllow(name: String, ctx: => JsValue)(category: McpConnectorRules => McpConnectorCategoryRules)(using env: Env): Boolean =
     !category(disallowRules).refuses(name, ctx) && category(allowRules).allows(name, ctx)
 
+  // what filters written where the meta tools are shown say of the tools behind these. A list that only names meta tools
+  // chooses the ones that are shown, and nothing else
+  def behindMeta: McpItemFilters =
+    if (includeFunctions.nonEmpty && includeFunctions.forall(MetaMcpClient.toolSpecsByName.contains)) copy(includeFunctions = Seq.empty) else this
+
   def hasToolRules: Boolean = allowRules.toolRules.rules.nonEmpty || disallowRules.toolRules.rules.nonEmpty
 
   def allowsTool(name: String, ctx: => JsValue)(using env: Env): Boolean =
@@ -526,6 +531,9 @@ case class McpConnector(
   // the filters of the server serving it (see McpProxyEndpointConfig.applyFiltersTo), on top of its own: an item has to
   // pass all of them. Never written
   restrictedBy: Seq[McpItemFilters] = Seq.empty,
+  // how the server serving a connector of kind `meta` serves the connectors behind it: as its own. Without a server, they
+  // are the ones of this connector (see MetaMcpClient). Never written
+  servedBehind: Option[McpConnector => MetaServer] = None,
 ) extends EntityLocationSupport {
   override def internalId: String = id
 
@@ -563,6 +571,19 @@ case class McpConnector(
     }
     val target = hash(resolved)
     (target, target == hash(resolvedTransportAndHeaders(TypedMap.empty)))
+  }
+
+  /**
+   * What tells the callers apart for the server of this connector: the token it forwards, what its settings read of them,
+   * the hints of their client. Its answers can be different for each value. Nothing when it calls it the same way for all.
+   */
+  def callerTarget(attrs: TypedMap)(using env: Env): Option[String] = transport.kind match {
+    case McpConnectorTransportKind.Meta | McpConnectorTransportKind.Openapi => None
+    case _ if !(clientDependsOnCaller || forwardClientHints)                => None
+    case _ =>
+      // the headers of the hints hold the id of the request
+      val target = clientTarget(copy(forwardClientHints = false).resolvedTransportAndHeaders(attrs))._1
+      Some(if (forwardClientHints) s"$target|${ClientHints.upstreamMeta(attrs).stringify}" else target)
   }
 
   // EL-evaluated transport + computed headers (incl. forwardAuth / {input_token} substitution).
@@ -1151,6 +1172,26 @@ object McpSupportImplicits {
   }
 }
 
+/**
+ * The MCP tools a provider gives its models: the ones of its connectors that its own lists let through. The lists add to
+ * the filters of each connector, when the tools are shown to a model and when it calls one.
+ */
+case class ProviderMcpTools(connectors: Seq[String], includeFunctions: Seq[String] = Seq.empty, excludeFunctions: Seq[String] = Seq.empty) {
+
+  private lazy val filters = McpItemFilters(includeFunctions = includeFunctions, excludeFunctions = excludeFunctions)
+
+  // the connector at a place of the list: the names the models read have this place, not its id
+  def at(idx: Int)(using env: Env): Option[McpConnector] = connectors.lift(idx)
+    .flatMap(id => env.adminExtensions.extension[AiExtension].get.states.mcpConnector(id))
+    .map(c => c.copy(restrictedBy = c.restrictedBy :+ filters))
+
+  def all(using env: Env): Seq[(McpConnector, Int)] = connectors.indices.flatMap(idx => at(idx).map(c => (c, idx)))
+}
+
+object ProviderMcpTools {
+  val none = ProviderMcpTools(Seq.empty)
+}
+
 object McpSupport {
 
   import McpSupportImplicits.*
@@ -1278,11 +1319,10 @@ object McpSupport {
     }
   }
 
-  def tools(connectors: Seq[String], includeFunctions: Seq[String], excludeFunctions: Seq[String], attrs: TypedMap)(using env: Env, ec: ExecutionContext): Seq[JsObject] = {
-    val ext = env.adminExtensions.extension[AiExtension].get
-    connectors.zipWithIndex.flatMap(tuple => ext.states.mcpConnector(tuple._1).map(v => (v, tuple._2))).flatMap {
+  def tools(mcpTools: ProviderMcpTools, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Seq[JsObject] = {
+    mcpTools.all.flatMap {
       case (connector, idx) =>
-        connector.copy(includeFunctions = connector.includeFunctions ++ includeFunctions, excludeFunctions = connector.excludeFunctions ++ excludeFunctions).listToolsBlocking(attrs).map { function =>
+        connector.listToolsBlocking(attrs).map { function =>
           val additionalProperties: scala.Boolean = Option(function.parameters().additionalProperties()).map(_.booleanValue()).getOrElse(false)
           val required: Seq[String] = Option(function.parameters().required()).map(_.asScala.toSeq).getOrElse(Seq.empty)
           val properties: JsObject = JsObject(Option(function.parameters().properties()).map(_.asScala).getOrElse(Map.empty[String, JsonSchemaElement]).view.mapValues(schemaToJson).toMap)
@@ -1307,12 +1347,11 @@ object McpSupport {
     }
   }
 
-  def toolsCohere(connectors: Seq[String], includeFunctions: Seq[String], excludeFunctions: Seq[String], attrs: TypedMap)(using env: Env, ec: ExecutionContext): (Seq[JsObject], Map[String, String]) = {
-    val ext = env.adminExtensions.extension[AiExtension].get
+  def toolsCohere(mcpTools: ProviderMcpTools, attrs: TypedMap)(using env: Env, ec: ExecutionContext): (Seq[JsObject], Map[String, String]) = {
     val map = new TrieMap[String, String]()
-    (connectors.zipWithIndex.flatMap(tuple => ext.states.mcpConnector(tuple._1).map(v => (v, tuple._2))).flatMap {
+    (mcpTools.all.flatMap {
       case (connector, idx) =>
-        connector.copy(includeFunctions = connector.includeFunctions ++ includeFunctions, excludeFunctions = connector.excludeFunctions ++ excludeFunctions).listToolsBlocking(attrs).map { function =>
+        connector.listToolsBlocking(attrs).map { function =>
           val additionalProperties: scala.Boolean = Option(function.parameters().additionalProperties()).map(_.booleanValue()).getOrElse(false)
           val required: Seq[String] = Option(function.parameters().required()).map(_.asScala.toSeq).getOrElse(Seq.empty)
           val properties: JsObject = JsObject(Option(function.parameters().properties()).map(_.asScala).getOrElse(Map.empty[String, JsonSchemaElement]).view.mapValues(schemaToJson).toMap)
@@ -1339,11 +1378,10 @@ object McpSupport {
     }, map.toMap)
   }
 
-  def toolsAnthropic(connectors: Seq[String], includeFunctions: Seq[String], excludeFunctions: Seq[String], attrs: TypedMap)(using env: Env, ec: ExecutionContext): Seq[JsObject] = {
-    val ext = env.adminExtensions.extension[AiExtension].get
-    connectors.zipWithIndex.flatMap(tuple => ext.states.mcpConnector(tuple._1).map(v => (v, tuple._2))).flatMap {
+  def toolsAnthropic(mcpTools: ProviderMcpTools, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Seq[JsObject] = {
+    mcpTools.all.flatMap {
       case (connector, idx) =>
-        connector.copy(includeFunctions = connector.includeFunctions ++ includeFunctions, excludeFunctions = connector.excludeFunctions ++ excludeFunctions).listToolsBlocking(attrs).map { function =>
+        connector.listToolsBlocking(attrs).map { function =>
           val additionalProperties: scala.Boolean = Option(function.parameters().additionalProperties()).map(_.booleanValue()).getOrElse(false)
           val required: Seq[String] = Option(function.parameters().required()).map(_.asScala.toSeq).getOrElse(Seq.empty)
           val properties: JsObject = JsObject(Option(function.parameters().properties()).map(_.asScala).getOrElse(Map.empty[String, JsonSchemaElement]).view.mapValues(schemaToJson).toMap)
@@ -1363,8 +1401,8 @@ object McpSupport {
     }
   }
 
-  def callToolsOpenai(functions: Seq[GenericApiResponseChoiceMessageToolCall], connectors: Seq[String], providerName: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[JsValue]] = {
-    callTool(functions, connectors, attrs) { (resp, tc) =>
+  def callToolsOpenai(functions: Seq[GenericApiResponseChoiceMessageToolCall], mcpTools: ProviderMcpTools, providerName: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[JsValue]] = {
+    callTool(functions, mcpTools, attrs) { (resp, tc) =>
       Source(List(Json.obj("role" -> "assistant", "tool_calls" -> Json.arr(tc.raw)), Json.obj(
         "role" -> "tool",
         "content" -> resp,
@@ -1377,8 +1415,8 @@ object McpSupport {
     }
   }
 
-  def callToolsCohere(functions: Seq[GenericApiResponseChoiceMessageToolCall], connectors: Seq[String], providerName: String, fmap: Map[String, String], attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[JsValue]] = {
-    callToolCohere(functions, connectors, fmap, attrs) { (resp, tc) =>
+  def callToolsCohere(functions: Seq[GenericApiResponseChoiceMessageToolCall], mcpTools: ProviderMcpTools, providerName: String, fmap: Map[String, String], attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[JsValue]] = {
+    callToolCohere(functions, mcpTools, fmap, attrs) { (resp, tc) =>
       Source(List(Json.obj("role" -> "assistant", "tool_calls" -> Json.arr(tc.raw)), Json.obj(
         "role" -> "tool",
         "content" -> resp,
@@ -1391,19 +1429,18 @@ object McpSupport {
     }
   }
 
-  private def callToolCohere(functions: Seq[GenericApiResponseChoiceMessageToolCall], connectors: Seq[String], fmap: Map[String, String], attrs: TypedMap)(f: (String, GenericApiResponseChoiceMessageToolCall) => Source[JsValue, ?])(using ec: ExecutionContext, env: Env): Future[Seq[JsValue]] = {
+  private def callToolCohere(functions: Seq[GenericApiResponseChoiceMessageToolCall], mcpTools: ProviderMcpTools, fmap: Map[String, String], attrs: TypedMap)(f: (String, GenericApiResponseChoiceMessageToolCall) => Source[JsValue, ?])(using ec: ExecutionContext, env: Env): Future[Seq[JsValue]] = {
     Source(functions.toList)
       .mapAsync(1) { _toolCall =>
         val fn = _toolCall.raw.select("function").asObject
-        val nfn = fn ++ Json.obj("name" -> fmap(fn.select("name").asString))
-        val toolCall = GenericApiResponseChoiceMessageToolCall(_toolCall.raw.asObject ++ Json.obj("function" -> nfn))
+        // the names the model reads are hashes: `fmap` has the place of the connector and the name of the tool of each
+        val name = fmap.get(fn.select("name").asString.stripPrefix("mcp___")).map(n => s"mcp___$n").getOrElse("mcp___-1___unknown")
+        val toolCall = GenericApiResponseChoiceMessageToolCall(_toolCall.raw.asObject ++ Json.obj("function" -> (fn ++ Json.obj("name" -> name))))
 
         val cid = toolCall.function.connectorId
-        val connectorId = connectors(cid)
         val functionName = toolCall.function.connectorFunctionName
-        val ext = env.adminExtensions.extension[AiExtension].get
-        ext.states.mcpConnector(connectorId) match {
-          case None => (s"undefined mcp connector ${connectorId}", toolCall).some.vfuture
+        mcpTools.at(cid) match {
+          case None => (s"undefined mcp connector ${mcpTools.connectors.lift(cid).getOrElse(cid)}", _toolCall).some.vfuture
           case Some(function) => {
             AiExtension.logger.debug(s"calling mcp function '${functionName}'")
             function.call(functionName, toolCall.function.arguments, attrs).map { r =>
@@ -1421,8 +1458,8 @@ object McpSupport {
       .runWith(Sink.seq)(using env.otoroshiMaterializer)
   }
 
-  def callToolsAnthropic(functions: Seq[AnthropicApiResponseChoiceMessageToolCall], connectors: Seq[String], providerName: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[JsValue]] = {
-    callAnthropic(functions, connectors, attrs) { (resp, tc) =>
+  def callToolsAnthropic(functions: Seq[AnthropicApiResponseChoiceMessageToolCall], mcpTools: ProviderMcpTools, providerName: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[JsValue]] = {
+    callAnthropic(functions, mcpTools, attrs) { (resp, tc) =>
       Source(List(
         Json.obj("role" -> "assistant", "content" -> Json.arr(Json.obj(
           "type" -> "tool_use",
@@ -1438,16 +1475,14 @@ object McpSupport {
     }
   }
 
-  private def callAnthropic(functions: Seq[AnthropicApiResponseChoiceMessageToolCall], connectors: Seq[String], attrs: TypedMap)(f: (String, AnthropicApiResponseChoiceMessageToolCall) => Source[JsValue, ?])(using ec: ExecutionContext, env: Env): Future[Seq[JsValue]] = {
+  private def callAnthropic(functions: Seq[AnthropicApiResponseChoiceMessageToolCall], mcpTools: ProviderMcpTools, attrs: TypedMap)(f: (String, AnthropicApiResponseChoiceMessageToolCall) => Source[JsValue, ?])(using ec: ExecutionContext, env: Env): Future[Seq[JsValue]] = {
     Source(functions.toList)
       .mapAsync(1) { toolCall =>
         val args = toolCall.arguments
         val cid: Int = toolCall.connectorId
         val functionName: String = toolCall.connectorFunctionName
-        val connectorId = connectors(cid)
-        val ext = env.adminExtensions.extension[AiExtension].get
-        ext.states.mcpConnector(connectorId) match {
-          case None => (s"undefined mcp connector ${connectorId}", toolCall).some.vfuture
+        mcpTools.at(cid) match {
+          case None => (s"undefined mcp connector ${mcpTools.connectors.lift(cid).getOrElse(cid)}", toolCall).some.vfuture
           case Some(function) => {
             AiExtension.logger.debug(s"calling mcp function '${functionName}'")
             function.call(functionName, args, attrs).map { r =>
@@ -1465,8 +1500,8 @@ object McpSupport {
       .runWith(Sink.seq)(using env.otoroshiMaterializer)
   }
 
-  def callToolsOllama(functions: Seq[GenericApiResponseChoiceMessageToolCall], connectors: Seq[String], attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[JsValue]] = {
-    callTool(functions, connectors, attrs) { (resp, tc) =>
+  def callToolsOllama(functions: Seq[GenericApiResponseChoiceMessageToolCall], mcpTools: ProviderMcpTools, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Seq[JsValue]] = {
+    callTool(functions, mcpTools, attrs) { (resp, tc) =>
       Source(List(Json.obj("role" -> "assistant", "content" -> "", "tool_calls" -> Json.arr(tc.raw)), Json.obj(
         "role" -> "tool",
         "content" -> resp,
@@ -1474,15 +1509,13 @@ object McpSupport {
     }
   }
 
-  private def callTool(functions: Seq[GenericApiResponseChoiceMessageToolCall], connectors: Seq[String], attrs: TypedMap)(f: (String, GenericApiResponseChoiceMessageToolCall) => Source[JsValue, ?])(using ec: ExecutionContext, env: Env): Future[Seq[JsValue]] = {
+  private def callTool(functions: Seq[GenericApiResponseChoiceMessageToolCall], mcpTools: ProviderMcpTools, attrs: TypedMap)(f: (String, GenericApiResponseChoiceMessageToolCall) => Source[JsValue, ?])(using ec: ExecutionContext, env: Env): Future[Seq[JsValue]] = {
     Source(functions.toList)
       .mapAsync(1) { toolCall =>
         val cid = toolCall.function.connectorId
-        val connectorId = connectors(cid)
         val functionName = toolCall.function.connectorFunctionName
-        val ext = env.adminExtensions.extension[AiExtension].get
-        ext.states.mcpConnector(connectorId) match {
-          case None => (s"undefined mcp connector ${connectorId}", toolCall).some.vfuture
+        mcpTools.at(cid) match {
+          case None => (s"undefined mcp connector ${mcpTools.connectors.lift(cid).getOrElse(cid)}", toolCall).some.vfuture
           case Some(function) => {
             AiExtension.logger.debug(s"calling mcp function '${functionName}'")
             function.call(functionName, toolCall.function.arguments, attrs).map { r =>

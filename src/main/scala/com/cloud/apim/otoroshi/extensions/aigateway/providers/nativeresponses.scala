@@ -4,7 +4,7 @@ import org.apache.pekko.stream.scaladsl.{Framing, Source}
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.*
 import com.cloud.apim.otoroshi.extensions.aigateway.catalog.ModelsMetadata
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{A2ASupport, GenericApiResponseChoiceMessageToolCall, LlmFunctions}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{A2ASupport, GenericApiResponseChoiceMessageToolCall, LlmFunctions, ProviderMcpTools}
 import io.azam.ulidj.ULID
 import otoroshi.env.Env
 import otoroshi.utils.TypedMap
@@ -28,6 +28,7 @@ case class NativeResponsesToolsOptions(
   mcpExcludeFunctions: Seq[String] = Seq.empty,
   maxFunctionCalls: Int = 10,
 ) {
+  def mcpTools: ProviderMcpTools = ProviderMcpTools(mcpConnectors, mcpIncludeFunctions, mcpExcludeFunctions)
   def hasConfiguredTools: Boolean = wasmToolsNoInline.nonEmpty || wasmToolsInline.nonEmpty ||
     mcpConnectors.nonEmpty || a2aConnectors.nonEmpty || searchEngines.nonEmpty
 }
@@ -95,7 +96,7 @@ trait NativeResponsesSupport extends ChatClient {
     val gatewayTools = !hasToolsInRequest && responsesSupportsTools && toolsOptions.hasConfiguredTools
     val withTools = if (gatewayTools) {
       attrs.put(A2ASupport.A2AConnectorsKey -> toolsOptions.a2aConnectors)
-      val tools = LlmFunctions.toolsWithInline(toolsOptions.wasmToolsNoInline, toolsOptions.wasmToolsInline, toolsOptions.mcpConnectors, toolsOptions.mcpIncludeFunctions, toolsOptions.mcpExcludeFunctions, attrs, toolsOptions.searchEngines)
+      val tools = LlmFunctions.toolsWithInline(toolsOptions.wasmToolsNoInline, toolsOptions.wasmToolsInline, toolsOptions.mcpTools, attrs, toolsOptions.searchEngines)
       params ++ Json.obj("tools" -> OpenAiResponsesBodyConverter.chatToolsToResponsesTools(tools.select("tools").asOpt[Seq[JsObject]].getOrElse(Seq.empty)))
     } else {
       params
@@ -173,7 +174,7 @@ trait NativeResponsesSupport extends ChatClient {
               "function" -> Json.obj("name" -> name, "arguments" -> arguments),
             ))
           }
-          LlmFunctions.callToolsOpenai(calls, responsesToolsOptions.mcpConnectors, responsesProviderKind, attrs, nameToFunction)(using ec, env).flatMap { callResps =>
+          LlmFunctions.callToolsOpenai(calls, responsesToolsOptions.mcpTools, responsesProviderKind, attrs, nameToFunction)(using ec, env).flatMap { callResps =>
             val previousInput = body.select("input").asOpt[Seq[JsObject]].getOrElse(Seq.empty)
             // the tool results come back as chat messages, turn them into responses input items
             val resultItems = OpenAiResponsesBodyConverter.chatMessagesToInput(callResps.map(_.asObject)).value.map(_.asObject)

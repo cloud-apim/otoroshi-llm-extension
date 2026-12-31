@@ -809,6 +809,18 @@ The **Meta** connector (`transport.kind: "meta"`) aggregates several other MCP c
 
 The child connectors are listed and called for the caller of the meta connector: their `allow_rules` and `disallow_rules`, their audit events and the token they forward (`forward_auth`) are about this caller. A tool their rules refuse to it is not in `list_tools`, `get_tool_schema` and `search_tools`, and `execute` answers that it can not be called.
 
+### Filters
+
+The tools of the child connectors have to pass the filters of the meta connector on top of their own: its `exclude_functions`, its `allow_rules` and `disallow_rules`, and its `include_functions`. An `include_functions` that only names meta tools chooses the ones that are shown, and says nothing of the tools behind them. To choose both, name both:
+
+```js
+{
+  "include_functions": ["list_tools", "execute", "get_.*"]
+}
+```
+
+On an [MCP server](/docs/mcp/mcp-virtual-servers), what the server says of its tools is about the ones of the child connectors as well, as in its [meta mode](/docs/mcp/mcp-virtual-servers#meta-mode-tool-virtualization): its filters and rules, the scopes, the tools allowed to the API key, the options of each connector, the zero-trust checks, the rate limits, the quotas, the cache and the audit events. The names are the ones of the meta tools for the first ones, and the ones of the tools for the calls of an `execute`.
+
 ### `execute` and the inter-call expression language
 
 `execute` takes an ordered list of calls, each `{ server, tool, arguments, name? }`. Calls run **in order**, and a call can reference an earlier call's result with the placeholder `${<name>.<path>}` inside its (JSON-encoded) `arguments`:
