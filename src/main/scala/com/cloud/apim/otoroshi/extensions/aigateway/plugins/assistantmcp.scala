@@ -2,10 +2,11 @@ package otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins
 
 import org.apache.pekko.stream.Materializer
 import com.cloud.apim.otoroshi.extensions.aigateway.assistant.AssistantConfiguration
-import com.cloud.apim.otoroshi.extensions.aigateway.assistant.tools.{ToolCallContext, ToolRegistry}
+import com.cloud.apim.otoroshi.extensions.aigateway.assistant.tools.{AssistantCaller, ToolCallContext, ToolRegistry}
 import com.cloud.apim.otoroshi.extensions.aigateway.mcp.McpProtocol
 import com.cloud.apim.otoroshi.extensions.aigateway.mcp.McpProtocol.ErrorCodes
 import otoroshi.env.Env
+import otoroshi.next.models.NgRoute
 import otoroshi.next.plugins.api.*
 import otoroshi.next.proxy.NgProxyEngineError
 import otoroshi.utils.TypedMap
@@ -113,7 +114,11 @@ object AssistantMcpEndpointConfig {
     ),
     "cache_ttl_ms" -> Json.obj("type" -> "number", "label" -> "Cacheable results TTL in ms (2026-07-28)"),
     "provider" -> Json.obj("type" -> "string", "label" -> "LLM provider ref (unused by tools but kept for parity with the assistant config)"),
-    "apikey" -> Json.obj("type" -> "string", "label" -> "Admin API key id (used by the 'execute' tool to call Otoroshi admin API)"),
+    "apikey" -> Json.obj(
+      "type" -> "string",
+      "label" -> "Admin API key id (used by the 'execute' tool to call Otoroshi admin API)",
+      "props" -> Json.obj("help" -> "in the organization and the teams of the route, with no right outside of them. A super admin can allow other ones in the danger zone (Otoroshi Assistant)"),
+    ),
     "max_tool_calls" -> Json.obj("type" -> "number", "label" -> "Max tool calls"),
     "allow_api_usage" -> Json.obj("type" -> "bool", "label" -> "Allow admin API usage (gate the 'execute' tool)"),
     "allow_api_write" -> Json.obj("type" -> "bool", "label" -> "Allow admin API writes (POST/PUT/PATCH)"),
@@ -126,7 +131,7 @@ object AssistantMcpEndpoint {
 }
 
 // the Otoroshi Assistant tools surface served over Streamable HTTP
-case class AssistantMcpBackend(config: AssistantMcpEndpointConfig) extends McpStreamableHttpBackend {
+case class AssistantMcpBackend(config: AssistantMcpEndpointConfig, route: NgRoute) extends McpStreamableHttpBackend {
 
   private val logger = AssistantMcpEndpoint.logger
 
@@ -172,7 +177,7 @@ case class AssistantMcpBackend(config: AssistantMcpEndpointConfig) extends McpSt
           Left(McpRpcError(ErrorCodes.InvalidParams, s"Unknown tool: $toolName")).vfuture
         case Some(tool) =>
           val ext = env.adminExtensions.extension[AiExtension].get
-          val toolCtx = ToolCallContext(env, ext, user = None, config = config.toAssistantConfiguration)
+          val toolCtx = ToolCallContext(env, ext, AssistantCaller.Route(route), config.toAssistantConfiguration)
           val started = System.currentTimeMillis()
           tool.call(arguments, toolCtx).map { text =>
             if (logger.isDebugEnabled) logger.debug(s"assistant-mcp tools/call ok: tool=$toolName took=${System.currentTimeMillis() - started}ms outputLen=${text.length}")
@@ -217,6 +222,6 @@ class AssistantMcpEndpoint extends NgBackendCall {
 
   override def callBackend(ctx: NgbBackendCallContext, delegates: () => Future[Either[NgProxyEngineError, BackendCallResponse]])(using env: Env, ec: ExecutionContext, mat: Materializer): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
     val config = ctx.cachedConfig(internalName)(AssistantMcpEndpointConfig.format).getOrElse(AssistantMcpEndpointConfig.default)
-    McpStreamableHttpServer.handle(ctx, AssistantMcpBackend(config))
+    McpStreamableHttpServer.handle(ctx, AssistantMcpBackend(config, ctx.route))
   }
 }

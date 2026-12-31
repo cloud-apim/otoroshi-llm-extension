@@ -6,8 +6,8 @@ import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.assistant.AssistantConfiguration
 import com.cloud.apim.otoroshi.extensions.aigateway.assistant.logic.{AdminClient, AdminCredentials, ExpressionLanguage}
 import otoroshi.env.Env
-import otoroshi.models.ApiKey
-import otoroshi.next.proxy.ProxyEngine
+import otoroshi.models.{ApiKey, TenantId}
+import otoroshi.next.proxy.{BackOfficeRequest, ProxyEngine}
 import otoroshi.script.RequestHandler
 import otoroshi.utils.syntax.implicits.*
 import play.api.libs.json.*
@@ -102,9 +102,8 @@ class ExecuteTool extends AssistantTool {
       if (requests.isEmpty) return Future.successful("Error: missing or empty 'requests' array.")
 
       AdminCredentials.fetch(ctx) match {
-        case None =>
-          Future.successful("Error: admin API credentials are not configured for the assistant. The 'execute' tool is unavailable until they are wired up. Use 'search' for discovery and answer with concrete payload examples instead.")
-        case Some(creds) =>
+        case Left(err) => Future.successful(s"Error: $err")
+        case Right(creds) =>
           given env: Env = ctx.env
           runSequentially(creds, ctx, requests, 0, Vector.empty)
             .map(entries => JsObject(entries))
@@ -154,8 +153,9 @@ class ExecuteTool extends AssistantTool {
             )
             ctx.ext.logger.debug(s"assistant call: ${method} ${url.takeWhile(c => c != '?' && c != '#')}")
             val host = env.adminApiExposedHost
-            val apikey = creds.apikey
-            val request = new AssistantRequest(host, method, url, opts, apikey, env)
+            val call = new AssistantRequest(host, method, url, opts, creds.apikey, creds.tenant)
+            // the way the backoffice calls the admin api for its own pages: the rights checked are the ones of the user
+            val request = creds.user.map(user => new BackOfficeRequest(call, host, creds.apikey, user, env)).getOrElse(call)
             val engine = env.scriptManager.getAnyScript[RequestHandler](s"cp:${classOf[ProxyEngine].getName}").toOption.get
             engine.handle(request, _ => Results.InternalServerError("bad default routing").vfuture).flatMap { resp =>
               resp.body.dataStream.runFold(ByteString.empty)(_ ++ _)(using env.otoroshiMaterializer).map { bodyRaw =>
@@ -163,7 +163,7 @@ class ExecuteTool extends AssistantTool {
                 val body: JsValue = if (ctype.startsWith("application/json")) bodyRaw.utf8String.parseJson else bodyRaw.utf8String.json
                 Json.obj(
                   "status" -> resp.header.status,
-                  "headers" -> JsObject(resp.header.headers.map { case (k, v) => k -> JsString(v) }),
+                  "headers" -> JsObject(resp.header.headers.collect { case (k, v) if !AdminClient.sensitiveResponseHeaders.contains(k.toLowerCase) => k -> JsString(v) }),
                   "body" -> body,
                 )
               }
@@ -174,7 +174,7 @@ class ExecuteTool extends AssistantTool {
 
 }
 
-class AssistantRequest(_host: String, m: String, _url: String, opts: AdminClient.CallOptions, apikey: ApiKey, env: Env) extends Request[Source[ByteString, ?]] {
+class AssistantRequest(_host: String, m: String, _url: String, opts: AdminClient.CallOptions, apikey: ApiKey, tenant: TenantId) extends Request[Source[ByteString, ?]] {
 
 
   val bodyBs  = opts.body.map(_.stringify.byteString)
@@ -195,7 +195,10 @@ class AssistantRequest(_host: String, m: String, _url: String, opts: AdminClient
 
   override def method: String = m
 
-  override def target: RequestTarget = RequestTarget(_url, Uri(_url).path.toString(), opts.query.view.mapValues(v => Seq(v)).toMap)
+  override def target: RequestTarget = {
+    val uri = Uri(_url)
+    RequestTarget(_url, uri.path.toString(), uri.query().toMultiMap)
+  }
 
   override def version: String = "HTTP/1.1"
 
@@ -206,6 +209,7 @@ class AssistantRequest(_host: String, m: String, _url: String, opts: AdminClient
         "Accept" -> "application/json",
         "Content-Type" -> "application/json",
         "Content-Length" -> bodyBsSize.toString,
+        "Otoroshi-Tenant" -> tenant.value,
         "Authorization" -> s"Bearer ${apikey.toBearer()}"
       )*
     )
@@ -214,6 +218,7 @@ class AssistantRequest(_host: String, m: String, _url: String, opts: AdminClient
       Seq(
         "Host" -> _host,
         "Accept" -> "application/json",
+        "Otoroshi-Tenant" -> tenant.value,
         "Authorization" -> s"Bearer ${apikey.toBearer()}"
       )*
     )
