@@ -63,6 +63,8 @@ class ChatClientWithProviderFallback(originalProvider: AiProvider, val chatClien
   // whose pushed state says it takes no more calls is skipped like a provider whose circuit is open.
   private def withFallback[T](originalBody: JsValue, attrs: TypedMap)(op: (ChatClient, JsValue) => Future[Either[JsValue, T]])(using ec: ExecutionContext, env: Env): Future[Either[JsValue, T]] = {
     val withTargets = ProviderTargets.has(originalProvider)
+    // the load balancers and the routers the call came through, before the primary goes through others
+    val path = RoutingPath.of(attrs, originalProvider)
     val settings = {
       val s = CircuitBreakerSettings.fromProvider(originalProvider)
       if (withTargets) s.copy(enabled = false, openOnQuota = false) else s
@@ -71,6 +73,9 @@ class ChatClientWithProviderFallback(originalProvider: AiProvider, val chatClien
     def handOver(err: JsValue): Future[Either[JsValue, T]] = {
       fallbackClient() match {
         case None => err.leftf
+        // a router the call goes through asks its candidates one after the other: the next one is asked on the way back. A
+        // load balancer only asked one of its targets, and can pick another one
+        case Some((fallback, _)) if fallback.provider.toLowerCase != "loadbalancer" && path.exists(_.contains(fallback)) => err.leftf
         case Some((fallback, client)) =>
           val body = fallbackBody(originalBody)
           val target = ModelTarget.of(originalProvider)
@@ -79,7 +84,7 @@ class ChatClientWithProviderFallback(originalProvider: AiProvider, val chatClien
           ModelConstraints.check(target, requested, attrs) {
             ModelConstraints.delegate(attrs, target, requested, fallback, client, body)
             HandOver.mark(attrs, originalProvider)
-            op(client, body)
+            path.fold(op(client, body))(_.through(attrs, fallback)(op(client, body)))
           }
       }
     }

@@ -263,8 +263,7 @@ class LoadBalancerChatClient(provider: AiProvider, clientEnv: Env) extends KindB
           // the target serves the call the consumers made to the load balancer, if they were allowed to
           ModelConstraints.delegate(attrs, ModelTarget.of(provider), originalBody.select("model").asOptString, selectedProvider, client, body)
           HandOver.mark(attrs, provider)
-          path.handOver(attrs, selectedProvider)
-          val result = f(selectedProvider, client, body)
+          val result = path.through(attrs, selectedProvider)(f(selectedProvider, client, body))
           if (settings.enabled) {
             result.andThen {
               case Success(Right(_)) => ProviderCircuitBreaker.recordSuccess(selectedProvider.id)

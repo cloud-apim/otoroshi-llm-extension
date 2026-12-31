@@ -6,6 +6,7 @@ import play.api.libs.json.{JsObject, Json}
 import play.api.libs.typedmap.TypedKey
 
 import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.{ExecutionContext, Future}
 
 // A provider can hand the call it received over to another provider: its fallback, the target of a load
 // balancer, the candidate of a router. The whole chain of that provider then runs inside its own, and prices
@@ -42,7 +43,7 @@ object HandOver {
 // The load balancers and the routers a call is going through. One of them can be the target of another, and none is
 // asked again by the ones it handed the call over to: the targets that lead back to a load balancer or a router the
 // call already goes through are left aside. What a router asks on its way (its classifier, its decision model, its
-// panel) and what a guardrail asks go on from the same path.
+// panel), what a guardrail asks and the fallback of a target go on from the same path.
 object RoutingPath {
 
   // how many of them a call goes through, one behind the other, and how many times one of them is asked in all
@@ -50,34 +51,44 @@ object RoutingPath {
   val maxHops = 100
 
   // `next` is the provider the last one handed the call over to, when it is known: the path means nothing to a call
-  // made to another provider with the same attributes (the fallback of a target, an agent its tools call)
+  // made to another provider with the same attributes (an agent its tools call)
   private final case class Hop(path: Path, next: Option[String])
 
   private val Key = TypedKey[Hop]("cloud-apim.ai-gateway.RoutingPath")
 
-  final class Path private[RoutingPath] (through: Seq[String], hops: AtomicInteger) {
+  final class Path private[RoutingPath] (ids: Seq[String], hops: AtomicInteger) {
 
-    def contains(provider: AiProvider): Boolean = through.contains(provider.id)
+    def contains(provider: AiProvider): Boolean = ids.contains(provider.id)
 
-    def tooLong: Boolean = through.size > maxDepth || hops.get() > maxHops
+    def tooLong: Boolean = ids.size > maxDepth || hops.get() > maxHops
 
     // the call goes on to `to`
     def handOver(attrs: TypedMap, to: AiProvider): Unit = attrs.put(Key -> Hop(this, Some(to.id)))
+
+    // the same until `to` answered: the call is then where it was before
+    def through[A](attrs: TypedMap, to: AiProvider)(call: => Future[A])(using ec: ExecutionContext): Future[A] = {
+      val before = attrs.get(Key)
+      handOver(attrs, to)
+      call.andThen { case _ => before match {
+        case Some(hop) => attrs.put(Key -> hop)
+        case None      => attrs.remove(Key)
+      } }
+    }
 
     // a call made on behalf of the one at hand, whatever provider it ends up asking
     def onBehalf(child: TypedMap): Unit = child.put(Key -> Hop(this, None))
 
     private[RoutingPath] def add(provider: AiProvider): Path = {
       hops.incrementAndGet()
-      new Path(through :+ provider.id, hops)
+      new Path(ids :+ provider.id, hops)
     }
   }
 
+  // the path of the call `provider` is given, when it went through some of them
+  def of(attrs: TypedMap, provider: AiProvider): Option[Path] = attrs.get(Key).filter(_.next.forall(_ == provider.id)).map(_.path)
+
   // `provider`, a load balancer or a router, is given a call: the path of this call, `provider` included
-  def enter(attrs: TypedMap, provider: AiProvider): Path =
-    attrs.get(Key).filter(_.next.forall(_ == provider.id)).map(_.path)
-      .getOrElse(new Path(Seq.empty, new AtomicInteger(0)))
-      .add(provider)
+  def enter(attrs: TypedMap, provider: AiProvider): Path = of(attrs, provider).getOrElse(new Path(Seq.empty, new AtomicInteger(0))).add(provider)
 
   def inherit(outer: TypedMap, child: TypedMap): Unit = outer.get(Key).foreach(_.path.onBehalf(child))
 
