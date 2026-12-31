@@ -93,6 +93,14 @@ class OcrModelsPage extends Component {
       type: 'string',
       props: { label: 'PDF password', placeholder: 'password for protected PDFs (optional)' },
     },
+    'config.options.max_document_size': {
+      type: 'number',
+      props: { label: 'Max. document size', suffix: 'bytes', placeholder: '20971520', help: 'The size of the largest document that is fetched from a url' },
+    },
+    'config.options.allowed_hosts': {
+      type: 'array',
+      props: { label: 'Allowed private hosts', placeholder: '*.docs.internal', help: 'The documents are fetched from public addresses, and from these hosts' },
+    },
     'models.include': {
       type: 'array',
       props: { label: 'Include models', placeholder: 'model name', suffix: 'regex' },
@@ -124,7 +132,7 @@ class OcrModelsPage extends Component {
       'config.connection.timeout',
       '<<<OCR options',
       'config.options.model',
-      ...(state.provider === 'alphaedge' ? ['config.options.pdf_password'] : []),
+      ...(state.provider === 'alphaedge' ? ['config.options.pdf_password', 'config.options.max_document_size', 'config.options.allowed_hosts'] : []),
       '>>>Models restriction settings',
       'models.include',
       'models.exclude',

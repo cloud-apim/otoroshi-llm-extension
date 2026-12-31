@@ -1,6 +1,6 @@
 package com.cloud.apim.otoroshi.extensions.aigateway.suites
 
-import com.cloud.apim.otoroshi.extensions.aigateway.LlmExtensionOneOtoroshiServerPerSuite
+import com.cloud.apim.otoroshi.extensions.aigateway.{ChatMessage, ChatPrompt, LlmExtensionOneOtoroshiServerPerSuite}
 import com.cloud.apim.otoroshi.extensions.aigateway.entities.*
 import otoroshi.env.Env
 import otoroshi.models.{ApiKey, DataExporterConfig, DataExporterConfigFiltering, DataExporterConfigTypeWebhook, EntityLocation, EntityLocationSupport, PrivateAppsUser, RouteIdentifier, Webhook}
@@ -15,7 +15,7 @@ import play.api.libs.ws.WSResponse
 import reactor.core.publisher.Mono
 
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.concurrent.duration.{DurationInt, DurationLong}
 import scala.jdk.CollectionConverters.*
 
@@ -27,6 +27,7 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
 
   private val calls = new AtomicInteger(0)
   private val events = new ConcurrentLinkedQueue[JsObject]()
+  private val offered = new AtomicReference[Seq[String]](Seq.empty)
 
   private val (apiPort, _) = createTestServerWithRoutes("mcp-filters-api", routes => routes
     .get("/flight", (_, response) => {
@@ -34,6 +35,20 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
       response.status(200).addHeader("Content-Type", "application/json").sendString(Mono.just("""{"duration":"13h"}"""))
     })
     .get("/own", (_, response) => response.status(200).sendString(Mono.just("its own")))
+    // a model that calls a tool it was not given, then says what it got
+    .post("/v1/chat/completions", (request, response) => request.receive().aggregate().asString().flatMap { body =>
+      val messages = Json.parse(body).select("messages").as[Seq[JsObject]]
+      offered.set(Json.parse(body).select("tools").asOpt[Seq[JsObject]].getOrElse(Seq.empty).map(_.at("function.name").asString))
+      val message = messages.find(_.select("role").asOptString.contains("tool")) match {
+        case Some(result) => Json.obj("role" -> "assistant", "content" -> result.select("content").asString)
+        case None => Json.obj("role" -> "assistant", "content" -> "", "tool_calls" -> Json.arr(Json.obj("id" -> "1", "type" -> "function", "function" -> Json.obj("name" -> "mcp___0___cancel_flight", "arguments" -> "{}"))))
+      }
+      response.status(200).addHeader("Content-Type", "application/json").sendString(Mono.just(Json.obj(
+        "id" -> "chatcmpl-1", "object" -> "chat.completion", "created" -> 1700000000, "model" -> "a-model",
+        "choices" -> Json.arr(Json.obj("index" -> 0, "finish_reason" -> (if (message.keys("tool_calls")) "tool_calls" else "stop"), "message" -> message)),
+        "usage" -> Json.obj("prompt_tokens" -> 1, "completion_tokens" -> 1, "total_tokens" -> 2),
+      ).stringify)).`then`()
+    })
     .post("/events", (request, response) => request.receive().aggregate().asString().flatMap { body =>
       Json.parse(body).as[Seq[JsObject]].foreach(events.add)
       response.status(200).send()
@@ -105,6 +120,14 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     kind = McpConnectorTransportKind.Meta, options = Json.obj("connectors" -> Json.arr(ruled.id, granted.id)),
   ))
 
+  private def metaOver(name: String, behind: McpConnector*): McpConnector = connector(name).copy(transport = McpConnectorTransport(
+    kind = McpConnectorTransportKind.Meta, options = Json.obj("connectors" -> behind.map(_.id)),
+  ))
+  private val behindOpen = metaOver("behind-open", open)
+  // filters of its own: the first list only chooses the meta tools it shows
+  private val behindShown = metaOver("behind-shown", open).copy(includeFunctions = Seq("list_tools", "execute"), excludeFunctions = Seq("cancel_flight"))
+  private val behindSome = metaOver("behind-some", open).copy(includeFunctions = Seq("list_tools", "execute", "get_times", "get_gate"), disallowRules = rules(toolRules("get_gate" -> Seq(when("env", "prod")))))
+
   private def resource(name: String): JsObject = Json.obj("uri" -> s"docs://$name", "name" -> name, "text" -> s"content of $name")
   private def prompt(name: String): JsObject = Json.obj("name" -> name, "messages" -> Json.arr(Json.obj("role" -> "user", "text" -> s"text of $name")))
   private val documents = Json.obj(
@@ -126,10 +149,25 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     "/pinned" -> Json.obj("zero_trust" -> Json.obj("pinning_enabled" -> true, "pinning_enforce" -> true, "pinned_hashes" -> Json.obj("cancel_flight" -> "another one"))),
   )
   private def asMeta(config: JsObject): JsObject = Json.obj("mcp_refs" -> Json.arr(open.id), "expose_as_meta" -> true) ++ config
+  // the same server with a meta connector: a list of names is about its tools too, the server has to show them
+  private def asBehind(config: JsObject): JsObject = Json.obj("mcp_refs" -> Json.arr(behindOpen.id)) ++ config ++
+    config.select("include_functions").asOpt[Seq[String]].map(names => Json.obj("include_functions" -> (names ++ metaTools))).getOrElse(Json.obj())
+  private lazy val metaTools = Seq("list_servers", "list_tools", "get_tool_schema", "search_tools", "execute")
+  private val quotas = Seq(NgPluginInstance(plugin = s"cp:${classOf[McpToolsQuota].getName}", config = NgPluginInstanceConfig(McpToolsQuotaConfig(perDay = 3L).json.asObject)))
 
-  private val routes = served.flatMap { case (path, config) => Seq(route(path, Json.obj("mcp_refs" -> Json.arr(open.id)) ++ config), route(s"$path/meta", asMeta(config))) } ++ Seq(
+  private val routes = served.flatMap { case (path, config) =>
+    Seq(route(path, Json.obj("mcp_refs" -> Json.arr(open.id)) ++ config), route(s"$path/meta", asMeta(config)), route(s"$path/behind", asBehind(config)))
+  } ++ Seq(
+    route("/limited-behind", asBehind(Json.obj("name" -> "behind", "tool_rate_limits" -> Json.obj("get_times" -> 1)))),
+    route("/quota-behind", asBehind(Json.obj()), before = quotas),
+    route("/cached-behind", asBehind(Json.obj("name" -> "behind", "tool_cache_ttls" -> Json.obj("*" -> 60), "disallow_rules" -> toolRules("get_times" -> Seq(when("env", "prod")))))),
+    // these share their connector, and do not have the same tools
+    route("/cached-all", Json.obj("mcp_refs" -> Json.arr(open.id), "tool_cache_ttls" -> Json.obj("*" -> 60))),
+    route("/cached-some", Json.obj("mcp_refs" -> Json.arr(open.id), "tool_cache_ttls" -> Json.obj("*" -> 60), "exclude_functions" -> Json.arr("get_gate"))),
+    route("/shown", Json.obj("mcp_refs" -> Json.arr(behindShown.id))),
+    route("/some", Json.obj("mcp_refs" -> Json.arr(behindSome.id))),
     route("/limited", asMeta(Json.obj("tool_rate_limits" -> Json.obj("get_times" -> 1)))),
-    route("/quota", asMeta(Json.obj()), before = Seq(NgPluginInstance(plugin = s"cp:${classOf[McpToolsQuota].getName}", config = NgPluginInstanceConfig(McpToolsQuotaConfig(perDay = 3L).json.asObject)))),
+    route("/quota", asMeta(Json.obj()), before = quotas),
     route("/cached-meta", asMeta(Json.obj("tool_cache_ttls" -> Json.obj("*" -> 60), "disallow_rules" -> toolRules("get_times" -> Seq(when("env", "prod")))))),
     route("/audited", asMeta(Json.obj("refs" -> Json.arr(homonym.id), "exclude_functions" -> Json.arr("cancel_flight"), "emit_audit_events" -> true))),
     route("/upstream", Json.obj("protocol_version" -> "2026-07-28") ++ functions ++ documents, keys = false),
@@ -178,7 +216,7 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
       }
     val group = "ai-gateway.extensions.cloud-apim.com"
     save(group, "tool-functions")(times, gate, cancel, homonym)
-    save(group, "mcp-connectors")(wide, narrow, ruled, granted, open, behind)
+    save(group, "mcp-connectors")(wide, narrow, ruled, granted, open, behind, behindOpen, behindShown, behindSome)
     save(group, "mcp-virtual-servers")(McpVirtualServer(id = "vs-filters-both", name = "both", config =
       McpProxyEndpointConfig.default.copy(
         functionRefs = Seq(times.id, gate.id), disallowRules = rules(toolRules("get_times" -> Seq(when("env", "prod")))))))
@@ -308,9 +346,9 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
 
   test("in meta mode, a server shows and calls the tools it has out of it, and no other one") {
     val names = Seq("get_times", "get_gate", "cancel_flight", "air__get_times", "air__get_gate", "air__cancel_flight", "gate")
-    served.foreach { case (path, _) =>
+    for ((path, _) <- served; mode <- Seq("meta", "behind")) {
       Seq(dev, prod, agent).foreach { as =>
-        val (clue, metaPath, expected) = (s"$path ${as.clientName}", s"$path/meta", tools(path, as))
+        val (clue, metaPath, expected) = (s"$path/$mode ${as.clientName}", s"$path/$mode", tools(path, as))
         assertEquals(tools(metaPath, as), Set("list_servers", "list_tools", "get_tool_schema", "search_tools", "execute"), clue)
         assertEquals(meta(metaPath, "list_servers", Json.obj(), as).as[Seq[JsObject]].map(_.select("slug").asString), if (expected.isEmpty) Seq.empty else Seq("open"), clue)
         assertEquals(meta(metaPath, "list_tools", Json.obj("server" -> "open"), as).as[Seq[JsObject]].map(_.select("name").asString).toSet, expected, clue)
@@ -330,30 +368,111 @@ class McpServerFiltersSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assertEquals(tools("/pinned", dev), Set("get_times", "get_gate"))
   }
 
+  test("behind the filters of a meta connector, there are the tools they let through") {
+    def behind(path: String, as: ApiKey) = meta(path, "list_tools", Json.obj("server" -> "open"), as).as[Seq[JsObject]].map(_.select("name").asString).toSet
+    val names = Seq("get_times", "get_gate", "cancel_flight")
+    def answers(path: String, as: ApiKey) = names.zip(execute(path, names, as)).filter(e => answered(e._2)).map(_._1).toSet
+    Seq(("/shown", dev, Set("get_times", "get_gate")), ("/some", dev, Set("get_times", "get_gate")), ("/some", prod, Set("get_times"))).foreach { case (path, as, expected) =>
+      assertEquals(tools(path, as), Set("list_tools", "execute"), path)
+      assertEquals(behind(path, as), expected, path)
+      assertEquals(answers(path, as), expected, path)
+    }
+    // for a model too, that has no server in front of the connector
+    val attrs = TypedMap.empty.put(OtoroshiKeys.ApiKeyKey -> dev)
+    def model(c: McpConnector, tool: String) =
+      c.call("execute", Json.obj("calls" -> Json.arr(Json.obj("name" -> "it", "server" -> "open", "tool" -> tool, "arguments" -> "{}"))).stringify, attrs).awaitf(10.seconds).contains("13h")
+    assertEquals(names.filter(model(behindShown, _)), Seq("get_times", "get_gate"))
+    assertEquals(names.filter(model(behindSome, _)), Seq("get_times", "get_gate"))
+    assertEquals(names.filter(model(behindOpen, _)), names)
+  }
+
+  test("the tools of a provider pass its lists and the ones of its connector, when they are given and when they are called") {
+    val attrs = TypedMap.empty.put(OtoroshiKeys.ApiKeyKey -> dev)
+    val names = Seq("get_times", "get_gate", "cancel_flight")
+    Seq(
+      (ProviderMcpTools(Seq(open.id)), names),
+      (ProviderMcpTools(Seq(open.id), Seq("get_.*"), Seq("get_gate")), Seq("get_times")),
+      (ProviderMcpTools(Seq(open.id), Seq.empty, Seq("cancel_flight")), Seq("get_times", "get_gate")),
+      (ProviderMcpTools(Seq(narrow.id), Seq("get_times", "get_gate")), Seq("get_times")),
+      (ProviderMcpTools(Seq(narrow.id), Seq("get_gate")), Seq.empty),
+    ).foreach { case (mcp, expected) =>
+      def short(tool: String) = tool.split("___").last
+      val (cohere, _) = McpSupport.toolsCohere(mcp, attrs)
+      val hashes = names.map(n => n -> s"0___$n".sha256).toMap
+      assertEquals(McpSupport.tools(mcp, attrs).map(t => short(t.at("function.name").asString)), expected, mcp.toString)
+      assertEquals(McpSupport.toolsAnthropic(mcp, attrs).map(t => short(t.select("name").asString)), expected, mcp.toString)
+      assertEquals(cohere.map(t => short(t.at("function.name").asString)).toSet, expected.map(hashes).toSet, mcp.toString)
+      def asked(tool: String, n: String) = GenericApiResponseChoiceMessageToolCall(Json.obj("id" -> "1", "function" -> Json.obj("name" -> tool, "arguments" -> "{}")))
+      Seq[(String, String => scala.concurrent.Future[Seq[JsValue]])](
+        "openai"    -> (n => McpSupport.callToolsOpenai(Seq(asked(s"mcp___0___$n", n)), mcp, "openai", attrs)),
+        "ollama"    -> (n => McpSupport.callToolsOllama(Seq(asked(s"mcp___0___$n", n)), mcp, attrs)),
+        "cohere"    -> (n => McpSupport.callToolsCohere(Seq(asked(s"mcp___${hashes(n)}", n)), mcp, "cohere", hashes.map { case (name, hash) => hash -> s"0___$name" }, attrs)),
+        "anthropic" -> (n => McpSupport.callToolsAnthropic(Seq(AnthropicApiResponseChoiceMessageToolCall(Json.obj("id" -> "1", "name" -> s"mcp___0___$n", "input" -> Json.obj()))), mcp, "anthropic", attrs)),
+      ).foreach { case (kind, call) =>
+        val before = calls.get()
+        assertEquals(names.filter(n => JsArray(call(n).awaitf(10.seconds)).stringify.contains("13h")), expected, s"$kind $mcp")
+        assertEquals(calls.get() - before, expected.size, s"$kind $mcp")
+      }
+    }
+    // a tool or a connector it does not have
+    val unknown = McpSupport.callToolsCohere(Seq(GenericApiResponseChoiceMessageToolCall(Json.obj("id" -> "1", "function" -> Json.obj("name" -> "mcp___another", "arguments" -> "{}")))), ProviderMcpTools(Seq(open.id)), "cohere", Map.empty, attrs).awaitf(10.seconds)
+    assert(JsArray(unknown).stringify.contains("undefined mcp connector"), unknown.toString)
+    val none = McpSupport.callToolsOpenai(Seq(GenericApiResponseChoiceMessageToolCall(Json.obj("id" -> "1", "function" -> Json.obj("name" -> "mcp___7___get_times", "arguments" -> "{}")))), ProviderMcpTools(Seq(open.id)), "openai", attrs).awaitf(10.seconds)
+    assert(JsArray(none).stringify.contains("undefined mcp connector"), none.toString)
+  }
+
+  test("a model can not call the tools its provider keeps for itself") {
+    def ask(options: JsObject): String = AiProvider(id = "provider_mcp_filters", name = "mcp filters", provider = "openai",
+      connection = Json.obj("base_url" -> s"http://localhost:$apiPort/v1", "token" -> "sk-test"), options = Json.obj("model" -> "a-model", "mcp_connectors" -> Json.arr(open.id)) ++ options,
+    ).getChatClient().get.call(ChatPrompt(Seq(ChatMessage.userStrInput("cancel my flight"))), TypedMap.empty, Json.obj()).awaitf(20.seconds).toOption.get.headGeneration.message.content
+    assert(ask(Json.obj()).contains("13h"))
+    assertEquals(offered.get().size, 3)
+    val before = calls.get()
+    Seq(Json.obj("mcp_include_functions" -> Json.arr("get_.*")), Json.obj("mcp_exclude_functions" -> Json.arr("cancel_flight"))).foreach { options =>
+      assert(!ask(options).contains("13h"), options.stringify)
+      assertEquals(offered.get().toSet, Set("mcp___0___get_times", "mcp___0___get_gate"))
+    }
+    assertEquals(calls.get(), before)
+  }
+
   test("in meta mode, each call of an execute is counted") {
     val left = 60000L - System.currentTimeMillis() % 60000L
-    if (left < 10000L) await((left + 500L).millis)
-    val limited = execute("/limited", Seq("get_times", "get_times", "get_gate"), dev)
-    assertEquals(limited.map(answered), Seq(true, false, true))
-    assert(limited(1).select("error").asString.contains("rate limit exceeded"), limited(1).stringify)
-    assert(answered(execute("/limited", Seq("get_times"), free).head))
+    if (left < 15000L) await((left + 500L).millis)
+    Seq("/limited", "/limited-behind").foreach { path =>
+      val limited = execute(path, Seq("get_times", "get_times", "get_gate"), dev)
+      assertEquals(limited.map(answered), Seq(true, false, true), path)
+      assert(limited(1).select("error").asString.contains("rate limit exceeded"), limited(1).stringify)
+      assert(answered(execute(path, Seq("get_times"), free).head), path)
+    }
 
     // a tool call of the quotas is one of its calls, not the `execute` that carries them
-    assertEquals(execute("/quota", Seq("get_times", "get_gate"), dev).map(answered), Seq(true, true))
-    assertEquals(execute("/quota", Seq("get_times", "get_gate"), dev).map(answered), Seq(true, false))
-    assert(meta("/quota", "execute", Json.obj("calls" -> JsArray(Seq.fill(101)(Json.obj()))), dev).stringify.contains("100 at most"))
+    Seq(("/quota", dev), ("/quota-behind", free)).foreach { case (path, as) =>
+      assertEquals(execute(path, Seq("get_times", "get_gate"), as).map(answered), Seq(true, true), path)
+      assertEquals(execute(path, Seq("get_times", "get_gate"), as).map(answered), Seq(true, false), path)
+      assert(meta(path, "execute", Json.obj("calls" -> JsArray(Seq.fill(101)(Json.obj()))), as).stringify.contains("100 at most"), path)
+    }
   }
 
   test("in meta mode, the results are cached call by call, and what the meta tools answer is not") {
-    assert(answered(execute("/cached-meta", Seq("get_times"), dev).head))
+    Seq("/cached-meta", "/cached-behind").foreach { path =>
+      assert(answered(execute(path, Seq("get_times"), dev).head), path)
+      val before = calls.get()
+      assertEquals(execute(path, Seq("get_times"), dev).map(answered), Seq(true), path)
+      assertEquals(execute(path, Seq("get_times"), free).map(answered), Seq(true), path)
+      assertEquals(execute(path, Seq("get_times"), prod).map(answered), Seq(false), path)
+      assertEquals(calls.get(), before, path)
+      def listed(as: ApiKey) = meta(path, "list_tools", Json.obj("server" -> "open"), as).as[Seq[JsObject]].map(_.select("name").asString).toSet
+      assertEquals(listed(dev), Set("get_times", "get_gate", "cancel_flight"), path)
+      assertEquals(listed(prod), Set("get_gate", "cancel_flight"), path)
+    }
+  }
+
+  test("two servers over the same connector do not share the results of their tools") {
+    assert(calls("/cached-all", "get_gate", dev))
     val before = calls.get()
-    assertEquals(execute("/cached-meta", Seq("get_times"), dev).map(answered), Seq(true))
-    assertEquals(execute("/cached-meta", Seq("get_times"), free).map(answered), Seq(true))
-    assertEquals(execute("/cached-meta", Seq("get_times"), prod).map(answered), Seq(false))
+    assert(calls("/cached-all", "get_gate", dev))
     assertEquals(calls.get(), before)
-    def listed(as: ApiKey) = meta("/cached-meta", "list_tools", Json.obj("server" -> "open"), as).as[Seq[JsObject]].map(_.select("name").asString).toSet
-    assertEquals(listed(dev), Set("get_times", "get_gate", "cancel_flight"))
-    assertEquals(listed(prod), Set("get_gate", "cancel_flight"))
+    assert(!calls("/cached-some", "get_gate", dev))
   }
 
   test("in meta mode, a call goes to the server it names, and leaves an event of its own") {

@@ -49,6 +49,8 @@ Create an **LLM provider** with `provider` set to `alphaedge`. Authentication us
 | `connection.timeout` | number | `180000` | Request timeout in milliseconds |
 | `options.model` | string | `alpha-digit-max` | The default OCR model (`alpha-digit-max` or `alpha-digit-medium`) |
 | `options.pdf_password` | string | — | Optional password for protected PDFs |
+| `options.max_document_size` | number | `20971520` | The size of the largest document that is fetched from a url, in bytes |
+| `options.allowed_hosts` | array of strings | `[]` | The documents are fetched from public addresses, and from these hosts. `*` is accepted, as in `*.docs.internal` |
 | `options.allow_config_override` | boolean | `true` | Allow the request body to override options (e.g. `model`, `pdf_password`) |
 
 Expose the provider on a route with an LLM proxy (the **OpenAI Compatible API** plugin or the chat completions proxy). See [Expose a provider](/docs/llm-gateway/expose).

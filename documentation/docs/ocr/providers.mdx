@@ -8,7 +8,7 @@ Each OCR Model wraps a single provider. The provider is selected with the `provi
 
 ## AlphaEdge 🇫🇷 🇪🇺
 
-AlphaEdge exposes OCR through a `multipart/form-data` endpoint. Otoroshi resolves the document to bytes and uploads it for you.
+AlphaEdge exposes OCR through a `multipart/form-data` endpoint. Otoroshi resolves the document to bytes and uploads it for you. A document given by its url is fetched by Otoroshi: the url has to lead to a public address, redirects included, or to one of the `allowed_hosts`.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -17,6 +17,8 @@ AlphaEdge exposes OCR through a `multipart/form-data` endpoint. Otoroshi resolve
 | `config.connection.timeout` | number | `180000` | Request timeout in milliseconds |
 | `config.options.model` | string | `alpha-digit-max` | The default OCR model (`alpha-digit-max` or `alpha-digit-medium`) |
 | `config.options.pdf_password` | string | — | Optional password used to open protected PDFs |
+| `config.options.max_document_size` | number | `20971520` | The size of the largest document that is fetched from a url, in bytes |
+| `config.options.allowed_hosts` | array of strings | `[]` | The hosts of a private network the documents can be fetched from. `*` is accepted, as in `*.docs.internal` |
 
 ### Full entity example
 

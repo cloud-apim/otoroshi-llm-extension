@@ -329,7 +329,10 @@ class MemoriesAndCachesSuite extends LlmExtensionOneOtoroshiServerPerSuite {
       // the choice of the provider
       assertEquals(shared(newProvider(p => p.copy(options = tools, cache = p.cache.copy(caller = Some("everyone"))))), true, "everyone")
       assertEquals(shared(newProvider(p => p.copy(cache = p.cache.copy(caller = Some("${apikey.metadata.team}"))))), false, "two teams")
-      assertEquals(shared(newProvider(p => p.copy(cache = p.cache.copy(caller = Some("${apikey.metadata.unknown}"))))), true, "the same value")
+      // a caller without a value has answers of its own
+      Seq("${apikey.metadata.unknown}", "team ${apikey.metadata.unknown}", "${user.email}").foreach { caller =>
+        assertEquals(shared(newProvider(p => p.copy(cache = p.cache.copy(caller = Some(caller))))), false, caller)
+      }
     }
 
     test(s"$what reads the memory of its session before the cache ($strategy, $where)") {
@@ -353,6 +356,127 @@ class MemoriesAndCachesSuite extends LlmExtensionOneOtoroshiServerPerSuite {
         val client = ChatClientDecorators(newProvider(f), new Model(), env)
         assertNotEquals(ask(client, stream, Json.obj(), asked), ask(client, stream, Json.obj(), asked))
       }
+    }
+  }
+
+  // ------------------------------------------------------------------------------ the memories behind the guardrails
+
+  // a model that says what it is told to, and keeps what it was asked
+  private class Scripted(says: String) extends Model {
+    val asked = new ConcurrentLinkedQueue[Seq[InputChatMessage]]()
+    def last: String = asked.asScala.last.map(_.json(ChatMessageContentFlavor.Common).stringify).mkString("\n")
+    override def invoke(kind: ChatCallKind, prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
+      asked.add(prompt.messages)
+      super.invoke(kind, prompt, attrs, originalBody).map(_.map(r => r.copy(generations = r.generations.map(g => g.copy(message = g.message.copy(content = says))))))
+    }
+    override def invokeStream(kind: ChatCallKind, prompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
+      asked.add(prompt.messages)
+      super.invokeStream(kind, prompt, attrs, originalBody).map(_.map(_.map(c => c.copy(choices = c.choices.map(choice => choice.copy(delta = choice.delta.copy(content = Some(says))))))))
+    }
+  }
+
+  private def redact(before: Boolean, after: Boolean, config: JsObject = Json.obj()) =
+    GuardrailItem(enabled = true, before = before, after = after, guardrailId = "rampart", config = Json.obj("action" -> "redact") ++ config)
+  private val refusing = GuardrailItem(enabled = true, before = false, after = true, guardrailId = "contains", config = Json.obj("operation" -> "contains_none", "values" -> Json.arr("a secret")))
+
+  private def remembers(model: Model, guardrails: GuardrailItem*): AiProvider => ChatClient =
+    f => ChatClientDecorators(f.copy(id = newId("provider"), memory = Some(memory.id), guardrails = Guardrails(guardrails)), model, env)
+  private def rememberedOf(caller: TypedMap): Seq[JsObject] = {
+    Thread.sleep(300) // nobody waits for the messages to be written
+    new LocalPersistentMemoryClient(memory.config, memory.id).getMessages(caller.get(Keys.ApiKeyKey).get.clientId).awaitf(10.seconds).toOption.get.map(_.raw)
+  }
+
+  test("a message is kept with what is not in its texts") {
+    val call = Json.obj("id" -> "1", "type" -> "function", "function" -> Json.obj("name" -> "search", "arguments" -> "{}"))
+    def rewritten(message: JsObject): JsObject = InputChatMessage.fromJson(message).transformContent(_.replace("alex", "[NAME_1]")).persisted
+    Seq(
+      Json.obj("role" -> "tool", "tool_call_id" -> "1", "content" -> "alex"),
+      Json.obj("role" -> "assistant", "content" -> "alex", "tool_calls" -> Json.arr(call)),
+      Json.obj("role" -> "user", "content" -> "alex", "name" -> "me"),
+    ).foreach(m => assertEquals(rewritten(m), m ++ Json.obj("content" -> "[NAME_1]")))
+    // nothing to rewrite in these
+    Seq(
+      Json.obj("role" -> "assistant", "content" -> play.api.libs.json.JsNull, "tool_calls" -> Json.arr(call)),
+      Json.obj("role" -> "assistant", "tool_calls" -> Json.arr(call)),
+      Json.obj("role" -> "user", "content" -> Json.arr()),
+    ).foreach(m => assertEquals(rewritten(m), m))
+  }
+
+  for ((what, stream) <- Seq(("a call", false), ("a stream", true))) {
+
+    test(s"what a guardrail takes out of the messages of $what is not remembered") {
+      val model = new Scripted("ok")
+      val client = remembers(model, redact(before = true, after = false))(target)
+      val image = Json.obj("type" -> "image_url", "image_url" -> Json.obj("url" -> s"data:image/png;base64,${"a cat".getBytes(UTF_8).encodeBase64}"))
+      Seq(
+        "a text"      -> Seq(msg("user", "write to alex@example.com")),
+        "parts"       -> Seq(Json.obj("role" -> "user", "content" -> Json.arr(Json.obj("type" -> "text", "text" -> "write to alex@example.com"), image))),
+        "a reasoning" -> Seq(msg("user", "who is it ?"), Json.obj("role" -> "assistant", "content" -> "alex@example.com", "reasoning_content" -> "it is alex@example.com")),
+      ).foreach { case (name, messages) =>
+        val caller = apikey(newId("caller"))
+        ask(client, stream, Json.obj(), messages, caller)
+        val kept = rememberedOf(caller)
+        assertEquals(kept.size, messages.size + 1, name)
+        assertEquals(kept.map(_.select("role").asString), messages.map(_.select("role").asString) :+ "assistant", name)
+        assert(!kept.exists(_.stringify.contains("alex@example.com")), s"$name: $kept")
+        assert(kept.exists(_.stringify.contains("[EMAIL_1]")), s"$name: $kept")
+        // the rest of the message is still there
+        assertEquals(kept.exists(_.stringify.contains("a cat".getBytes(UTF_8).encodeBase64)), name == "parts", name)
+        // and the next call reads them
+        ask(client, stream, Json.obj(), Seq(msg("user", "go on")), caller)
+        assertEquals(model.asked.asScala.last.size, messages.size + 2, name)
+        assert(model.last.contains("[EMAIL_1]") && !model.last.contains("alex@example.com"), s"$name: ${model.last}")
+      }
+    }
+
+    test(s"the messages of $what are remembered as they came when nothing rewrites them") {
+      val caller = apikey(newId("caller"))
+      val messages = Seq(
+        Json.obj("role" -> "system", "content" -> "be nice", "name" -> "me"),
+        Json.obj("role" -> "user", "content" -> Json.arr(Json.obj("type" -> "text", "text" -> "hello", "cache_control" -> Json.obj("type" -> "ephemeral")), Json.obj("type" -> "text", "text" -> "you"))),
+      )
+      ask(remembers(new Scripted("ok"), redact(before = true, after = false))(target), stream, Json.obj(), messages, caller)
+      assertEquals(rememberedOf(caller).take(2), messages)
+      // the text the guardrails and the model read, when it is not the one of the message
+      val other = apikey(newId("caller"))
+      val client = remembers(new Scripted("ok"))(target)
+      val read = ChatPrompt(Seq(ChatMessage.input("user", "hello", None, Json.obj("content" -> Json.arr(Json.obj("type" -> "text", "text" -> "something else"))))))
+      if (stream) client.stream(read, other, Json.obj()).awaitf(10.seconds).toOption.get.runWith(Sink.ignore).awaitf(10.seconds) else client.call(read, other, Json.obj()).awaitf(10.seconds)
+      assertEquals(rememberedOf(other).head, msg("user", "hello"))
+    }
+
+    test(s"the answer to $what is remembered with what a guardrail took out of it, not with what it put back") {
+      def answered(says: String, guardrails: GuardrailItem*): (String, String) = {
+        val caller = apikey(newId("caller"))
+        val sent = ask(remembers(new Scripted(says), guardrails*)(target), stream, Json.obj(), Seq(msg("user", "write to alex@example.com")), caller)
+        (sent, rememberedOf(caller).last.select("content").asString)
+      }
+      val putBack = redact(before = true, after = true, Json.obj("reinflate" -> true))
+      val ssn = redact(before = false, after = true, Json.obj("entities" -> Json.arr("SSN")))
+      assertEquals(answered("sent to [EMAIL_1]", putBack), ("sent to alex@example.com", "sent to [EMAIL_1]"))
+      assertEquals(answered("their number is 472-81-0094", ssn), ("their number is [SSN_1]", "their number is [SSN_1]"))
+      Seq(Seq(putBack, ssn), Seq(ssn, putBack)).foreach { both =>
+        assertEquals(answered("[EMAIL_1] has 472-81-0094", both*), ("alex@example.com has [SSN_1]", "[EMAIL_1] has [SSN_1]"))
+      }
+    }
+
+    test(s"the refused answer of $what is not remembered") {
+      val caller = apikey(newId("caller"))
+      val model = new Scripted("here is a secret")
+      val client = remembers(model, refusing)(target)
+      val denial = ask(client, stream, Json.obj(), Seq(msg("user", "tell me")), caller)
+      assert(denial.contains("blocked"), denial)
+      assertEquals(rememberedOf(caller).map(_.select("content").asString), Seq("tell me", denial))
+      ask(client, stream, Json.obj(), Seq(msg("user", "go on")), caller)
+      assert(model.last.contains(denial) && !model.last.contains("a secret"), model.last)
+
+      // with an error in its place, the caller got no message
+      val other = apikey(newId("caller"))
+      val failing = remembers(model, refusing)(target.copy(guardrailsFailOnDeny = true))
+      val prompt = ChatPrompt(Seq(InputChatMessage.fromJson(msg("user", "tell me"))))
+      val result = if (stream) failing.stream(prompt, other, Json.obj()).awaitf(10.seconds) else failing.call(prompt, other, Json.obj()).awaitf(10.seconds)
+      assert(result.isLeft, result.toString)
+      assertEquals(rememberedOf(other).map(_.select("content").asString), Seq("tell me"))
     }
   }
 

@@ -10,7 +10,7 @@ import otoroshi.plugins.Keys
 import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension
-import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.McpOAuthFilterUtils
+import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.aigateway.plugins.{McpOAuthFilterUtils, McpProxyEndpointConfig, McpProxyLogic}
 import play.api.libs.json.*
 import reactor.core.publisher.{Flux, Mono, Sinks}
 import reactor.netty.http.server.{HttpServerRequest, HttpServerResponse}
@@ -262,6 +262,30 @@ class McpConnectorClientsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     save(connectors*)
     connectors.foreach { c =>
       Seq("first", "second").foreach(id => assertEquals(whoami(c, as("alice").put(Keys.SnowFlakeKey -> id))._1, s"Bearer one $id", c.name))
+    }
+  }
+
+  test("a server keeps the results of a connector for the callers it is called for") {
+    val kinds = Seq("http", "http_2026_07_28", "sse")
+    val (own, hints, shared) = (kinds.map(ofCaller("cached", _)), connector("cached-hints", "http", "Bearer one", _.copy(forwardClientHints = true)), connector("cached-shared", "http", "Bearer one"))
+    save((own ++ Seq(hints, shared))*)
+    def called(c: McpConnector, attrs: TypedMap): String = {
+      val config = McpProxyEndpointConfig.default.copy(mcpRefs = Seq(c.id), toolCacheTtls = Map("*" -> 60L))
+      McpProxyLogic.callTool(config, "whoami", Json.obj(), attrs).awaitf(30.seconds) match {
+        case Right(payload) => (payload \ "content" \ 0 \ "text").as[String]
+        case Left(err)      => fail(s"${c.name}: $err")
+      }
+    }
+    own.foreach { c =>
+      val alice = called(c, as("alice"))
+      assert(alice.startsWith("Bearer alice"), s"${c.name}: $alice")
+      assert(called(c, as("bob")).startsWith("Bearer bob"), c.name)
+      assertEquals(called(c, as("alice")), alice, c.name)
+    }
+    // the id of a request is not what tells two callers apart
+    Seq(hints, shared).foreach { c =>
+      val first = called(c, as("alice").put(Keys.SnowFlakeKey -> "first"))
+      assertEquals(called(c, as("bob").put(Keys.SnowFlakeKey -> "second")), first, c.name)
     }
   }
 

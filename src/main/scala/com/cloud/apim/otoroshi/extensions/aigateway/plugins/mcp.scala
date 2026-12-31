@@ -984,6 +984,9 @@ case class McpProxyEndpointConfig(
   // the rules (allow, disallow) of the virtual server and the ones of the plugin, kept apart by `overriddenBy` as an item
   // has to pass both, and never written. Empty: the rules are `allowRules` and `disallowRules`
   ruleSets: Seq[(McpConnectorRules, McpConnectorRules)] = Seq.empty,
+  // the filters to use in place of the ones above, never written: for the tools behind a connector of kind `meta`, that
+  // also have to pass the ones of this connector
+  itemFilters: Option[Seq[McpItemFilters]] = None,
 ) extends NgPluginConfig {
   def json: JsValue = McpProxyEndpointConfig.format.writes(this)
   def exposedProtocolVersion: String = protocolVersion.filter(McpProtocol.ExposableVersions.contains).getOrElse(McpProtocol.DefaultExposedVersion)
@@ -1146,7 +1149,7 @@ case class McpProxyEndpointConfig(
 
   // what this server lets through: its lists of names, and each of its sets of rules. An item has to pass all of them,
   // on top of the filters of the connector it comes from
-  lazy val filters: Seq[McpItemFilters] = McpItemFilters(
+  lazy val filters: Seq[McpItemFilters] = itemFilters.getOrElse(McpItemFilters(
     includeFunctions = includeFunctions,
     excludeFunctions = excludeFunctions,
     includeResources = includeResources,
@@ -1157,7 +1160,7 @@ case class McpProxyEndpointConfig(
     excludeResourceTemplateUris = excludeResourceTemplateUris,
     includePrompts = includePrompts,
     excludePrompts = excludePrompts,
-  ) +: rulesApart.map { case (allow, disallow) => McpItemFilters(allowRules = allow, disallowRules = disallow) }
+  ) +: rulesApart.map { case (allow, disallow) => McpItemFilters(allowRules = allow, disallowRules = disallow) })
 
   def applyFiltersTo(connector: McpConnector): McpConnector = connector.copy(restrictedBy = connector.restrictedBy ++ filters)
 
@@ -2070,10 +2073,26 @@ object McpProxyLogic {
     new MetaMcpTools(connectors.map(c => new MetaConnector(config, c)), config.metaSemanticSearch)
   }
 
-  // A connector of a server in meta mode. Its tools are the ones of this server with nothing but the connector, out of the
-  // meta mode: they have the names, the restrictions, the limits, the cache and the controls the server gives them.
-  private class MetaConnector(config: McpProxyEndpointConfig, connector: McpConnector)(using env: Env, ec: ExecutionContext) extends MetaServer {
-    private val alone = config.copy(exposeAsMeta = false, functionRefs = Seq.empty, mcpRefs = Seq(connector.id))
+  // The meta tool behind a name, when it is served by one: by this server in meta mode, or by one of its connectors of kind
+  // `meta`
+  private def metaToolOf(config: McpProxyEndpointConfig, name: String, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Option[String]] = {
+    lazy val ctx = McpConnectorRules.context(attrs)
+    lazy val connectors = itemConnectors(config)
+    // the tools of these connectors are known without asking a server
+    def gives(c: McpConnector): Boolean = c.transport.isMeta && {
+      val shown = MetaMcpClient.toolSpecs.map(_.name()).filter(c.allowsTool(_, ctx))
+      config.connectorOptions.get(c.id).map(_.upstreamOf(name, shown).isDefined).getOrElse(shown.contains(name))
+    }
+    if (isMetaTool(config, name, attrs)) Future.successful(Some(name))
+    else if (config.exposeAsMeta || !connectors.exists(gives) || ownFunctions(config, attrs).exists(_.name == name)) Future.successful(None)
+    else resolveExposedTool(config, connectors, name, attrs).map(_.collect { case (c, upstream) if c.transport.isMeta => upstream })
+  }
+
+  // A connector of a server behind the meta tools: the server is in meta mode, or has a connector of kind `meta`, whose
+  // filters add to the ones of the server (`filters`). Its tools are the ones of this server with nothing but the connector,
+  // out of the meta mode: they have the names, the restrictions, the limits, the cache and the controls the server gives them.
+  private class MetaConnector(config: McpProxyEndpointConfig, connector: McpConnector, filters: Option[Seq[McpItemFilters]] = None)(using env: Env, ec: ExecutionContext) extends MetaServer {
+    private val alone = config.copy(exposeAsMeta = false, functionRefs = Seq.empty, mcpRefs = Seq(connector.id), itemFilters = filters.orElse(config.itemFilters))
     override def name: String = connector.name
     override def description: String = connector.description
     // not told to a caller who can use none of its tools. When they can not be listed, `list_tools` says why
@@ -2214,13 +2233,15 @@ object McpProxyLogic {
   // Per-tool result cache (opt-in via toolCacheTtls), backed by the shared datastore. Only successful
   // results are cached; the key includes the config identity to avoid cross-server collisions. The cached
   // value is the already-secured payload (post result-scan + redaction), so cache hits stay clean and the
-  // guardrails don't re-run on every hit.
+  // guardrails don't re-run on every hit: two servers that do not show or secure their tools the same way do not share
+  // it. A connector that calls its server for the caller has a result for each of the callers its server tells apart.
+  // What a meta tool answers is never kept, see `callTool`.
   private def cachedCallTool(config: McpProxyEndpointConfig, name: String, arguments: JsObject, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Future[Either[String, JsObject]] = {
     val ttl = config.toolCacheTtls.get(name).orElse(config.toolCacheTtls.get("*")).getOrElse(0L)
-    // what a meta tool answers depends on the caller
-    if (ttl <= 0L || isMetaTool(config, name, attrs)) securedCallTool(config, name, arguments, attrs)
+    if (ttl <= 0L) securedCallTool(config, name, arguments, attrs)
     else {
-      val ident = s"${serverIdent(config)}|${ztIdent(config)}"
+      val settings = Seq(config.filters, config.zeroTrust, config.connectorOptions, config.structuredResults).mkString("|").sha256
+      val ident = (Seq(serverIdent(config), ztIdent(config), settings) ++ itemConnectors(config).flatMap(_.callerTarget(attrs))).mkString("|")
       val key = s"${env.storageRoot}:llmext:mcp:cache:${(ident + "|" + name + "|" + arguments.stringify).sha256}"
       def computeAndStore(): Future[Either[String, JsObject]] =
         securedCallTool(config, name, arguments, attrs).flatMap {
@@ -2301,12 +2322,16 @@ object McpProxyLogic {
         val redactedArgs = if (z.redactArguments && z.redactionActive) McpRedaction.redactJson(arguments, z).asOpt[JsObject].getOrElse(arguments) else arguments
         rateLimitAllows(config, name, attrs).flatMap {
           case false => Future.successful(Left(s"rate limit exceeded for tool '$name'"))
-          // the calls it carries come here one by one, and are counted, cached and scanned then
-          case true if name == "execute" && isMetaTool(config, name, attrs) => callToolInternal(config, name, redactedArgs, attrs)
-          // the quotas of the tool calls of the consumer, when a plugin of the route says them (McpToolsQuota)
-          case true  => McpToolsQuota.allows(attrs).flatMap {
-            case Some(reason) => Future.successful(Left(reason))
-            case None         => cachedCallTool(config, name, redactedArgs, attrs)
+          case true  => metaToolOf(config, name, attrs).flatMap {
+            // the calls it carries come here one by one, and are counted, cached and scanned then
+            case Some("execute") => callToolInternal(config, name, redactedArgs, attrs)
+            // the quotas of the tool calls of the consumer, when a plugin of the route says them (McpToolsQuota)
+            case metaTool        => McpToolsQuota.allows(attrs).flatMap {
+              case Some(reason)              => Future.successful(Left(reason))
+              // what it answers depends on the caller
+              case None if metaTool.nonEmpty => securedCallTool(config, name, redactedArgs, attrs)
+              case None                      => cachedCallTool(config, name, redactedArgs, attrs)
+            }
           }
         }
     }
@@ -2376,13 +2401,16 @@ object McpProxyLogic {
 
   // The connectors asked for their resources and their templates, and for their prompts: none for a caller that did not
   // sign in when the server opens none of them
-  private def resourceConnectors(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env): Seq[McpConnector] =
+  private def resourceConnectors(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Seq[McpConnector] =
     if (config.anonymous(attrs) && config.publicResources.isEmpty) Seq.empty else itemConnectors(config)
-  private def promptConnectors(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env): Seq[McpConnector] =
+  private def promptConnectors(config: McpProxyEndpointConfig, attrs: TypedMap)(using env: Env, ec: ExecutionContext): Seq[McpConnector] =
     if (config.anonymous(attrs) && config.publicPrompts.isEmpty) Seq.empty else itemConnectors(config)
-  private def itemConnectors(config: McpProxyEndpointConfig)(using env: Env): Seq[McpConnector] = {
+  private def itemConnectors(config: McpProxyEndpointConfig)(using env: Env, ec: ExecutionContext): Seq[McpConnector] = {
     val ext = env.adminExtensions.extension[AiExtension].get
-    config.mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(config.applyFiltersTo)
+    config.mcpRefs.flatMap(r => ext.states.mcpConnector(r)).map(config.applyFiltersTo).map { c =>
+      // what is behind a connector of kind `meta` is served by this server too, as in meta mode
+      if (c.transport.isMeta) c.copy(servedBehind = Some(behind => new MetaConnector(config, behind, Some(c.filters.map(_.behindMeta))))) else c
+    }
   }
 
   // Full "resources" array: this server's managed (static) resources + every connector's resources.

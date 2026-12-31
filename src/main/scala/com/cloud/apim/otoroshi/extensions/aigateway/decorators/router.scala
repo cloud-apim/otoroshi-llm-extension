@@ -495,8 +495,7 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
     prepareFusion(prompt, attrs, path, originalBody).flatMap {
       case Left(err) => err.leftf
       case Right((synth, client, synthPrompt, body)) =>
-        delegate(attrs, path, originalBody, synth, client, body)
-        client.call(synthPrompt, attrs, body)
+        delegate(attrs, path, originalBody, synth, client, body)(client.call(synthPrompt, attrs, body))
     }
   }
 
@@ -504,8 +503,7 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
     prepareFusion(prompt, attrs, path, originalBody).flatMap {
       case Left(err) => err.leftf
       case Right((synth, client, synthPrompt, body)) =>
-        delegate(attrs, path, originalBody, synth, client, body)
-        client.tryStream(synthPrompt, attrs, body)
+        delegate(attrs, path, originalBody, synth, client, body)(client.tryStream(synthPrompt, attrs, body))
     }
   }
 
@@ -514,10 +512,10 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
   ////////////////////////////////////////////////////////////////////////////////////////////////////////
 
   // the candidate serves the call the consumers made to the router, if they were allowed to
-  private def delegate(attrs: TypedMap, path: RoutingPath.Path, originalBody: JsValue, candidate: AiProvider, client: ChatClient, body: JsValue): Unit = {
+  private def delegate[A](attrs: TypedMap, path: RoutingPath.Path, originalBody: JsValue, candidate: AiProvider, client: ChatClient, body: JsValue)(call: => Future[A])(using ec: ExecutionContext): Future[A] = {
     ModelConstraints.delegate(attrs, ModelTarget.of(provider), originalBody.select("model").asOptString, candidate, client, body)
     HandOver.mark(attrs, provider)
-    path.handOver(attrs, candidate)
+    path.through(attrs, candidate)(call)
   }
 
   // nobody is left to answer because every quota is used up: when to come back, instead of a router without candidates
@@ -558,8 +556,7 @@ class OtoroshiRouterChatClient(provider: AiProvider) extends KindBasedChatClient
           case p +: tail => p.getChatClient() match {
             case None => attempt(tail, Json.obj("error" -> s"no chat client for provider ${p.id}"))
             case Some(client) =>
-              delegate(attrs, path, originalBody, p, client, cleanBody)
-              f(client, cleanBody).flatMap {
+              delegate(attrs, path, originalBody, p, client, cleanBody)(f(client, cleanBody)).flatMap {
                 case Left(err) => attempt(tail, err)
                 case Right(resp) => resp.rightf
               }.recoverWith {

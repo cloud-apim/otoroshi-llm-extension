@@ -5,7 +5,7 @@ import org.apache.pekko.stream.scaladsl.{Framing, Source}
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.*
 import com.cloud.apim.otoroshi.extensions.aigateway.decorators.LlmCallTelemetry
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{GenericApiResponseChoiceMessageToolCall, LlmFunctions}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{GenericApiResponseChoiceMessageToolCall, LlmFunctions, ProviderMcpTools}
 import org.joda.time.DateTime
 import otoroshi.env.Env
 import otoroshi.utils.TypedMap
@@ -191,7 +191,7 @@ class OllamaAiApi(val baseUrl: String = OllamaAiApi.baseUrl, val token: Option[S
       })
   }
 
-  override def callWithToolSupport(method: String, path: String, body: Option[JsValue], mcpConnectors: Seq[String], attrs: TypedMap, nameToFunction: Map[String, String], maxCalls: Int, currentCallCounter: Int, acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, OllamaAiApiResponse]] = {
+  override def callWithToolSupport(method: String, path: String, body: Option[JsValue], mcpTools: ProviderMcpTools, attrs: TypedMap, nameToFunction: Map[String, String], maxCalls: Int, currentCallCounter: Int, acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, OllamaAiApiResponse]] = {
     if (currentCallCounter >= maxCalls) {
       return call(method, path, body, acc)
     }
@@ -209,12 +209,12 @@ class OllamaAiApi(val baseUrl: String = OllamaAiApi.baseUrl, val token: Option[S
               val toolCalls = resp.toolCalls
               // the thinking that led to the calls goes back with them
               val reasoning = Reasoning.write(Json.obj(), resp.body.select("message").asOpt[JsObject].map(Reasoning.of).getOrElse(Seq.empty), ReasoningInput.Thinking)
-              LlmFunctions.callToolsOllama(toolCalls.map(tc => GenericApiResponseChoiceMessageToolCall(tc.raw)), mcpConnectors, attrs, nameToFunction)(using ec, env)
+              LlmFunctions.callToolsOllama(toolCalls.map(tc => GenericApiResponseChoiceMessageToolCall(tc.raw)), mcpTools, attrs, nameToFunction)(using ec, env)
                 .flatMap { callResps =>
                   // val newMessages: Seq[JsValue] = messages.map(_.json) ++ callResps
                   val newMessages: Seq[JsValue] = messages ++ ReasoningToolLoop.openAi(callResps, reasoning)
                   val newBody = body.asObject ++ Json.obj("messages" -> JsArray(newMessages))
-                  callWithToolSupport(method, path, newBody.some, mcpConnectors, attrs, nameToFunction, maxCalls, currentCallCounter + 1, acc)
+                  callWithToolSupport(method, path, newBody.some, mcpTools, attrs, nameToFunction, maxCalls, currentCallCounter + 1, acc)
                 }
             }
           }
@@ -226,8 +226,8 @@ class OllamaAiApi(val baseUrl: String = OllamaAiApi.baseUrl, val token: Option[S
     }
   }
 
-  override def streamWithToolSupport(method: String, path: String, body: Option[JsValue], mcpConnectors: Seq[String], attrs: TypedMap, nameToFunction: Map[String, String], maxFunctionCalls: Int, functionCalls: Int, acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, (Source[OllamaAiChatResponseChunk, ?], WSResponse)]] = {
-    callWithToolSupport(method, path, body, mcpConnectors, attrs, nameToFunction, maxFunctionCalls, functionCalls, acc).map {case Left(err) => err.left
+  override def streamWithToolSupport(method: String, path: String, body: Option[JsValue], mcpTools: ProviderMcpTools, attrs: TypedMap, nameToFunction: Map[String, String], maxFunctionCalls: Int, functionCalls: Int, acc: UsageAccumulator)(using ec: ExecutionContext): Future[Either[JsValue, (Source[OllamaAiChatResponseChunk, ?], WSResponse)]] = {
+    callWithToolSupport(method, path, body, mcpTools, attrs, nameToFunction, maxFunctionCalls, functionCalls, acc).map {case Left(err) => err.left
     case Right(resp) =>
       val source = resp.message.content.get.chunks(5).map { str =>
         OllamaAiChatResponseChunk(resp.body.asObject.deepMerge(Json.obj(
@@ -299,6 +299,7 @@ case class OllamaAiChatClientOptions(
    responses: Boolean = false,
 ) extends ChatOptions {
 
+  lazy val mcpTools: ProviderMcpTools = ProviderMcpTools(mcpConnectors, mcpIncludeFunctions, mcpExcludeFunctions)
   lazy val wasmToolsNoInline: Seq[String] = wasmTools.filterNot(_.startsWith("__inline_"))
 
   lazy val wasmToolsInline: Seq[String] = wasmTools.filter(_.startsWith("__inline_"))
@@ -387,14 +388,14 @@ class OllamaAiChatClient(api: OllamaAiApi, options: OllamaAiChatClientOptions, i
     val hasToolsInRequest = obody.select("tools").asOpt[JsArray].exists(_.value.nonEmpty)
     val callF = if (!hasToolsInRequest && api.supportsTools && (options.wasmTools.nonEmpty || options.mcpConnectors.nonEmpty || options.a2aConnectors.nonEmpty || options.searchEngines.nonEmpty)) {
       attrs.put(com.cloud.apim.otoroshi.extensions.aigateway.entities.A2ASupport.A2AConnectorsKey -> options.a2aConnectors)
-      val tools = LlmFunctions.toolsWithInline(options.wasmToolsNoInline, options.wasmToolsInline, options.mcpConnectors, options.mcpIncludeFunctions, options.mcpExcludeFunctions, attrs, options.searchEngines)
+      val tools = LlmFunctions.toolsWithInline(options.wasmToolsNoInline, options.wasmToolsInline, options.mcpTools, attrs, options.searchEngines)
       val nameToFunction = LlmFunctions.nameToFunction(options.wasmToolsNoInline)
       api.callWithToolSupport("POST", "/api/chat", Some(Json.obj(
         "model" -> finalModel,
         "stream" -> false,
         "messages" -> prompt.jsonWithFlavor(ChatMessageContentFlavor.Ollama, ReasoningInput.Thinking),
         "options" -> mergedOptionsWithoutModel,
-      ) ++ tools), options.mcpConnectors, attrs, nameToFunction, options.maxFunctionCalls, 0, acc)
+      ) ++ tools), options.mcpTools, attrs, nameToFunction, options.maxFunctionCalls, 0, acc)
     } else {
       api.call("POST", "/api/chat", Some(Json.obj(
         "model" -> finalModel,

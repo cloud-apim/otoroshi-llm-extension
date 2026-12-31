@@ -207,7 +207,7 @@ class MetaMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) ext
   // whether the call of a meta tool failed, and the text of its result. The connectors behind are listed and called for
   // the caller described by `attrs`: their rules, their audit events and the token they forward are about it
   def callTool(name: String, arguments: String, attrs: TypedMap): Future[(Boolean, String)] =
-    new MetaMcpTools(subConnectors().map(c => new MetaConnector(c)), connector.transport.metaOptions.semanticSearchEnabled)
+    new MetaMcpTools(subConnectors().map(c => connector.servedBehind.map(serve => serve(c)).getOrElse(new MetaConnector(c))), connector.transport.metaOptions.semanticSearchEnabled)
       .call(name, scala.util.Try(Json.parse(Option(arguments).getOrElse("{}"))).getOrElse(JsObject.empty), attrs)
 
   // the interface of the clients does not say who calls: see `callTool`, that McpConnector uses
@@ -258,7 +258,9 @@ class MetaMcpClient(connector: McpConnector, env: Env, ec: ExecutionContext) ext
       .filter(_.enabled)
   }
 
-  private class MetaConnector(sub: McpConnector) extends MetaServer {
+  // its tools have to pass the filters of the meta connector on top of its own
+  private class MetaConnector(behind: McpConnector) extends MetaServer {
+    private val sub = behind.copy(restrictedBy = behind.restrictedBy ++ connector.filters.map(_.behindMeta))
     override def name: String = sub.name
     override def description: String = sub.description
     override def listed(attrs: TypedMap): Future[Boolean] = Future.successful(true)

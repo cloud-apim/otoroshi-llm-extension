@@ -1525,17 +1525,22 @@ object BudgetPartition {
   // the partition in the keys of the counters: a fixed length, without anything a key pattern would read
   def segment(partition: String): String = partition.sha256.take(32)
 
+  // the text of a template, nothing when one of its placeholders finds nothing
+  def evaluate(template: String, attrs: TypedMap)(using env: Env): Option[String] = {
+    val values = parts(template).map {
+      case Left(text)  => Some(text)
+      case Right(expr) => Some(s"$${$expr}".evaluateEl(attrs)).filter(found)
+    }
+    Option.when(values.forall(_.isDefined))(values.flatten.mkString)
+  }
+
   def resolve(template: String, attrs: TypedMap, provider: Option[Entity], model: Option[String])(using env: Env): Option[String] = {
     // the attributes of the call are never changed: the expression reads a copy, with the provider and the model in its context
     val copy = TypedMap.empty
     attrs.toMap.foreach { case (key, value) => copy.put(TypedEntry(key.asInstanceOf[TypedKey[Any]], value)) }
     val ai = ModelCall.contextOf(provider, model)
     copy.put(otoroshi.plugins.Keys.ElCtxKey -> (attrs.get(otoroshi.plugins.Keys.ElCtxKey).getOrElse(Map.empty[String, String]) ++ ai))
-    val values = parts(template).map {
-      case Left(text)  => Some(text)
-      case Right(expr) => Some(s"$${$expr}".evaluateEl(copy)).filter(found)
-    }
-    if (values.exists(_.isEmpty)) None else Some(normalize(values.flatten.mkString)).filter(_.nonEmpty)
+    evaluate(template, copy).map(normalize).filter(_.nonEmpty)
   }
 }
 

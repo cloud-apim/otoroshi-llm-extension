@@ -218,6 +218,66 @@ class OutgoingCallsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assertEquals(statusOf(ModelErrorResults.of(Json.obj("error" -> "Bad response"))), 500)
   }
 
+  private val documents = new ConcurrentLinkedQueue[String]()
+  private val uploaded = new ConcurrentLinkedQueue[String]()
+  private val (documentsPort, _) = createTestServer("outgoing-documents", (req, response) => req.receive().aggregate().asString().defaultIfEmpty("").flatMap { body =>
+    if (req.uri().startsWith("/models/")) {
+      uploaded.add(body)
+      response.status(200).addHeader("Content-Type", "application/json").sendString(Mono.just(Json.obj("text" -> "read").stringify)).`then`()
+    } else {
+      documents.add(req.uri())
+      req.uri() match {
+        case "/scan.png"    => response.status(200).addHeader("Content-Type", "image/png").sendString(Mono.just("a scan")).`then`()
+        case "/large.png"   => response.status(200).addHeader("Content-Type", "image/png").sendString(Flux.range(0, 100).map[String](_ => "a" * 100)).`then`()
+        case "/moved.png"   => response.status(302).addHeader("Location", "/scan.png").send()
+        case "/outside.png" => response.status(302).addHeader("Location", s"http://localhost:${req.hostPort()}/scan.png").send()
+        case _              => response.status(404).sendString(Mono.just("not a scan")).`then`()
+      }
+    }
+  })
+
+  test("the document of an ocr is fetched from a public address, or from a host of its model") {
+    given ec: scala.concurrent.ExecutionContext = env.otoroshiExecutionContext
+    val api = new AlphaEdgeApi(s"http://localhost:$documentsPort", "token", env = env)
+    // the documents that were asked, the ones that were sent, and the answer
+    def reading(options: JsObject, url: String): Seq[(Seq[String], Seq[String], Either[JsValue, String])] = {
+      val model = new AlphaEdgeOcrModelClient(api, AlphaEdgeOcrModelClientOptions.fromJson(options), "ocr")
+      val chat = new AlphaEdgeChatClient(api, AlphaEdgeChatClientOptions.fromJson(options), "chat")
+      val prompt = ChatPrompt(Seq(InputChatMessage("user", Seq(ChatMessageContent.ImageContent("image/png", Some(url), None)), None, None, Json.obj())))
+      Seq(
+        () => model.ocr(OcrModelClientInputOptions(url = url.some), Json.obj(), TypedMap.empty).map(_.map(_ => "read")),
+        // the options of a request do not replace the ones of the provider
+        () => chat.call(prompt, TypedMap.empty, Json.obj("allowed_hosts" -> Json.arr("*"), "max_document_size" -> 1000000)).map(_.map(_.headGeneration.message.content)),
+      ).map { call =>
+        documents.clear()
+        uploaded.clear()
+        val answer = call().awaitf(20.seconds)
+        (documents.asScala.toSeq, uploaded.asScala.toSeq, answer)
+      }
+    }
+    val allowed = Json.obj("allowed_hosts" -> Json.arr("127.0.0.1"), "max_document_size" -> 5000)
+    val base = s"http://127.0.0.1:$documentsPort"
+    Seq("/scan.png" -> Seq("/scan.png"), "/moved.png" -> Seq("/moved.png", "/scan.png")).foreach { case (path, asked) =>
+      reading(allowed, base + path).foreach { case (urls, sent, answer) =>
+        assertEquals(urls, asked)
+        assert(sent.size == 1 && sent.head.contains("a scan"), sent.toString)
+        assertEquals(answer, Right("read"))
+      }
+    }
+    Seq(
+      (Json.obj(), "/scan.png", Seq.empty, "no public address"),
+      (allowed, "/outside.png", Seq("/outside.png"), "no public address"),
+      (allowed, "/large.png", Seq("/large.png"), "exceeds max size"),
+      (allowed, "/missing.png", Seq("/missing.png"), "404"),
+    ).foreach { case (options, path, asked, reason) =>
+      reading(options, base + path).foreach { case (urls, sent, answer) =>
+        assertEquals(urls, asked, path)
+        assertEquals(sent, Seq.empty, path)
+        assert(answer.left.toOption.exists(_.stringify.contains(reason)), s"$path: $answer")
+      }
+    }
+  }
+
   private case class Notified(uri: String, host: String, authorization: Option[String], contentType: Option[String], body: String)
   private val notified = new ConcurrentLinkedQueue[Notified]()
   private val asks = new AtomicLong(0L)

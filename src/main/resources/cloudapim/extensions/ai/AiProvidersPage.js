@@ -1064,6 +1064,14 @@ class AiProvidersPage extends Component {
       type: 'string',
       props: { label: 'PDF password', placeholder: 'password for protected PDFs (optional)' },
     },
+    'options.max_document_size': {
+      type: 'number',
+      props: { label: 'Max. document size', suffix: 'bytes', placeholder: '20971520', help: 'The size of the largest document that is fetched from a url' },
+    },
+    'options.allowed_hosts': {
+      type: 'array',
+      props: { label: 'Allowed private hosts', placeholder: '*.docs.internal', help: 'The documents are fetched from public addresses, and from these hosts' },
+    },
     'options.max_tokens': {
       type: 'number',
       props: { label: 'Max. tokens' },
@@ -1236,7 +1244,7 @@ class AiProvidersPage extends Component {
       props: {
         label: 'Callers sharing answers',
         placeholder: 'Everyone, or only the same caller when the provider has tools',
-        help: 'The callers that share the cached answers, in the expression language: ${apikey.id}, ${apikey.metadata.team}, ${user.email}... The ones it gives the same value for do, a text without expression is everyone'
+        help: 'The callers that share the cached answers, in the expression language: ${apikey.id}, ${apikey.metadata.team}, ${user.email}... The ones it gives the same value for do, the ones without a value do not. A text without expression is everyone'
       },
     },
     'cache.embedding_model': {
@@ -1949,6 +1957,8 @@ class AiProvidersPage extends Component {
         'options.model',
         'options.provider_models_reload',
         'options.pdf_password',
+        'options.max_document_size',
+        'options.allowed_hosts',
         '>>>OCR options raw',
         'options',
         '>>>Models restriction settings',

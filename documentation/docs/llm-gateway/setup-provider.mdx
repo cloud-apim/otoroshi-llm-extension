@@ -196,8 +196,8 @@ The `options` object configures the model and its parameters. These options foll
 | `wasm_tools` / `tool_functions` | array | `[]` | List of Wasm function IDs for [function calling](/docs/category/function-calling-tools) |
 | `mcp_connectors` | array | `[]` | List of [MCP connector](/docs/category/mcp-model-context-protocol) IDs |
 | `search_engines` | array | `[]` | List of [Search Engine](/docs/search-engines/introduction) IDs, exposed to the model as a web `search` tool |
-| `mcp_include_functions` | array | `[]` | Whitelist of MCP function names to expose |
-| `mcp_exclude_functions` | array | `[]` | Blacklist of MCP function names to hide |
+| `mcp_include_functions` | array | `[]` | Whitelist of MCP function names (regex) to expose, among the ones each connector exposes. The model can not call the others |
+| `mcp_exclude_functions` | array | `[]` | Blacklist of MCP function names (regex) to hide. The model can not call them |
 | `max_function_calls` | integer | `10` | Maximum number of function call iterations |
 
 ### Config override
@@ -421,6 +421,8 @@ The `memory` field references an LLM Memory entity ID to enable conversation mem
 ```
 
 When configured, the provider will maintain conversation history across requests using the referenced memory store.
+
+With [guardrails](/docs/guardrails/overview) on the provider, the memory keeps the messages as the guardrails leave them: the texts a guardrail rewrote, and the denial message in place of a denied response. The values a guardrail puts back in a response (`reinflate` of [Rampart](/docs/guardrails/rampart)) are for the caller, and are not kept.
 
 ## Special metadata
 

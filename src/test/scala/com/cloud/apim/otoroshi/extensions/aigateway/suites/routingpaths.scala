@@ -126,7 +126,53 @@ class RoutingPathsSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     saved(llm(id("llm"), serving), llm(id("other"), serving), classified, llm(id("broken"), failing, Some(id("auto")))) {
       failing.calls.set(0)
       assertEquals(call(classified), Right("hello"))
-      assertEquals(failing.calls.get(), 2, "once for the router that was called, once for the one the classifier fell back on")
+      assertEquals(failing.calls.get(), 1, "the router does not start again")
+    }
+  }
+
+  test("the candidates of a router that fall back on it are asked once each") {
+    val candidates = (1 to 6).map(i => llm(id(s"candidate$i"), failing, Some(id("router"))))
+    // behind another router, or a load balancer, the call goes through the same one
+    val providers = candidates ++ Seq(router(id("router"), candidates.map(_.id)*), router(id("outer"), id("router")), balancer(id("lb"), id("router")))
+    saved(providers*) {
+      providers.takeRight(3).foreach { p =>
+        val attrs = TypedMap.empty
+        (1 to 2).foreach { _ =>
+          failing.calls.set(0)
+          val result = Try(call(p, attrs))
+          assert(result.isSuccess && result.get.isLeft, s"${p.name}: $result")
+          assertEquals(failing.calls.get(), candidates.size, p.name)
+        }
+        failing.calls.set(0)
+        assert(Try(stream(p)).toOption.exists(_.isLeft), p.name)
+        assertEquals(failing.calls.get(), candidates.size, s"${p.name}, streamed")
+      }
+      // called without the router, one of them falls back on it: the others are its candidates
+      failing.calls.set(0)
+      assert(call(candidates.head).isLeft)
+      assertEquals(failing.calls.get(), candidates.size + 1)
+    }
+    saved((candidates :+ llm(id("llm"), serving) :+ router(id("router"), (candidates.map(_.id) :+ id("llm"))*))*) {
+      failing.calls.set(0)
+      assertEquals(call(providers(candidates.size)), Right("hello"))
+      assertEquals(failing.calls.get(), candidates.size)
+    }
+  }
+
+  test("a target can fall back on its load balancer, which picks another one") {
+    val lb = balancer(id("lb"), id("broken"), id("llm"))
+    saved(llm(id("broken"), failing, Some(id("lb"))), llm(id("llm"), serving), lb) {
+      failing.calls.set(0)
+      (1 to 6).foreach(_ => assertEquals(call(lb), Right("hello")))
+      assert(failing.calls.get() > 0, "the first target should have been picked")
+    }
+    // and nobody turns round when none of them answers
+    val none = balancer(id("lb"), id("broken"), id("broken2"))
+    saved(llm(id("broken"), failing, Some(id("lb"))), llm(id("broken2"), failing, Some(id("lb"))), none) {
+      failing.calls.set(0)
+      val result = Try(call(none))
+      assert(result.isSuccess && result.get.isLeft, s"$result")
+      assert(failing.calls.get() <= 4, s"${failing.calls.get()} calls")
     }
   }
 

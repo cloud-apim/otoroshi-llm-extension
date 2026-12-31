@@ -195,7 +195,7 @@ Both are enforced at the `tools/call` chokepoint and backed by the shared datast
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `tool_rate_limits` | object | Map of `tool name` (or `"*"`) → max calls **per minute per consumer** (fixed 60s window). The consumer is resolved as apikey > authenticated user > subject (or client) of an introspected token > bearer token > IP address of the caller. Each server has its own count, wherever it is served. `0`/absent = no limit. |
-| `tool_cache_ttls` | object | Map of `tool name` (or `"*"`) → cache **TTL in seconds** for the tool result. Opt-in, for idempotent tools only. Only successful results are cached, keyed by tool + arguments. `0`/absent = no cache. |
+| `tool_cache_ttls` | object | Map of `tool name` (or `"*"`) → cache **TTL in seconds** for the tool result. Opt-in, for idempotent tools only. Only successful results are cached, keyed by tool + arguments (see below for the callers that share them). `0`/absent = no cache. |
 
 ```js
 {
@@ -212,8 +212,10 @@ Both are enforced at the `tools/call` chokepoint and backed by the shared datast
 }
 ```
 
-:::warning The cache is keyed by tool + arguments — not per consumer
-The result cache key is the tool name + arguments (plus the server identity), **not** the caller. Only cache tools whose result depends **solely on the arguments**. Do **not** cache tools whose result depends on the caller's identity (e.g. `forward_auth` tools that return per-user data), otherwise one consumer's cached result could be served to another.
+:::warning Which callers share a cached result
+A cached result is given for the same tool, the same arguments and the same server. When a connector of the server sends something of the caller to its MCP server (`forward_auth`, an expression in its url or its headers, `forward_client_hints`), only the callers it sends the same thing for share the results. Otherwise all of them do: do **not** cache a tool whose result depends on the caller in another way, such as a tool function that reads the API key.
+
+The [meta tools](#meta-mode-tool-virtualization) are never cached, the calls of an `execute` are.
 :::
 
 ## Managed resources

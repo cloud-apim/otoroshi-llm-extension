@@ -147,7 +147,11 @@ case class Guardrails(items: Seq[GuardrailItem]) {
 
   def judges(callPhase: GuardrailsCallPhase, attrs: TypedMap)(using env: Env): Boolean = applying(callPhase, attrs).nonEmpty
 
-  def call(callPhase: GuardrailsCallPhase, messages: Seq[ChatMessage], originalProvider: AiProvider, chatClient: ChatClient, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[GuardrailResult] = {
+  def call(callPhase: GuardrailsCallPhase, messages: Seq[ChatMessage], originalProvider: AiProvider, chatClient: ChatClient, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[GuardrailResult] =
+    callAndKeep(callPhase, messages, originalProvider, chatClient, attrs).map(_._1)
+
+  // the same, with the messages as they can be kept: rewritten too, without what a guardrail puts back in them
+  def callAndKeep(callPhase: GuardrailsCallPhase, messages: Seq[ChatMessage], originalProvider: AiProvider, chatClient: ChatClient, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[(GuardrailResult, Seq[ChatMessage])] = {
 
     val allGuardrails = originalProvider.guardrails.applying(callPhase, attrs)
 
@@ -179,27 +183,33 @@ case class Guardrails(items: Seq[GuardrailItem]) {
       }
     }
 
-    def nextGuardrail(seq: Seq[(GuardrailItem, Option[Guardrail])], current: Seq[ChatMessage]): Future[GuardrailResult] = {
+    def nextGuardrail(seq: Seq[(GuardrailItem, Option[Guardrail])], current: Seq[ChatMessage], kept: Seq[ChatMessage]): Future[(GuardrailResult, Seq[ChatMessage])] = {
+      def refused(result: GuardrailResult): (GuardrailResult, Seq[ChatMessage]) = (result, Seq.empty)
       if (seq.isEmpty) {
-        if (current != messages) GuardrailResult.GuardrailTransform(current).vfuture
-        else GuardrailResult.GuardrailPass.vfuture
+        (if (current != messages) GuardrailResult.GuardrailTransform(current) else GuardrailResult.GuardrailPass, kept).vfuture
       } else {
         val head = seq.head
         val kind = head._1.guardrailId
         head._2.map(guardrail => runOne(guardrail, head._1.config, current)).getOrElse(Left(GuardrailResult.GuardrailError(Guardrails.unknown(head._1))).vfuture).flatMap {
-          case Left(d @ GuardrailResult.GuardrailDenied(_)) => AiMetrics.markGuardrail(kind, "deny"); (d: GuardrailResult).vfuture
-          case Left(e @ GuardrailResult.GuardrailError(_)) => AiMetrics.markGuardrail(kind, "error"); (e: GuardrailResult).vfuture
-          case Left(other) => other.vfuture
+          case Left(d @ GuardrailResult.GuardrailDenied(_)) => AiMetrics.markGuardrail(kind, "deny"); refused(d).vfuture
+          case Left(e @ GuardrailResult.GuardrailError(_)) => AiMetrics.markGuardrail(kind, "error"); refused(e).vfuture
+          case Left(other) => refused(other).vfuture
           case Right(newMessages) =>
             if (newMessages != current) AiMetrics.markGuardrail(kind, "transform") else AiMetrics.markGuardrail(kind, "pass")
-            nextGuardrail(seq.tail, newMessages)
+            val nowKept: Future[Seq[ChatMessage]] = head._2 match {
+              case Some(guardrail) if newMessages != current && !guardrail.putsBack(head._1.config) =>
+                // once something was put back, what is kept is rewritten apart
+                if (kept == current) newMessages.vfuture else runOne(guardrail, head._1.config, kept).map(_.getOrElse(Seq.empty))
+              case _ => kept.vfuture
+            }
+            nowKept.flatMap(k => nextGuardrail(seq.tail, newMessages, k))
         }.recover {
-          case e => AiMetrics.markGuardrail(kind, "error"); GuardrailResult.GuardrailDenied(e.getMessage)
+          case e => AiMetrics.markGuardrail(kind, "error"); refused(GuardrailResult.GuardrailDenied(e.getMessage))
         }
       }
     }
 
-    nextGuardrail(allGuardrails, messages)
+    nextGuardrail(allGuardrails, messages, messages)
   }
 }
 
@@ -305,6 +315,9 @@ trait Guardrail {
   def isBefore: Boolean
   def isAfter: Boolean
   def manyMessages: Boolean
+  // whether the texts it rewrites get back values that were taken out of the prompt: they are for the caller, a memory does
+  // not keep them
+  def putsBack(config: JsObject): Boolean = false
   def pass(messages: Seq[ChatMessage], config: JsObject, provider: Option[AiProvider], chatClient: Option[ChatClient], attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[GuardrailResult]
 }
 
@@ -348,39 +361,43 @@ class ChatClientWithGuardrailsValidation(originalProvider: AiProvider, val chatC
     case _ => Left(Json.obj("error" -> "bad_request", "error_description" -> "unexpected guardrail result", "phase" -> phase))
   }
 
-  // runs the After phase on the messages of an answer, and gives them back as the guardrails leave them (re-inflated
-  // placeholders...)
-  private def judge(messages: Seq[OutputChatMessage], attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Either[GuardrailResult, Seq[OutputChatMessage]]] = {
-    originalProvider.guardrails.call(GuardrailsCallPhase.After, messages, originalProvider, chatClient, attrs).map {
-      case GuardrailResult.GuardrailPass => Right(messages)
-      case GuardrailResult.GuardrailTransform(newMessages) =>
+  // runs the After phase on the messages of an answer: `send` makes the answer of the messages as the guardrails leave them
+  // (re-inflated placeholders...), `deny` the one of a refusal
+  private def judge[T](messages: Seq[OutputChatMessage], attrs: TypedMap)(send: Seq[OutputChatMessage] => T)(deny: ChatResponse => T)(using ec: ExecutionContext, env: Env): Future[JudgedAnswer[T]] = {
+    originalProvider.guardrails.callAndKeep(GuardrailsCallPhase.After, messages, originalProvider, chatClient, attrs).map {
+      case (GuardrailResult.GuardrailPass, _) => JudgedAnswer(Right(send(messages)))
+      case (GuardrailResult.GuardrailTransform(newMessages), kept) =>
         val outputs = newMessages.collect { case o: OutputChatMessage => o }
         // size mismatch: skip re-inflation rather than drop generations
-        Right(if (outputs.size == messages.size) outputs else messages)
-      case other => Left(other)
+        JudgedAnswer(Right(send(if (outputs.size == messages.size) outputs else messages)), Some(kept).filter(_ != messages))
+      case (refusal, _) =>
+        val answer = refused(refusal, "after")
+        JudgedAnswer(answer.map(deny), Some(answer.toOption.toSeq.flatMap(_.generations.map(_.message))))
     }
   }
 
+  private def judgeAnswer(response: ChatResponse, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[JudgedAnswer[ChatResponse]] =
+    judge(response.generations.map(_.message), attrs)(messages => response.copy(generations = response.generations.zip(messages).map { case (g, m) => g.copy(message = m) }))(identity)
+
   // a streamed answer is judged as a blocking one, once it is whole, then sent chunk by chunk as it came
-  private def judgeStream(source: Source[ChatResponseChunk, ?], model: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, Source[ChatResponseChunk, ?]]] = {
+  private def judgeStream(source: Source[ChatResponseChunk, ?], model: String, attrs: TypedMap)(using ec: ExecutionContext, env: Env): Future[JudgedAnswer[Source[ChatResponseChunk, ?]]] = {
     given Materializer = env.otoroshiMaterializer
     source.runWith(Sink.seq).transformWith {
-      case Failure(e) => Left(FirstTokenWatch.errorOf(e)).vfuture
+      // nothing judged what came before the failure
+      case Failure(e) => JudgedAnswer[Source[ChatResponseChunk, ?]](Left(FirstTokenWatch.errorOf(e)), Some(Seq.empty)).vfuture
       case Success(chunks) =>
         val answers = chunks.flatMap(_.choices).groupBy(_.index).toSeq.sortBy(_._1).map { case (index, choices) =>
           val answer = new ResponsesStreamAccumulator()
           answer.accumulate(ChatResponseChunk("", 0L, model, choices))
           (index, OutputChatMessage("assistant", answer.wholeText, None, Json.obj("message" -> answer.chatMessage)))
         }
-        judge(answers.map(_._2), attrs).map {
-          case Left(result) => refused(result, "after").map { response =>
-            // what the answer consumed was consumed
-            val consumed = chunks.map(_.copy(choices = Seq.empty)).filter(c => c.usage.isDefined || c.costs.isDefined || c.impacts.isDefined || c.budget.isDefined)
-            response.toSource(model).concat(Source(consumed))
-          }
-          case Right(messages) =>
-            val rewritten = answers.zip(messages).collect { case ((index, before), after) if after.content != before.content => index -> after.content }.toMap
-            Right(Source(withTexts(chunks, rewritten)))
+        judge[Source[ChatResponseChunk, ?]](answers.map(_._2), attrs) { messages =>
+          val rewritten = answers.zip(messages).collect { case ((index, before), after) if after.content != before.content => index -> after.content }.toMap
+          Source(withTexts(chunks, rewritten))
+        } { denial =>
+          // what the answer consumed was consumed
+          val consumed = chunks.map(_.copy(choices = Seq.empty)).filter(c => c.usage.isDefined || c.costs.isDefined || c.impacts.isDefined || c.budget.isDefined)
+          denial.toSource(model).concat(Source(consumed))
         }
     }
   }
@@ -399,11 +416,12 @@ class ChatClientWithGuardrailsValidation(originalProvider: AiProvider, val chatC
   override def invoke(kind: ChatCallKind, originalPrompt: ChatPrompt, attrs: TypedMap, originalBody: JsValue)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, ChatResponse]] = {
     resolveBefore(kind, originalPrompt, attrs, originalBody).flatMap {
       case Left(result) => refused(result, "before").vfuture
-      case Right((effectivePrompt, effectiveBody)) => chatClient.invoke(kind, effectivePrompt, attrs, effectiveBody).flatMap {
-        case Left(err) => Left(err).vfuture
-        case Right(r) => judge(r.generations.map(_.message), attrs).map {
-          case Left(result) => refused(result, "after")
-          case Right(messages) => Right(r.copy(generations = r.generations.zip(messages).map { case (g, m) => g.copy(message = m) }))
+      case Right((effectivePrompt, effectiveBody)) => chatClient match {
+        // a refused answer is not remembered
+        case memory: ChatClientWithPersistentMemory => memory.invokeJudged(kind, effectivePrompt, attrs, effectiveBody)(r => judgeAnswer(r, attrs))
+        case client => client.invoke(kind, effectivePrompt, attrs, effectiveBody).flatMap {
+          case Left(err) => Left(err).vfuture
+          case Right(r) => judgeAnswer(r, attrs).map(_.sent)
         }
       }
     }
@@ -419,10 +437,14 @@ class ChatClientWithGuardrailsValidation(originalProvider: AiProvider, val chatC
     if (judged && mode == GuardrailsStream.Skip) GuardrailsStream.warnSkipped(originalProvider)
     resolveBefore(kind, originalPrompt, attrs, originalBody).flatMap {
       case Left(result) => refused(result, "before").map(_.toSource(model)).vfuture
-      case Right((effectivePrompt, effectiveBody)) => chatClient.invokeStream(kind, effectivePrompt, attrs, effectiveBody).flatMap {
-        case Right(source) if judged && mode != GuardrailsStream.Skip => judgeStream(source, model, attrs)
-        case result => result.vfuture
+      case Right((effectivePrompt, effectiveBody)) if judged && mode != GuardrailsStream.Skip => chatClient match {
+        case memory: ChatClientWithPersistentMemory => memory.invokeStreamJudged(kind, effectivePrompt, attrs, effectiveBody)(source => judgeStream(source, model, attrs))
+        case client => client.invokeStream(kind, effectivePrompt, attrs, effectiveBody).flatMap {
+          case Left(err) => Left(err).vfuture
+          case Right(source) => judgeStream(source, model, attrs).map(_.sent)
+        }
       }
+      case Right((effectivePrompt, effectiveBody)) => chatClient.invokeStream(kind, effectivePrompt, attrs, effectiveBody)
     }
   }
 }

@@ -24,6 +24,30 @@ object AlphaEdgeApi {
   val defaultOcrModel = "alpha-digit-max"
 }
 
+/**
+ * The api only takes the bytes of a file: the gateway fetches the documents given by their url.
+ *
+ * @param allowedHosts the hosts of a private network it can fetch them from (`*` accepted in them)
+ * @param maxSize the size of the largest one, in bytes
+ */
+case class AlphaEdgeDocuments(allowedHosts: Seq[String], maxSize: Long) {
+  def fetch(url: String)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, DocumentConverter.Fetched]] = {
+    def refused(reason: String) = Left(Json.obj("error" -> "bad_request", "error_details" -> s"unable to fetch the document: $reason"))
+    DocumentConverter.fetchPublic(url, allowedHosts = allowedHosts, maxSize = maxSize).map {
+      case document if document.status == 200 => Right(document)
+      case document => refused(s"its server answered with the status ${document.status}")
+    }.recover { case e: Throwable => refused(e.getMessage) }
+  }
+}
+
+object AlphaEdgeDocuments {
+  val defaultMaxSize: Long = 20L * 1024L * 1024L
+  def fromJson(options: JsObject): AlphaEdgeDocuments = AlphaEdgeDocuments(
+    allowedHosts = options.select("allowed_hosts").asOpt[Seq[String]].getOrElse(Seq.empty),
+    maxSize = options.select("max_document_size").asOpt[Long].filter(_ > 0L).getOrElse(defaultMaxSize),
+  )
+}
+
 class AlphaEdgeApi(baseUrl: String = AlphaEdgeApi.baseUrl, token: String, timeout: FiniteDuration = 3.minutes, env: Env, providerId: Option[String] = None) {
 
   def rawCall(method: String, path: String, body: Option[JsValue])(using ec: ExecutionContext): Future[WSResponse] = {
@@ -145,6 +169,7 @@ class AlphaEdgeAudioModelClient(val api: AlphaEdgeApi, val sttOptions: AlphaEdge
 case class AlphaEdgeChatClientOptions(raw: JsObject) {
   lazy val model: String = raw.select("model").asOpt[String].getOrElse(AlphaEdgeApi.defaultOcrModel)
   lazy val pdfPassword: Option[String] = raw.select("pdf_password").asOptString
+  lazy val documents: AlphaEdgeDocuments = AlphaEdgeDocuments.fromJson(raw)
   lazy val allowConfigOverride: Boolean = raw.select("allow_config_override").asOptBoolean.getOrElse(true)
 }
 
@@ -176,16 +201,17 @@ class AlphaEdgeChatClient(api: AlphaEdgeApi, options: AlphaEdgeChatClientOptions
     mediaType.split("/").lastOption.map(_.split(";").head.trim).filter(_.nonEmpty).getOrElse("bin")
 
   // OCR needs a single image/pdf file. We extract it from the first image or pdf content part of the prompt.
-  private def resolveOcrFile(prompt: ChatPrompt)(using ec: ExecutionContext, env: Env): Future[Option[(ByteString, String, String)]] = {
+  private def resolveOcrFile(prompt: ChatPrompt)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, (ByteString, String, String)]] = {
+    val missing = Left(Json.obj("error" -> "bad_request", "error_details" -> "a file content part (image or pdf) is required for OCR"))
     val parts = prompt.messages.flatMap(_.contentParts)
     parts.collectFirst {
       case img: ChatMessageContent.ImageContent => (img.data, img.url, img.mediaType, s"image.${fileExtension(img.mediaType)}")
       case pdf: ChatMessageContent.PdfFileContent => (pdf.data, pdf.url, "application/pdf", pdf.filename.getOrElse("document.pdf"))
     } match {
-      case None => Future.successful(None)
-      case Some((Some(bytes), _, ct, name)) => Future.successful(Some((bytes, ct, name)))
-      case Some((None, Some(url), ct, name)) => env.Ws.url(url).withRequestTimeout(2.minutes).get().map(r => Some((r.bodyAsBytes, ct, name)))
-      case Some((None, None, _, _)) => Future.successful(None)
+      case None => missing.vfuture
+      case Some((Some(bytes), _, ct, name)) => Right((bytes, ct, name)).vfuture
+      case Some((None, Some(url), ct, name)) => options.documents.fetch(url).map(_.map(document => (document.bytes, ct, name)))
+      case Some((None, None, _, _)) => missing.vfuture
     }
   }
 
@@ -199,8 +225,8 @@ class AlphaEdgeChatClient(api: AlphaEdgeApi, options: AlphaEdgeChatClientOptions
     val pdfPassword = (if (options.allowConfigOverride) obody.select("pdf_password").asOptString else None).orElse(options.pdfPassword)
     val startTime = System.currentTimeMillis()
     resolveOcrFile(prompt).flatMap {
-      case None => Left(Json.obj("error" -> "bad_request", "error_details" -> "a file content part (image or pdf) is required for OCR")).vfuture
-      case Some((bytes, contentType, filename)) => {
+      case Left(err) => err.leftf
+      case Right((bytes, contentType, filename)) => {
         val ct = ContentType.parse(contentType).toOption.getOrElse(ContentTypes.`application/octet-stream`)
         val parts = List(
           Multipart.FormData.BodyPart(
@@ -252,6 +278,7 @@ class AlphaEdgeChatClient(api: AlphaEdgeApi, options: AlphaEdgeChatClientOptions
 case class AlphaEdgeOcrModelClientOptions(raw: JsObject) {
   lazy val model: String = raw.select("model").asOpt[String].getOrElse(AlphaEdgeApi.defaultOcrModel)
   lazy val pdfPassword: Option[String] = raw.select("pdf_password").asOptString
+  lazy val documents: AlphaEdgeDocuments = AlphaEdgeDocuments.fromJson(raw)
 }
 
 object AlphaEdgeOcrModelClientOptions {
@@ -275,14 +302,14 @@ class AlphaEdgeOcrModelClient(val api: AlphaEdgeApi, val options: AlphaEdgeOcrMo
     }
   }
 
-  private def resolveBytes(opts: OcrModelClientInputOptions)(using ec: ExecutionContext, env: Env): Future[Option[(ByteString, String, String)]] = {
+  private def resolveBytes(opts: OcrModelClientInputOptions)(using ec: ExecutionContext, env: Env): Future[Either[JsValue, (ByteString, String, String)]] = {
     val ct = opts.fileContentType.getOrElse("application/octet-stream")
     val name = opts.fileName.getOrElse(if (ct.startsWith("image/")) s"image.${ct.split("/").lastOption.getOrElse("png")}" else "document.pdf")
     opts.bytes match {
-      case Some(b) => Future.successful(Some((b, ct, name)))
+      case Some(b) => Right((b, ct, name)).vfuture
       case None => opts.url match {
-        case Some(u) => env.Ws.url(u).withRequestTimeout(2.minutes).get().map(r => Some((r.bodyAsBytes, opts.fileContentType.getOrElse(r.contentType), name)))
-        case None => Future.successful(None)
+        case Some(u) => options.documents.fetch(u).map(_.map(document => (document.bytes, opts.fileContentType.getOrElse(document.mimeType), name)))
+        case None => Left(Json.obj("error" -> "bad_request", "error_details" -> "a document (image or pdf) is required")).vfuture
       }
     }
   }
@@ -295,8 +322,8 @@ class AlphaEdgeOcrModelClient(val api: AlphaEdgeApi, val options: AlphaEdgeOcrMo
     }
     val pdfPassword = rawBody.select("pdf_password").asOptString.orElse(options.pdfPassword)
     resolveBytes(opts).flatMap {
-      case None => Left(Json.obj("error" -> "bad_request", "error_details" -> "a document (image or pdf) is required")).vfuture
-      case Some((bytes, contentType, filename)) => {
+      case Left(err) => err.leftf
+      case Right((bytes, contentType, filename)) => {
         val ct = ContentType.parse(contentType).toOption.getOrElse(ContentTypes.`application/octet-stream`)
         val parts = List(
           Multipart.FormData.BodyPart("image", HttpEntity(ct, bytes), Map("filename" -> filename))
