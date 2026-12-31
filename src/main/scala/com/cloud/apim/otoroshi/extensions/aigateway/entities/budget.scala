@@ -1408,39 +1408,26 @@ object AiBudget {
  * with the right to write it. The consumption of a budget of every organization is the one of all of them: for a super
  * admin only.
  */
-final case class AiBudgetRights(canRead: Boolean, canWrite: Boolean)
-
 object AiBudgetRights {
-
-  private val none = AiBudgetRights(canRead = false, canWrite = false)
-  private val all = AiBudgetRights(canRead = true, canWrite = true)
 
   def canWriteFor(location: EntityLocation, user: BackOfficeUser)(using env: Env): Boolean =
     location.tenant.value != TenantId.all.value || user.rights.superAdmin
 
   // a call of the admin api
-  def of(budget: AiBudget, req: RequestHeader, key: ApiKey)(using env: Env): AiBudgetRights = {
+  def of(budget: AiBudget, req: RequestHeader, key: ApiKey)(using env: Env): EntityRights = {
     val call = new ApiActionContextCapable {
       override def apiKey: ApiKey = key
       override def request: RequestHeader = req
     }
-    if (call.userIsSuperAdmin) all
-    else if (budget.ofEveryOrganization) none
-    else AiBudgetRights(canRead = call.canUserRead(budget), canWrite = call.canUserWrite(budget))
+    if (call.userIsSuperAdmin) EntityRights.all
+    else if (budget.ofEveryOrganization) EntityRights.none
+    else EntityRights(canRead = call.canUserRead(budget), canWrite = call.canUserWrite(budget))
   }
 
   // a call of the backoffice
-  def of(budget: AiBudget, user: Option[BackOfficeUser])(using env: Env): AiBudgetRights = user.map(_.rights) match {
-    case None => none
-    case Some(rights) if rights.superAdmin => all
-    case Some(_) if budget.ofEveryOrganization => none
-    case Some(rights) =>
-      val (tenant, teams, kinds) = (budget.location.tenant, budget.location.teams, EntityKind.of(budget))
-      AiBudgetRights(
-        canRead = rights.canReadTeams(tenant, teams) && rights.canReadKinds(tenant, teams, kinds),
-        canWrite = rights.canWriteTenant(tenant) && rights.canWriteTeams(tenant, teams) && rights.canWriteKinds(tenant, teams, kinds),
-      )
-  }
+  def of(budget: AiBudget, user: Option[BackOfficeUser])(using env: Env): EntityRights =
+    if (budget.ofEveryOrganization && !user.exists(_.rights.superAdmin)) EntityRights.none
+    else EntityRights.of(budget, user)
 }
 
 /**

@@ -42,7 +42,7 @@ class AiTemplateTester extends Component {
         }
       }).catch(ex => {
         const messages = this.state.messages;
-        messages.push({ role: 'error', content: ex, error: true, date: Date.now() });
+        messages.push({ role: 'error', content: ex.message, error: true, date: Date.now() });
         this.setState({ calling: false, messages: messages })
       })
     }

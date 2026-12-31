@@ -17,7 +17,7 @@ import otoroshi.env.Env
 import otoroshi.events.AuditEvent
 import otoroshi.models.{InHeader, InQueryParam, JWKSAlgoSettings, LocalJwtVerifier}
 import otoroshi.next.plugins.{OIDCAuthToken, OIDCAuthTokenConfig}
-import otoroshi.next.models.{NgPluginInstance, NgPluginInstanceConfig}
+import otoroshi.next.models.{NgPluginInstance, NgPluginInstanceConfig, NgRoute}
 import otoroshi.next.plugins.api.*
 import otoroshi.next.proxy.{NgExecutionReport, NgProxyEngineError, NgReportPluginSequence}
 import otoroshi.security.IdGenerator
@@ -3729,8 +3729,8 @@ object McpExpositionScanner {
     )
   }
 
-  def scan(vsId: String)(using env: Env): Seq[Candidate] = {
-    env.proxyState.allRoutes().filter(_.enabled).flatMap { route =>
+  def scan(vsId: String, visible: NgRoute => Boolean)(using env: Env): Seq[Candidate] = {
+    env.proxyState.allRoutes().filter(r => r.enabled && visible(r)).flatMap { route =>
       val slots = route.plugins.slots.filter(_.enabled)
       val mcpSlots = slots.filter(s => slotReferences(s.plugin, s.config.raw, vsId))
       if (mcpSlots.isEmpty) Seq.empty

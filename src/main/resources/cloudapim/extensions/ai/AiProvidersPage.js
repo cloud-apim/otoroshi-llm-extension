@@ -13,8 +13,7 @@ class AiProviderTesterMessage extends Component {
     return (
       React.createElement('div', { ref: (r) => this.ref = r, style: { display: 'flex', width: '100%', flexDirection: 'row', backgroundColor: '#616060', borderRadius: 3, marginBottom: 3, padding: 5 }},
         React.createElement('div', { style: { width: '20%', fontWeight: 'bold', color: this.props.message.error ? 'red' : 'white' }}, _.capitalize(this.props.message.role)),
-        !AiProviderTesterMessage.converter ? React.createElement('p', { style: { width: '80%', marginBottom: 0 }}, content) : null,
-        AiProviderTesterMessage.converter ? React.createElement('p', { style: { width: '80%', marginBottom: 0 }, dangerouslySetInnerHTML: { __html: AiProviderTesterMessage.converter.makeHtml(content) }}) : null,
+        React.createElement(Markdown, { style: { width: '80%' }, text: content }),
         React.createElement(
           'button',
           {
@@ -50,23 +49,6 @@ class AiProviderTester extends Component {
     calling: false,
     input: '',
     messages: [],
-  }
-  componentDidMount() {
-    if (showdown && !AiProviderTesterMessage.converter) {
-      AiProviderTesterMessage.converter = new showdown.Converter({
-        omitExtraWLInCodeBlocks: true,
-        ghCompatibleHeaderId: true,
-        parseImgDimensions: true,
-        simplifiedAutoLink: true,
-        tables: true,
-        tasklists: true,
-        requireSpaceBeforeHeadingText: true,
-        ghMentions: true,
-        emoji: true,
-        ghMentionsLink: "/{u}",
-        flavor: "github",
-      });
-    }
   }
   send = () => {
     const input = this.state.input;
@@ -107,7 +89,7 @@ class AiProviderTester extends Component {
         }
       }).catch(ex => {
         const messages = this.state.messages;
-        messages.push({ role: 'error', content: ex, error: true, date: Date.now() });
+        messages.push({ role: 'error', content: ex.message, error: true, date: Date.now() });
         this.setState({ calling: false, messages: messages })
       })
     }
@@ -713,13 +695,11 @@ class AiProvidersPage extends Component {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(provider)
-    }).then(r => {
-      if (r.status === 200) {
-        r.json().then(body => {
-          if (body.done) {
-            this.setState({ dynamicModels: body.models })
-          }
-        })
+    }).then(r => r.json()).then(body => {
+      if (body.done) {
+        this.setState({ dynamicModels: body.models })
+      } else if (force) {
+        window.newAlert(body.error, 'Models')
       }
     })
   }
@@ -2723,7 +2703,9 @@ class AiProvidersPage extends Component {
         extractKey: (item) => item.id,
         export: true,
         kubernetesKind: "ai-gateway.extensions.cloud-apim.com/Provider",
-        onStateChange: (state, oldState, update) => {
+        onStateChange: (state, oldState, _update) => {
+          // another kind of provider starts from its own defaults, in the same organization
+          const update = (item) => _update({ _loc: state._loc, ...item });
           this.setState(state)
           if (!_.isEqual(state.provider, oldState.provider)) {
             console.log("set default value")

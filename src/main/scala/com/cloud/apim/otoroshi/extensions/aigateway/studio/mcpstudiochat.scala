@@ -5,10 +5,10 @@ import org.apache.pekko.stream.scaladsl.Source
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.aigateway.{ChatErrors, ChatPrompt, InputChatMessage}
 import com.cloud.apim.otoroshi.extensions.aigateway.catalog.{ModelEndpoints, ModelsMetadata}
-import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, AiProvidersCatalog}
+import com.cloud.apim.otoroshi.extensions.aigateway.entities.{AiProvider, AiProvidersCatalog, EntityRights}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.ClientTools
 import otoroshi.env.Env
-import otoroshi.models.{BackOfficeUser, EntityLocation}
+import otoroshi.models.{BackOfficeUser, EntityLocationSupport}
 import otoroshi.next.extensions.*
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension
@@ -37,8 +37,8 @@ class McpStudioChat(env: Env, ext: AiExtension, apiPath: String) {
   private def error(status: Int, err: String, description: String): Future[Result] =
     Results.Status(status)(Json.obj("error" -> err, "error_description" -> description)).vfuture
 
-  private def canRead(user: BackOfficeUser, location: EntityLocation): Boolean = user.rights.canReadTeams(location.tenant, location.teams)
-  private def canWrite(user: BackOfficeUser, location: EntityLocation): Boolean = user.rights.canWriteTeams(location.tenant, location.teams)
+  private def canRead(user: BackOfficeUser, entity: EntityLocationSupport): Boolean = EntityRights.of(entity, user.some).canRead
+  private def canWrite(user: BackOfficeUser, entity: EntityLocationSupport): Boolean = EntityRights.of(entity, user.some).canWrite
 
   // the conversations of a workspace of MCP Studio never meet the ones of an AI Studio workspace
   private def storeKey(wsId: String): String = s"mcp-studio:$wsId"
@@ -57,13 +57,13 @@ class McpStudioChat(env: Env, ext: AiExtension, apiPath: String) {
         val wsId = ctx.named("id").getOrElse("--")
         ext.datastores.mcpStudioWorkspacesDataStore.findById(wsId).flatMap {
           case None => error(404, "not_found", "workspace not found")
-          case Some(ws) if !canRead(u, ws.location) || (write && !canWrite(u, ws.location)) => error(403, "forbidden", "you cannot use the chat of this workspace")
+          case Some(ws) if !canRead(u, ws) || (write && !canWrite(u, ws)) => error(403, "forbidden", "you cannot use the chat of this workspace")
           case Some(_) => f(wsId, u)
         }.recoverWith { case e: Throwable => error(500, "internal_error", e.getMessage) }
     }
 
   // the text providers the user can read: what the chat can talk with
-  private def providersOf(u: BackOfficeUser): Seq[AiProvider] = ext.states.allProviders().filter(p => canRead(u, p.location))
+  private def providersOf(u: BackOfficeUser): Seq[AiProvider] = ext.states.allProviders().filter(p => canRead(u, p))
 
   // whether the calls of the chat may choose the model: the provider lets its callers override its options
   private def canChooseModel(p: AiProvider): Boolean = p.options.select("allow_config_override").asOpt[Boolean].getOrElse(true)
@@ -92,7 +92,7 @@ class McpStudioChat(env: Env, ext: AiExtension, apiPath: String) {
     withWorkspace(ctx, user, write = false) { (_, u) =>
       ctx.named("pid").flatMap(id => ext.states.provider(id)) match {
         case None => error(404, "not_found", "provider not found")
-        case Some(p) if !canRead(u, p.location) => error(403, "forbidden", "you cannot use this provider")
+        case Some(p) if !canRead(u, p) => error(403, "forbidden", "you cannot use this provider")
         case Some(p) => providerModels(p, Some(ext.studio.studioUser(u.email, u.name))).map(Results.Ok(_))
       }
     }
@@ -142,7 +142,7 @@ class McpStudioChat(env: Env, ext: AiExtension, apiPath: String) {
         case form: JsObject =>
           form.select("provider").asOptString.flatMap(id => ext.states.provider(id)) match {
             case None => error(404, "not_found", "provider not found")
-            case Some(p) if !canRead(u, p.location) => error(403, "forbidden", "you cannot use this provider")
+            case Some(p) if !canRead(u, p) => error(403, "forbidden", "you cannot use this provider")
             case Some(p) => complete(form, p, ext.studio.studioUser(u.email, u.name), req)
           }
         case _ => error(400, "bad_request", "the body must be a chat completion request")

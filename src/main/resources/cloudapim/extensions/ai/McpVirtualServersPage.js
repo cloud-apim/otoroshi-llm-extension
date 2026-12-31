@@ -35,7 +35,7 @@ class McpRegistryUrlAssistant extends Component {
     fetch('/extensions/cloud-apim/extensions/ai-extension/mcp-virtual-servers/_exposition-routes?server=' + encodeURIComponent(id), {
       method: 'GET', credentials: 'include', headers: { Accept: 'application/json' }
     }).then(r => r.json())
-      .then(body => this.setState({ loading: false, candidates: body.candidates || [] }))
+      .then(body => this.setState({ loading: false, candidates: body.candidates || null, error: body.error || null }))
       .catch(e => this.setState({ loading: false, error: String(e) }));
   };
   badge = (auth) => {

@@ -636,6 +636,20 @@ class StudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     expect(studioAs(reader, "PATCH", s"/workspaces/$mine", Json.obj("description" -> "read-only")), 403)
     expect(studioAs(reader, "DELETE", s"/workspaces/$mine"), 403)
     assertEquals(expect(studio("GET", s"/workspaces/$mine/presets"), 200).as[Seq[JsObject]], Seq.empty[JsObject])
+
+    // a reader lists the models of a saved provider, who writes the providers lists the ones of a draft too
+    val ollama = expect(studioAs(writer, "POST", s"/workspaces/$mine/providers", Json.obj(
+      "kind" -> "ollama",
+      "base_url" -> s"http://localhost:$ollamaPort",
+      "modalities" -> Json.obj("text" -> Json.obj("model" -> "llama3.2")),
+    )), 201).select("id").asString
+    assertEquals(expect(studioAs(reader, "GET", s"/workspaces/$mine/providers/$ollama/models"), 200).select("models").as[Seq[String]], Seq("llama3.2", "qwen3"))
+    Seq(
+      Json.obj("connection_id" -> ollama),
+      Json.obj("connection_id" -> ollama, "base_url" -> s"http://localhost:$openaiPort"),
+      Json.obj("kind" -> "ollama", "base_url" -> s"http://localhost:$ollamaPort"),
+    ).foreach(draft => expect(studioAs(reader, "POST", s"/workspaces/$mine/providers/_models", draft), 403))
+    expect(studioAs(writer, "POST", s"/workspaces/$mine/providers/_models", Json.obj("kind" -> "ollama", "base_url" -> s"http://localhost:$ollamaPort")), 200)
     assertEquals(route(mine).select("description").asString, "")
 
     expect(studioAs(writer, "DELETE", s"/workspaces/$mine"), 204)
@@ -739,6 +753,13 @@ class StudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     assertEquals(expect(studio("POST", s"/workspaces/$wsId/providers/_models", Json.obj("connection_id" -> ollama.select("id").asString)), 200).select("models").as[Seq[String]], Seq("llama3.2", "qwen3"))
     expect(studio("POST", s"/workspaces/$wsId/providers/_models", Json.obj("connection_id" -> ollama.select("id").asString, "kind" -> "openai")), 400)
     expect(studio("POST", s"/workspaces/$wsId/providers/_models", Json.obj("connection_id" -> "conn_of_another_workspace")), 404)
+    // the saved token goes to the saved address: another one takes its own (this one refuses it, a 502)
+    def draftModels(extra: JsObject): WSResponse = studio("POST", s"/workspaces/$wsId/providers/_models?force=true", Json.obj("connection_id" -> openaiId) ++ extra)
+    val another = Json.obj("base_url" -> s"http://localhost:$unauthorizedPort/v1")
+    Seq(another, another ++ Json.obj("token" -> sentinel), another ++ Json.obj("token" -> JsNull), another ++ Json.obj("token" -> "")).foreach { draft =>
+      assertEquals(expect(draftModels(draft), 400).select("error_description").asString, "'token' is required when the address of the provider changes")
+    }
+    expect(draftModels(another ++ Json.obj("token" -> "sk-another")), 502)
 
     // what the pickers offer: every model entity, virtual ones included, and every tool
     val balancer = expect(studio("POST", s"/workspaces/$wsId/load-balancers", Json.obj("name" -> "both", "targets" -> Json.arr(openaiText, ollama.select("entities").select("text").asString))), 201)
@@ -844,6 +865,7 @@ class StudioApiSuite extends LlmExtensionOneOtoroshiServerPerSuite {
     val reader = adminApikey("studio-budget-reader", Json.arr(Json.obj("tenant" -> "default:r", "teams" -> Json.arr("*:r"))))
     await(3.seconds)
     expect(studioAs(reader, "POST", s"/workspaces/$wsId/budgets/$bid/consumption/_extend?consumer=$alice"), 403)
+    expect(studioAs(reader, "POST", s"/workspaces/$wsId/budgets/$bid/consumption/_reset?consumer=$alice"), 403)
     val extended = expect(studio("POST", s"/workspaces/$wsId/budgets/$bid/consumption/_extend?consumer=$alice"), 200)
     assertEquals((extended.select("allowed_total_tokens").asOpt[Int], extended.select("extra_total_tokens").asOpt[Int], extended.select("extensions_taken").asOpt[Int]), (Some(1100), Some(100), Some(1)))
     assertEquals(expect(studio("POST", s"/workspaces/$wsId/budgets/$bid/consumption/_extend?consumer=$alice"), 409).select("error").asOpt[String], Some("extensions_exhausted"))
