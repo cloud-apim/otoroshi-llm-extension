@@ -142,11 +142,38 @@ Want it live? Switch the method to `SendStreamingMessage` and read the Server-Se
 | `SendMessage` | Send a message and get a Task (or Message) back synchronously |
 | `SendStreamingMessage` | Same, but streamed live over Server-Sent Events |
 | `GetTask` | Fetch the current state of a task |
-| `ListTasks` | List tasks, filtered by context or status, with pagination |
+| `ListTasks` | List the tasks of the caller, filtered by context or status, with pagination |
 | `CancelTask` | Cancel a task |
 | `SubscribeToTask` | Stream a task's updates |
 | `CreateTaskPushNotificationConfig` | Register a webhook for task updates |
 | `GetTaskPushNotificationConfig` / `List…` / `Delete…` | Manage those webhooks |
+
+## To each caller its tasks 📋
+
+A task belongs to the A2A Server it was sent to, and to the caller who sent it. The methods above, the ones of the webhooks included, only see the tasks of the caller on that server: the task of somebody else is a `task not found`, like one that does not exist.
+
+The caller is what the plugins of the route know of it:
+
+| On the route | The tasks are the ones of |
+|---|---|
+| An API key plugin | the API key |
+| An authentication module, or a plugin that reads a user from a token | the user |
+| A JWT verifier | the subject (`sub`) of the token for its issuer, else its client (`client_id`, `azp`) |
+| Several of them | all of them together: two users of the same application, with the same API key, do not see the tasks of each other |
+| Nothing that names the caller | nobody: a task is read and cancelled by who knows its id, which is random, and `ListTasks` answers with an `Unsupported operation` error (`-32004`) |
+
+A client certificate does not name the caller on its own: add the **Client certificate as apikey** plugin to the route to give each certificate its API key.
+
+When the callers of a server work together, or when one service sends the messages and another one follows the tasks, let them share their tasks:
+
+```js
+{
+  "id": "a2a-server_math",
+  "shared_tasks": true
+}
+```
+
+Every caller of the server then lists, reads and cancels all its tasks, so only do it on a protected route. The tasks that are already there do not follow when this option changes. Tasks are kept for an hour once they are finished, and for a day otherwise.
 
 ## Multi-modal in, naturally
 
@@ -179,6 +206,8 @@ The client chooses the URL, so Otoroshi is picky about it: it has to be in `http
   "push_allowed_hosts": ["hooks.example.internal", "*.jobs.example.internal"]
 }
 ```
+
+The `token` and the `credentials` of a webhook are only used for its notifications: they are not in the answers of the push-config methods.
 
 A URL that is neither in `https` nor on one of those hosts is refused with an `Invalid params` error (`-32602`). A host that has no public address when the notification is sent is not notified, and the reason is in the logs.
 

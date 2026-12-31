@@ -328,6 +328,13 @@ const workflowNodes = [
               "description": "Enables content_to_markdown to convert HTML/PDF/etc to markdown"
             }
           },
+          "content_to_markdown_allowed_hosts": {
+            "label": "Content to Markdown hosts",
+            "type": "array",
+            "array": true,
+            "format": null,
+            "help": "content_to_markdown fetches documents from public addresses. The hosts of this list (* accepted) can also be private"
+          },
           "control": {
             "label": "Final answer tool",
             "type": "box-bool",
@@ -463,6 +470,7 @@ const workflowNodes = [
           "agent",
           "http",
           "content_to_markdown",
+          "content_to_markdown_allowed_hosts",
           "control",
           "persistent_kv",
           "persistent_kv_uri",

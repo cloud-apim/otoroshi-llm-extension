@@ -4,7 +4,7 @@ import java.io.File
 import java.nio.file.{Files, StandardOpenOption}
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
-import com.cloud.apim.otoroshi.extensions.aigateway.KreuzbergHelper
+import com.cloud.apim.otoroshi.extensions.aigateway.{DocumentConverter, KreuzbergHelper}
 import com.cloud.apim.otoroshi.extensions.aigateway.providers.{LettuceRedisClientManager, PgPoolManager}
 import otoroshi.env.Env
 import otoroshi.next.workflow.WorkflowRun
@@ -141,7 +141,8 @@ object BuiltInToolsFactory {
     env: Env,
     wfr: Option[WorkflowRun],
     attrs: TypedMap = TypedMap.empty,
-    startedAgents: AtomicInteger = new AtomicInteger(0)
+    startedAgents: AtomicInteger = new AtomicInteger(0),
+    documents: Env => Option[DocumentConverter] = KreuzbergHelper.converter(using _)
   ): Seq[InlineFunction] = {
     val tools = Seq.newBuilder[InlineFunction]
     val allowedPaths = config.allowedPaths
@@ -745,14 +746,16 @@ object BuiltInToolsFactory {
           val contentOpt = json.select("content").asOptString
           val contentTypeOpt = json.select("content_type").asOptString
 
-          val result: Future[String] = (urlOpt, contentOpt, contentTypeOpt) match {
-            case (Some(url), _, _) =>
-              KreuzbergHelper.extractFromUrl(url).map { case (md, srcType) =>
+          val result: Future[String] = (documents(innerEnv), urlOpt, contentOpt, contentTypeOpt) match {
+            case (None, _, _, _) =>
+              Future.successful(Json.obj("error" -> KreuzbergHelper.errorMsg).stringify)
+            case (Some(converter), Some(url), _, _) =>
+              converter.fromPublicUrl(url, allowedHosts = config.contentToMarkdownAllowedHosts).map { case (md, srcType) =>
                 Json.obj("content" -> truncate(md, 40000), "source_type" -> srcType).stringify
               }
-            case (_, Some(b64), Some(ct)) =>
+            case (Some(converter), _, Some(b64), Some(ct)) =>
               val bytes = java.util.Base64.getDecoder.decode(b64)
-              KreuzbergHelper.extractFromBytes(bytes, ct).map { md =>
+              converter.fromBytes(bytes, ct).map { md =>
                 Json.obj("content" -> truncate(md, 40000), "source_type" -> ct).stringify
               }
             case _ =>

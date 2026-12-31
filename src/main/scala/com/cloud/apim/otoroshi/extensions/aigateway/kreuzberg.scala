@@ -3,19 +3,22 @@ package com.cloud.apim.otoroshi.extensions.aigateway
 import com.typesafe.config.ConfigMemorySize
 import dev.kreuzberg.Kreuzberg
 import dev.kreuzberg.config.{ExtractionConfig, OcrConfig}
-import org.apache.pekko.stream.scaladsl.{Sink, Source}
+import org.apache.pekko.stream.scaladsl.{Compression, Sink, Source}
 import org.apache.pekko.stream.{Materializer, StreamLimitReachedException}
 import org.apache.pekko.util.ByteString
 import otoroshi.env.Env
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.extensions.aigateway.AiExtension
+import play.api.libs.ws.WSResponse
 import play.api.{Configuration, Logger}
 
+import java.net.URI
 import java.nio.file.Path
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import java.util.concurrent.{ArrayBlockingQueue, RejectedExecutionException, ThreadPoolExecutor, TimeUnit}
 import scala.concurrent.duration.*
 import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.util.Try
 import scala.util.control.NoStackTrace
 
 object KreuzbergHelper {
@@ -69,10 +72,6 @@ object KreuzbergHelper {
       result.getContent.vfuture
   }
 
-  def extractFromUrl(url: String, method: String = "GET", headers: Map[String, String] = Map.empty)(using env: Env, ec: ExecutionContext): Future[(String, String)] = converter match {
-    case None => Future.failed(new RuntimeException(errorMsg))
-    case Some(converter) => converter.fromUrl(url, method, headers)
-  }
 }
 
 /**
@@ -105,6 +104,19 @@ object DocumentConverter {
   final class TooLarge(maxSize: Long) extends RuntimeException(s"document exceeds max size of ${maxSize} bytes") with NoStackTrace
   final class Busy extends RuntimeException("too many documents are being converted, try again later") with NoStackTrace
   final class TooLong(timeout: FiniteDuration) extends RuntimeException(s"document not converted after ${timeout.toSeconds} seconds") with NoStackTrace
+  final class Refused(reason: String) extends RuntimeException(reason) with NoStackTrace
+
+  private val FetchTimeout = 30.seconds
+  private val MaxRedirects = 5
+  private val Redirects = Set(301, 302, 303, 307, 308)
+  // the headers that say nothing of who asks for the document
+  private val HeadersForAnyServer = Set("accept", "accept-language", "user-agent")
+
+  private def sameServer(from: URI, to: URI): Boolean =
+    from.getHost.equalsIgnoreCase(to.getHost) && (
+      (from.getScheme.equalsIgnoreCase(to.getScheme) && from.getPort == to.getPort) ||
+        (from.getScheme.equalsIgnoreCase("http") && to.getScheme.equalsIgnoreCase("https") && from.getPort == -1 && to.getPort == -1)
+    )
 
   // stops reading a document as soon as it is over `maxSize`
   def read(document: Source[ByteString, ?], maxSize: Long)(using ec: ExecutionContext, mat: Materializer): Future[ByteString] =
@@ -152,24 +164,54 @@ class DocumentConverter(settings: DocumentConverterSettings)(extract: (Array[Byt
     }
   }
 
-  /** the markdown and the content type of the document */
-  def fromUrl(url: String, method: String = "GET", headers: Map[String, String] = Map.empty, maxSize: Long = settings.maxSize)(using ec: ExecutionContext): Future[(String, String)] = {
-    given mat: Materializer = env.otoroshiMaterializer
+  /** the markdown and the content type of a document, whose url is written by the one who configures the gateway */
+  def fromUrl(url: String, method: String = "GET", headers: Map[String, String] = Map.empty, maxSize: Long = settings.maxSize)(using ec: ExecutionContext): Future[(String, String)] =
     env.Ws
       .url(url)
       .withFollowRedirects(true)
-      .withRequestTimeout(30.seconds)
+      .withRequestTimeout(FetchTimeout)
       .withHttpHeaders(headers.toSeq*)
       .withMethod(method)
       .stream()
-      .flatMap { resp =>
-        val mimeType = resp.header("Content-Type").getOrElse("application/octet-stream").split(";").head.trim
-        if (resp.header("Content-Length").flatMap(_.toLongOption).exists(_ > maxSize)) {
-          resp.bodyAsSource.runWith(Sink.cancelled)
-          Future.failed(new TooLarge(maxSize))
-        } else {
-          read(resp.bodyAsSource, maxSize).flatMap(bytes => fromBytes(bytes.toArray, mimeType)).map(md => (md, mimeType))
+      .flatMap(resp => fromResponse(resp, maxSize))
+
+  /**
+   * The same for a url chosen by a caller or by a model, see `PublicUrls`: where a redirect leads is checked as well, and
+   * another server does not get the headers that were for the first one.
+   */
+  def fromPublicUrl(url: String, headers: Map[String, String] = Map.empty, allowedHosts: Seq[String] = Seq.empty, maxSize: Long = settings.maxSize)(using ec: ExecutionContext): Future[(String, String)] = {
+    given mat: Materializer = env.otoroshiMaterializer
+    val deadline = FetchTimeout.fromNow
+    def fetch(url: String, headers: Map[String, String], redirects: Int): Future[WSResponse] = PublicUrls.destinationOf(url, allowedHosts).flatMap {
+      case Left(reason) => Future.failed(new Refused(reason))
+      case Right(destination) =>
+        // one of the clients ends a body that is over this timeout as if it was complete: `fromResponse` fails before
+        destination.request.withRequestTimeout(deadline.timeLeft.max(0.seconds) + 1.second).withHttpHeaders(headers.toSeq*).withMethod("GET").stream().flatMap { resp =>
+          resp.header("Location").filter(_ => Redirects.contains(resp.status)) match {
+            case None => resp.vfuture
+            case Some(location) =>
+              resp.bodyAsSource.runWith(Sink.cancelled)
+              Try(destination.uri.resolve(new URI(PublicUrls.escaped(location)))).toOption.filter(_ => redirects < MaxRedirects) match {
+                case None => Future.failed(new Refused("the redirects of the url lead nowhere"))
+                case Some(next) => fetch(next.toString, if (sameServer(destination.uri, next)) headers else headers.filter { case (name, _) => HeadersForAnyServer.contains(name.toLowerCase) }, redirects + 1)
+              }
+          }
         }
-      }
+    }
+    fetch(url, headers, 0).flatMap(resp => fromResponse(resp, maxSize, deadline.timeLeft.max(0.seconds)))
+  }
+
+  private[aigateway] def fromResponse(resp: WSResponse, maxSize: Long, timeout: FiniteDuration = FetchTimeout)(using ec: ExecutionContext): Future[(String, String)] = {
+    given mat: Materializer = env.otoroshiMaterializer
+    val mimeType = resp.header("Content-Type").getOrElse("application/octet-stream").split(";").head.trim
+    if (resp.header("Content-Length").flatMap(_.toLongOption).exists(_ > maxSize)) {
+      resp.bodyAsSource.runWith(Sink.cancelled)
+      Future.failed(new TooLarge(maxSize))
+    } else {
+      val body = resp.bodyAsSource.completionTimeout(timeout)
+      // some servers compress without being asked, and not every client unzips
+      val document = if (resp.header("Content-Encoding").exists(_.equalsIgnoreCase("gzip"))) body.via(Compression.gzipDecompress()) else body
+      read(document, maxSize).flatMap(bytes => fromBytes(bytes.toArray, mimeType)).map(md => (md, mimeType))
+    }
   }
 }

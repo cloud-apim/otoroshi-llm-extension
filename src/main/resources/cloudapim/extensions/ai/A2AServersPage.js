@@ -43,6 +43,13 @@ class A2AServersPage extends Component {
         help: 'Push notifications are sent to public https urls. The hosts of this list (`*` accepted) can also be private, or in http.',
       },
     },
+    'shared_tasks': {
+      type: 'bool',
+      props: {
+        label: 'Shared tasks',
+        help: 'The callers of this server see and cancel the tasks of each other. When disabled, each caller (api key, user, token) only has its own.',
+      },
+    },
     'backend.kind': {
       type: 'select',
       props: {
@@ -99,7 +106,7 @@ class A2AServersPage extends Component {
   ];
 
   formFlow = (state) => {
-    const head = ['_loc', 'id', 'enabled', 'name', 'description', 'tags', 'metadata', '---', 'agent_card', 'push_allowed_hosts', '---', 'backend.kind'];
+    const head = ['_loc', 'id', 'enabled', 'name', 'description', 'tags', 'metadata', '---', 'agent_card', 'push_allowed_hosts', 'shared_tasks', '---', 'backend.kind'];
     const kind = state?.backend?.kind ?? 'agent';
     const backendFields = kind === 'workflow' ? ['backend.workflow_ref'] : ['backend.agent'];
     return [...head, ...backendFields];
@@ -134,6 +141,7 @@ class A2AServersPage extends Component {
             ]
           },
           push_allowed_hosts: [],
+          shared_tasks: false,
           backend: {
             kind: 'agent',
             agent: {

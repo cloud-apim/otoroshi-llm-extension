@@ -29,8 +29,29 @@ The plugin can process documents from three sources:
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `maxBodySize` | number | `10485760` (10MB) | Maximum size in bytes of the request body, and of the document fetched from a URL |
+| `allowUrls` | boolean | `true` | The callers can give the URL of a document. When it is `false` they send the document itself, and a URL gets a `400` |
+| `allowedHosts` | array of string | `[]` | The hosts of the URLs that can be on any address (`*` is accepted). The others have to be on a public address |
+| `allowedHeaders` | array of string | `Accept`, `Accept-Language`, `Authorization`, `Cookie`, `User-Agent`, `X-Api-Key` | The headers the callers can add to the request for their document (`*` is accepted), the other ones are left out |
 
 A body or a document over this size gets a `413`: it is not read any further.
+
+### Documents fetched from a URL
+
+The callers choose the URL, so the gateway is picky about it:
+
+- it is in `http` or `https`, on a host that only has public addresses. The addresses of the machine and of its network are refused with a `400`
+- the redirects are followed, up to 5 of them, and each one is checked the same way. When it leads to another server, this one only gets the `Accept`, `Accept-Language` and `User-Agent` headers
+- the document is asked with `GET`, and has 30 seconds to arrive
+
+To convert the documents of your own network, name their hosts:
+
+```json
+{
+  "allowedHosts": ["docs.example.internal", "*.wiki.example.internal"]
+}
+```
+
+The callers of the route can then read every page of these hosts the gateway has access to. `"allowedHosts": ["*"]` fetches any URL, only use it on a route whose callers have the same access as the gateway. The connection to a public address does not go through the HTTP proxy the JVM of Otoroshi may be configured with, the one to an allowed host does.
 
 ## Conversions at the same time
 
@@ -153,8 +174,23 @@ Kreuzberg is also available as a **workflow function** for use in Otoroshi workf
 | `url` | string | URL of the document to fetch and convert |
 | `method` | string | HTTP method for fetching (default: `GET`) |
 | `headers` | object | HTTP headers as key-value pairs |
+| `public_only` | boolean | Only fetch the `url` from a public address, with `GET`, like the plugin does (default: `false`) |
 | `content` | string | Base64-encoded document content (alternative to `url`) |
 | `content_type` | string | MIME type of the content (required when using `content`) |
+
+The function fetches any URL, the ones of your network included, since it is written in the workflow. When the URL comes from the input of the workflow, or from the model of an agent, set `public_only`:
+
+```json
+{
+  "kind": "call",
+  "function": "extensions.com.cloud-apim.llm-extension.content_to_markdown",
+  "args": {
+    "url": "${input.url}",
+    "public_only": true
+  },
+  "result": "markdown_content"
+}
+```
 
 ### Output
 
@@ -177,4 +213,4 @@ Kreuzberg is also available as an agent built-in tool called `content_to_markdow
 }
 ```
 
-The agent can then call the tool with either a `url` or `content` + `content_type` parameters. See the [AI Agent node documentation](/docs/agents/ai-agent-node#content-to-markdown-kreuzberg) for details.
+The agent can then call the tool with either a `url` or `content` + `content_type` parameters. The model chooses the URL, so it has to be on a public address like the ones of the plugin. `content_to_markdown_allowed_hosts` opens other hosts, with the syntax of `allowedHosts`. See the [AI Agent node documentation](/docs/agents/ai-agent-node#content-to-markdown-kreuzberg) for details.

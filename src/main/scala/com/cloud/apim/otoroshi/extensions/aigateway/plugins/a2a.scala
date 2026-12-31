@@ -71,6 +71,24 @@ object A2ASupportServer {
   def server(ref: String)(using env: Env): Option[A2AServer] =
     env.adminExtensions.extension[AiExtension].flatMap(_.states.a2aServer(ref))
 
+  // what otoroshi calls a user whose token gives no email
+  private val noEmail = Set("--", "No email")
+
+  // who calls, by everything the plugins of the route tell of it: an api key can be the one of an application, used by
+  // several users
+  def callerOf(attrs: TypedMap): Option[JsObject] = {
+    val token = attrs.get(otoroshi.plugins.Keys.MatchedInputTokenKey)
+    def claim(name: String): Option[String] = token.flatMap(_.select(name).asOpt[String]).filter(_.nonEmpty)
+    val known = Seq(
+      attrs.get(otoroshi.plugins.Keys.ApiKeyKey).map(key => "apikey" -> JsString(key.clientId)),
+      attrs.get(otoroshi.plugins.Keys.UserKey).filterNot(user => user.userId.isEmpty && noEmail.contains(user.email)).map(user => "user" -> Json.arr(user.authConfigId, user.email, user.userId)),
+      claim("sub").orElse(claim("client_id")).orElse(claim("azp")).map(subject => "token" -> Json.arr(claim("iss"), subject)),
+    ).flatten
+    if (known.isEmpty) None else JsObject(known).some
+  }
+
+  def tasksOf(srv: A2AServer, attrs: TypedMap): A2ATaskOwner = A2ATaskOwner(srv.id, callerOf(attrs), srv.sharedTasks)
+
   // map A2A message parts (v1.0 unified part: text|url|raw|data + mediaType) to the extension's chat content parts
   def partsToContent(parts: Seq[A2APart]): Seq[ChatMessageContent] = parts.flatMap { p =>
     if (p.text.isDefined) Some(ChatMessageContent.TextContent(p.text.get))
@@ -224,18 +242,19 @@ class A2AServerPlugin extends NgBackendCall {
               case Success(json) =>
                 val rpcMethod = json.select("method").asOpt[String].getOrElse("--")
                 val id: JsValue = (json \ "id").toOption.getOrElse(JsNull)
+                val store = new A2ATaskStore(env, A2ASupportServer.tasksOf(srv, ctx.attrs))
                 rpcMethod match {
                   case "SendMessage" | "SendStreamingMessage" if pushRefusal(srv, json).isDefined => rpcErr(id, A2AErrors.InvalidParams, pushRefusal(srv, json).get)
-                  case "SendMessage"                        => handleSendMessage(id, json, srv, ctx)
-                  case "SendStreamingMessage"               => handleSendStreamingMessage(id, json, srv, ctx)
-                  case "GetTask"                            => handleGetTask(id, json)
-                  case "CancelTask"                         => handleCancelTask(id, json)
-                  case "ListTasks"                          => handleListTasks(id, json)
-                  case "SubscribeToTask"                    => handleSubscribeToTask(id, json)
-                  case "CreateTaskPushNotificationConfig"   => handleCreatePushConfig(id, json, srv)
-                  case "GetTaskPushNotificationConfig"      => handleGetPushConfig(id, json, srv)
-                  case "ListTaskPushNotificationConfigs"    => handleListPushConfigs(id, json, srv)
-                  case "DeleteTaskPushNotificationConfig"   => handleDeletePushConfig(id, json, srv)
+                  case "SendMessage"                        => handleSendMessage(id, json, srv, store, ctx)
+                  case "SendStreamingMessage"               => handleSendStreamingMessage(id, json, srv, store, ctx)
+                  case "GetTask"                            => handleGetTask(id, json, store)
+                  case "CancelTask"                         => handleCancelTask(id, json, store)
+                  case "ListTasks"                          => handleListTasks(id, json, store)
+                  case "SubscribeToTask"                    => handleSubscribeToTask(id, json, store)
+                  case "CreateTaskPushNotificationConfig"   => handleCreatePushConfig(id, json, srv, store)
+                  case "GetTaskPushNotificationConfig"      => handleGetPushConfig(id, json, srv, store)
+                  case "ListTaskPushNotificationConfigs"    => handleListPushConfigs(id, json, srv, store)
+                  case "DeleteTaskPushNotificationConfig"   => handleDeletePushConfig(id, json, srv, store)
                   case other                                => rpcErr(id, A2AErrors.MethodNotFound, s"method not found: $other")
                 }
             }
@@ -244,7 +263,7 @@ class A2AServerPlugin extends NgBackendCall {
     }
   }
 
-  private def handleSendMessage(id: JsValue, json: JsValue, srv: A2AServer, ctx: NgbBackendCallContext)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
+  private def handleSendMessage(id: JsValue, json: JsValue, srv: A2AServer, store: A2ATaskStore, ctx: NgbBackendCallContext)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
     val params = json.select("params").asOpt[JsObject].getOrElse(Json.obj())
     val msgJson = params.select("message").asOpt[JsValue].getOrElse(Json.obj())
     A2AMessage.format.reads(msgJson).asOpt match {
@@ -254,7 +273,6 @@ class A2AServerPlugin extends NgBackendCall {
         if (text.trim.isEmpty) {
           rpcErr(id, A2AErrors.InvalidParams, "empty message content")
         } else {
-          val store = new A2ATaskStore(env)
           val contextId = message.contextId.getOrElse(A2A.newId("ctx"))
           val taskId = A2A.newId("task")
           val tenant = params.select("tenant").asOpt[String]
@@ -270,7 +288,7 @@ class A2AServerPlugin extends NgBackendCall {
                 metadata = taskMeta,
               )
               store.put(task).flatMap { _ =>
-                maybeFirePush(srv, task, params)
+                maybeFirePush(srv, store, task, params)
                 rpcOk(id, Json.obj("task" -> task.json))
               }
             case Left(err) =>
@@ -289,26 +307,29 @@ class A2AServerPlugin extends NgBackendCall {
     }
   }
 
-  private def handleGetTask(id: JsValue, json: JsValue)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
+  // the same for a task that belongs to somebody else and for one that never was
+  private def taskNotFound(id: JsValue, taskId: String): Future[Either[NgProxyEngineError, BackendCallResponse]] =
+    rpcErr(id, A2AErrors.TaskNotFound, "task not found", Some(A2AErrors.errorInfo("TASK_NOT_FOUND", Json.obj("taskId" -> taskId))))
+
+  private def handleGetTask(id: JsValue, json: JsValue, store: A2ATaskStore)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
     val taskId = json.at("params.id").asOpt[String].getOrElse("")
     if (taskId.isEmpty) {
       rpcErr(id, A2AErrors.InvalidParams, "missing 'id' param")
     } else {
-      new A2ATaskStore(env).get(taskId).flatMap {
-        case None => rpcErr(id, A2AErrors.TaskNotFound, "task not found", Some(A2AErrors.errorInfo("TASK_NOT_FOUND", Json.obj("taskId" -> taskId))))
+      store.get(taskId).flatMap {
+        case None => taskNotFound(id, taskId)
         case Some(task) => rpcOk(id, Json.obj("task" -> task.json))
       }
     }
   }
 
-  private def handleCancelTask(id: JsValue, json: JsValue)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
+  private def handleCancelTask(id: JsValue, json: JsValue, store: A2ATaskStore)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
     val taskId = json.at("params.id").asOpt[String].getOrElse("")
     if (taskId.isEmpty) {
       rpcErr(id, A2AErrors.InvalidParams, "missing 'id' param")
     } else {
-      val store = new A2ATaskStore(env)
       store.get(taskId).flatMap {
-        case None => rpcErr(id, A2AErrors.TaskNotFound, "task not found", Some(A2AErrors.errorInfo("TASK_NOT_FOUND", Json.obj("taskId" -> taskId))))
+        case None => taskNotFound(id, taskId)
         case Some(task) if task.status.state.isTerminal =>
           rpcErr(id, A2AErrors.TaskNotCancelable, "task is in a terminal state", Some(A2AErrors.errorInfo("TASK_NOT_CANCELABLE", Json.obj("taskId" -> taskId, "state" -> task.status.state.wire))))
         case Some(task) =>
@@ -321,7 +342,7 @@ class A2AServerPlugin extends NgBackendCall {
   // one SSE `data:` line wrapping a JSON-RPC response whose result is a StreamResponse (encapsulated by member)
   private def sse(id: JsValue, sr: StreamResponse): ByteString = s"data: ${A2AJsonRpc.ok(id, sr.resultJson).stringify}\n\n".byteString
 
-  private def handleSendStreamingMessage(id: JsValue, json: JsValue, srv: A2AServer, ctx: NgbBackendCallContext)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
+  private def handleSendStreamingMessage(id: JsValue, json: JsValue, srv: A2AServer, store: A2ATaskStore, ctx: NgbBackendCallContext)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
     val params = json.select("params").asOpt[JsObject].getOrElse(Json.obj())
     val msgJson = params.select("message").asOpt[JsValue].getOrElse(Json.obj())
     A2AMessage.format.reads(msgJson).asOpt match {
@@ -329,7 +350,6 @@ class A2AServerPlugin extends NgBackendCall {
       case Some(message) if message.textContent.trim.isEmpty && message.parts.isEmpty =>
         rpcErr(id, A2AErrors.InvalidParams, "empty message content")
       case Some(message) =>
-        val store = new A2ATaskStore(env)
         val contextId = message.contextId.getOrElse(A2A.newId("ctx"))
         val taskId = A2A.newId("task")
         val artifactId = A2A.newId("art")
@@ -354,7 +374,7 @@ class A2AServerPlugin extends NgBackendCall {
                   val agentMsg = A2AMessage.agentText(acc.toString, Some(contextId), Some(taskId))
                   val ctask = A2ATask(taskId, contextId, TaskStatus(TaskState.Completed, Some(agentMsg), Some(A2A.nowTimestamp())), history = Seq(message, agentMsg))
                   store.put(ctask)
-                  maybeFirePush(srv, ctask, json.select("params").asOpt[JsValue].getOrElse(Json.obj()))
+                  maybeFirePush(srv, store, ctask, json.select("params").asOpt[JsValue].getOrElse(Json.obj()))
                 }
                 m
               }
@@ -393,18 +413,17 @@ class A2AServerPlugin extends NgBackendCall {
       .flatMap(cfg => A2APush.refusalOf(A2APushConfig.from(cfg).url, srv.pushAllowedHosts))
 
   // fire push notifications for a terminal task: stores the inline config (if any) and POSTs the StreamResponse({task})
-  private def maybeFirePush(srv: A2AServer, task: A2ATask, params: JsValue)(using env: Env, ec: ExecutionContext): Unit = {
+  private def maybeFirePush(srv: A2AServer, store: A2ATaskStore, task: A2ATask, params: JsValue)(using env: Env, ec: ExecutionContext): Unit = {
     if (srv.agentCard.capabilities.pushNotifications) {
       params.at("configuration.taskPushNotificationConfig").asOpt[JsValue].foreach { cfgJson =>
         val cfg = A2APushConfig.from(cfgJson).copy(taskId = task.id)
-        val store = new A2ATaskStore(env)
         store.putPushConfig(cfg)
         A2APush.push(cfg, StreamResponse.OfTask(task).resultJson, srv.pushAllowedHosts)
       }
     }
   }
 
-  private def handleListTasks(id: JsValue, json: JsValue)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
+  private def handleListTasks(id: JsValue, json: JsValue, store: A2ATaskStore)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
     val params = json.select("params").asOpt[JsObject].getOrElse(Json.obj())
     val contextId = params.select("contextId").asOpt[String]
     val status = params.select("status").asOpt[String].map(TaskState.apply).filter(_ != TaskState.Unspecified)
@@ -412,7 +431,8 @@ class A2AServerPlugin extends NgBackendCall {
     val pageSize = params.select("pageSize").asOpt[Int].getOrElse(50)
     val pageToken = params.select("pageToken").asOpt[String].filter(_.nonEmpty)
     val includeArtifacts = params.select("includeArtifacts").asOpt[Boolean].getOrElse(false)
-    new A2ATaskStore(env).listTasks(contextId, status, after, pageSize, pageToken, includeArtifacts).flatMap { page =>
+    if (!store.owner.canList) rpcErr(id, A2AErrors.UnsupportedOperation, "tasks are only listed for authenticated callers", Some(A2AErrors.errorInfo("UNSUPPORTED_OPERATION")))
+    else store.listTasks(contextId, status, after, pageSize, pageToken, includeArtifacts).flatMap { page =>
       rpcOk(id, Json.obj(
         "tasks" -> JsArray(page.tasks.map(_.json)),
         "nextPageToken" -> page.nextPageToken,
@@ -423,13 +443,13 @@ class A2AServerPlugin extends NgBackendCall {
   }
 
   // replay the stored state of a task as SSE events (sync model: no live stream to resume)
-  private def handleSubscribeToTask(id: JsValue, json: JsValue)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
+  private def handleSubscribeToTask(id: JsValue, json: JsValue, store: A2ATaskStore)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
     val taskId = json.at("params.id").asOpt[String].getOrElse("")
     if (taskId.isEmpty) {
       rpcErr(id, A2AErrors.InvalidParams, "missing 'id' param")
     } else {
-      new A2ATaskStore(env).get(taskId).flatMap {
-        case None => rpcErr(id, A2AErrors.TaskNotFound, "task not found", Some(A2AErrors.errorInfo("TASK_NOT_FOUND", Json.obj("taskId" -> taskId))))
+      store.get(taskId).flatMap {
+        case None => taskNotFound(id, taskId)
         case Some(task) =>
           val artifactEvents = task.artifacts.map(a => sse(id, StreamResponse.OfArtifactUpdate(TaskArtifactUpdateEvent(task.id, task.contextId, a, append = false, lastChunk = true))))
           val statusEvent = sse(id, StreamResponse.OfStatusUpdate(TaskStatusUpdateEvent(task.id, task.contextId, task.status)))
@@ -441,7 +461,7 @@ class A2AServerPlugin extends NgBackendCall {
 
   private def pushDisabled(srv: A2AServer): Boolean = !srv.agentCard.capabilities.pushNotifications
 
-  private def handleCreatePushConfig(id: JsValue, json: JsValue, srv: A2AServer)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
+  private def handleCreatePushConfig(id: JsValue, json: JsValue, srv: A2AServer, store: A2ATaskStore)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
     if (pushDisabled(srv)) rpcErr(id, A2AErrors.PushNotificationNotSupported, "push notifications not supported", Some(A2AErrors.errorInfo("PUSH_NOTIFICATION_NOT_SUPPORTED")))
     else {
       val params = json.select("params").asOpt[JsValue].getOrElse(Json.obj())
@@ -449,36 +469,39 @@ class A2AServerPlugin extends NgBackendCall {
       val refusal = A2APush.refusalOf(cfg.url, srv.pushAllowedHosts)
       if (cfg.taskId.isEmpty || cfg.url.isEmpty) rpcErr(id, A2AErrors.InvalidParams, "missing 'taskId' or 'url'")
       else if (refusal.isDefined) rpcErr(id, A2AErrors.InvalidParams, refusal.get)
-      else new A2ATaskStore(env).putPushConfig(cfg).flatMap(saved => rpcOk(id, saved.json))
-    }
-  }
-
-  private def handleGetPushConfig(id: JsValue, json: JsValue, srv: A2AServer)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
-    if (pushDisabled(srv)) rpcErr(id, A2AErrors.PushNotificationNotSupported, "push notifications not supported", Some(A2AErrors.errorInfo("PUSH_NOTIFICATION_NOT_SUPPORTED")))
-    else {
-      val taskId = json.at("params.taskId").asOpt[String].orElse(json.at("params.task_id").asOpt[String]).getOrElse("")
-      val cfgId = json.at("params.id").asOpt[String].getOrElse("")
-      new A2ATaskStore(env).getPushConfig(taskId, cfgId).flatMap {
-        case None      => rpcErr(id, A2AErrors.TaskNotFound, "push config not found", Some(A2AErrors.errorInfo("TASK_NOT_FOUND", Json.obj("taskId" -> taskId, "configId" -> cfgId))))
-        case Some(cfg) => rpcOk(id, cfg.json)
+      else store.get(cfg.taskId).flatMap {
+        case None => taskNotFound(id, cfg.taskId)
+        case Some(_) => store.putPushConfig(cfg).flatMap(saved => rpcOk(id, saved.publicJson))
       }
     }
   }
 
-  private def handleListPushConfigs(id: JsValue, json: JsValue, srv: A2AServer)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
-    if (pushDisabled(srv)) rpcErr(id, A2AErrors.PushNotificationNotSupported, "push notifications not supported", Some(A2AErrors.errorInfo("PUSH_NOTIFICATION_NOT_SUPPORTED")))
-    else {
-      val taskId = json.at("params.taskId").asOpt[String].orElse(json.at("params.task_id").asOpt[String]).getOrElse("")
-      new A2ATaskStore(env).listPushConfigs(taskId).flatMap(cfgs => rpcOk(id, Json.obj("configs" -> JsArray(cfgs.map(_.json)))))
-    }
-  }
-
-  private def handleDeletePushConfig(id: JsValue, json: JsValue, srv: A2AServer)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
+  private def handleGetPushConfig(id: JsValue, json: JsValue, srv: A2AServer, store: A2ATaskStore)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
     if (pushDisabled(srv)) rpcErr(id, A2AErrors.PushNotificationNotSupported, "push notifications not supported", Some(A2AErrors.errorInfo("PUSH_NOTIFICATION_NOT_SUPPORTED")))
     else {
       val taskId = json.at("params.taskId").asOpt[String].orElse(json.at("params.task_id").asOpt[String]).getOrElse("")
       val cfgId = json.at("params.id").asOpt[String].getOrElse("")
-      new A2ATaskStore(env).deletePushConfig(taskId, cfgId).flatMap(_ => rpcOk(id, Json.obj()))
+      store.getPushConfig(taskId, cfgId).flatMap {
+        case None      => rpcErr(id, A2AErrors.TaskNotFound, "push config not found", Some(A2AErrors.errorInfo("TASK_NOT_FOUND", Json.obj("taskId" -> taskId, "configId" -> cfgId))))
+        case Some(cfg) => rpcOk(id, cfg.publicJson)
+      }
+    }
+  }
+
+  private def handleListPushConfigs(id: JsValue, json: JsValue, srv: A2AServer, store: A2ATaskStore)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
+    if (pushDisabled(srv)) rpcErr(id, A2AErrors.PushNotificationNotSupported, "push notifications not supported", Some(A2AErrors.errorInfo("PUSH_NOTIFICATION_NOT_SUPPORTED")))
+    else {
+      val taskId = json.at("params.taskId").asOpt[String].orElse(json.at("params.task_id").asOpt[String]).getOrElse("")
+      store.listPushConfigs(taskId).flatMap(cfgs => rpcOk(id, Json.obj("configs" -> JsArray(cfgs.map(_.publicJson)))))
+    }
+  }
+
+  private def handleDeletePushConfig(id: JsValue, json: JsValue, srv: A2AServer, store: A2ATaskStore)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
+    if (pushDisabled(srv)) rpcErr(id, A2AErrors.PushNotificationNotSupported, "push notifications not supported", Some(A2AErrors.errorInfo("PUSH_NOTIFICATION_NOT_SUPPORTED")))
+    else {
+      val taskId = json.at("params.taskId").asOpt[String].orElse(json.at("params.task_id").asOpt[String]).getOrElse("")
+      val cfgId = json.at("params.id").asOpt[String].getOrElse("")
+      store.deletePushConfig(taskId, cfgId).flatMap(_ => rpcOk(id, Json.obj()))
     }
   }
 }

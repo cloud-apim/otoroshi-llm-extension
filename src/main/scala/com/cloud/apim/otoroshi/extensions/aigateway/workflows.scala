@@ -2141,6 +2141,9 @@ class SearchEngineSearchFunction extends WorkflowFunction {
 
 class ContentToMarkdownFunction extends WorkflowFunction {
 
+  // what converts the documents, none when they cannot be converted in this environment
+  protected def converter(using env: Env): Option[DocumentConverter] = KreuzbergHelper.converter
+
   override def documentationName: String                   = "extensions.com.cloud-apim.llm-extension.content_to_markdown"
   override def documentationDisplayName: String            = "Content to Markdown"
   override def documentationIcon: String                   = "fas fa-file-alt"
@@ -2151,6 +2154,7 @@ class ContentToMarkdownFunction extends WorkflowFunction {
       "url"          -> Json.obj("type" -> "string", "description" -> "URL of the document to fetch and convert"),
       "method"       -> Json.obj("type" -> "string", "description" -> "HTTP method to use when fetching the URL (default: GET)", "enum" -> Json.arr("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")),
       "headers"      -> Json.obj("type" -> "object", "description" -> "HTTP headers to send when fetching the URL (key-value pairs)"),
+      "public_only"  -> Json.obj("type" -> "boolean", "description" -> "Only fetch the URL, with GET, from a public address (default: false). For a URL that comes from a caller"),
       "content"      -> Json.obj("type" -> "string", "description" -> "Base64-encoded document content (alternative to url)"),
       "content_type" -> Json.obj("type" -> "string", "description" -> "MIME type of the content (required when using content)")
     )
@@ -2176,6 +2180,13 @@ class ContentToMarkdownFunction extends WorkflowFunction {
       "props" -> Json.obj(
         "description" -> "HTTP headers as key-value pairs",
         "height" -> "100px"
+      )
+    ),
+    "public_only" -> Json.obj(
+      "type"  -> "bool",
+      "label" -> "Public addresses only",
+      "props" -> Json.obj(
+        "description" -> "Only fetch the URL, with GET, from a public address. For a URL that comes from a caller"
       )
     ),
     "content" -> Json.obj(
@@ -2214,17 +2225,19 @@ class ContentToMarkdownFunction extends WorkflowFunction {
   ))
 
   override def callWithRun(args: JsObject)(using env: Env, ec: ExecutionContext, wfr: WorkflowRun): Future[Either[WorkflowError, JsValue]] = {
-    if (!KreuzbergHelper.canExecuteKreuzberg) {
-      return WorkflowError(KreuzbergHelper.errorMsg, None, None).leftf
+    val documents = converter match {
+      case None => return WorkflowError(KreuzbergHelper.errorMsg, None, None).leftf
+      case Some(converter) => converter
     }
     val urlOpt = args.select("url").asOpt[String]
+    val publicOnly = args.select("public_only").asOpt[Boolean].getOrElse(false)
     val method = args.select("method").asOpt[String].getOrElse("GET").toUpperCase
     val headers = args.select("headers").asOpt[JsObject].map(_.fields.map { case (k, v) => k -> v.asOpt[String].getOrElse(v.toString()) }.toMap).getOrElse(Map.empty)
     val contentOpt = args.select("content").asOpt[String]
     val contentTypeOpt = args.select("content_type").asOpt[String]
     (urlOpt, contentOpt, contentTypeOpt) match {
       case (Some(url), _, _) =>
-        KreuzbergHelper.extractFromUrl(url, method, headers).map { case (markdown, sourceType) =>
+        (if (publicOnly) documents.fromPublicUrl(url, headers) else documents.fromUrl(url, method, headers)).map { case (markdown, sourceType) =>
           Json.obj(
             "content"     -> markdown,
             "source_type" -> sourceType,
@@ -2234,7 +2247,7 @@ class ContentToMarkdownFunction extends WorkflowFunction {
         }
       case (_, Some(base64Content), Some(contentType)) =>
         val bytes = java.util.Base64.getDecoder.decode(base64Content)
-        KreuzbergHelper.extractFromBytes(bytes, contentType).map { markdown =>
+        documents.fromBytes(bytes, contentType).map { markdown =>
           Json.obj(
             "content"     -> markdown,
             "source_type" -> contentType,
