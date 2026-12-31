@@ -568,7 +568,8 @@ case class McpConnector(
   // EL-evaluated transport + computed headers (incl. forwardAuth / {input_token} substitution).
   // Shared by buildClient (langchain4j path) and the raw JSON-RPC passthrough (Http kind).
   private def resolvedTransportAndHeaders(attrs: TypedMap)(using env: Env): (McpConnectorTransport, Map[String, String]) = {
-    val finaltransport = Try(McpConnectorTransport.format.reads(transport.json.stringify.evaluateEl(attrs).parseJson).getOrElse(transport)).getOrElse(transport)
+    // each text of the options is evaluated apart
+    val finaltransport = transport.copy(options = transport.options.evaluateElOnStrings(attrs).asObject)
     val inputToken: String = if (forwardAuth) {
       attrs.get(McpOAuthFilterUtils.McpUserAuthTokenKey)
         // .orElse(attrs.get(otoroshi.plugins.Keys.MatchedRawInputTokenKey)) // TODO: use MatchedRawInputTokenKey
